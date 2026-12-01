@@ -14,6 +14,7 @@
 #include <immintrin.h>
 #endif
 #include "zlib.h"
+#include "preflate.h"
 #include "prism_buf.hpp"
 
 namespace prism::precond {
@@ -57,7 +58,9 @@ enum TarBucketId : uint8_t {
     BUCKET_EXEC_SPARC = 3,
     BUCKET_BINARY = 4,
     BUCKET_TAR_ARCHIVE = 5,
-    BUCKET_COUNT = 6
+    BUCKET_STORE = 6,
+    BUCKET_BINARY_BWT = 7,
+    BUCKET_COUNT = 8
 };
 
 struct TarDemuxResult {
@@ -330,6 +333,108 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
     return res;
 }
 
+// Fast 16 KiB-avg CDC deduplication for BUCKET_STORE (catches exact duplicate files/blocks across GBs)
+inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
+    CdcResult res;
+    res.orig_size = len;
+    if (!data || len < 4ULL * 1024 * 1024) {
+        res.applied = false;
+        return res;
+    }
+
+    static const std::array<uint64_t, 256> gear = []() {
+        std::array<uint64_t, 256> t{};
+        generate_gear_table(t.data());
+        return t;
+    }();
+
+    const size_t MIN_CHUNK = 8192;
+    const size_t MAX_CHUNK = 65536;
+    const uint64_t TARGET_MASK = 0x3FFF; // 16 KiB avg
+
+    std::vector<uint32_t> chunk_lengths;
+    std::vector<const uint8_t*> chunk_ptrs;
+    const size_t est_chunks = len / 12288 + 64;
+    chunk_lengths.reserve(est_chunks);
+    chunk_ptrs.reserve(est_chunks);
+
+    size_t start = 0;
+    while (start < len) {
+        size_t end = std::min(start + MIN_CHUNK, len);
+        uint64_t h = 0;
+        while (end < len && (end - start < MAX_CHUNK)) {
+            h = (h << 1) + gear[data[end]];
+            end++;
+            if ((h & TARGET_MASK) == 0) break;
+        }
+        chunk_lengths.push_back(static_cast<uint32_t>(end - start));
+        chunk_ptrs.push_back(data + start);
+        start = end;
+    }
+
+    struct UniqueChunkInfo {
+        size_t payload_off;
+        uint32_t len;
+        uint32_t id;
+        uint64_t hash;
+        int32_t next;
+    };
+
+    const size_t num_chunks = chunk_lengths.size();
+    const size_t min_ht = std::max<size_t>(64, num_chunks * 2);
+    size_t ht_size = 64;
+    while (ht_size < min_ht) ht_size <<= 1;
+    const size_t ht_mask = ht_size - 1;
+
+    std::vector<UniqueChunkInfo> unique_registry;
+    unique_registry.reserve(num_chunks);
+    std::vector<int32_t> buckets(ht_size, -1);
+
+    res.unique_payload.clear();
+    res.unique_payload.reserve(len);
+    res.chunk_table.resize(num_chunks * 4);
+    uint32_t next_unique_id = 0;
+
+    for (size_t i = 0; i < num_chunks; ++i) {
+        uint32_t clen = chunk_lengths[i];
+        const uint8_t* cptr = chunk_ptrs[i];
+        uint64_t h = hash_bytes(cptr, clen);
+        size_t b = static_cast<size_t>(h) & ht_mask;
+
+        bool duplicated = false;
+        uint32_t dup_id = 0;
+        for (int32_t idx = buckets[b]; idx != -1; idx = unique_registry[idx].next) {
+            const auto& uinfo = unique_registry[idx];
+            if (uinfo.hash == h && uinfo.len == clen &&
+                std::memcmp(cptr, res.unique_payload.data() + uinfo.payload_off, clen) == 0) {
+                duplicated = true;
+                dup_id = uinfo.id;
+                break;
+            }
+        }
+
+        if (duplicated) {
+            uint32_t tag = 0x80000000U | dup_id;
+            std::memcpy(res.chunk_table.data() + i * 4, &tag, 4);
+            res.num_refs++;
+        } else {
+            uint32_t new_id = next_unique_id++;
+            size_t payload_off = res.unique_payload.size();
+            res.unique_payload.insert(res.unique_payload.end(), cptr, cptr + clen);
+            int32_t reg_idx = static_cast<int32_t>(unique_registry.size());
+            unique_registry.push_back(UniqueChunkInfo{payload_off, clen, new_id, h, buckets[b]});
+            buckets[b] = reg_idx;
+            uint32_t tag = clen;
+            std::memcpy(res.chunk_table.data() + i * 4, &tag, 4);
+            res.num_unique++;
+        }
+    }
+
+    size_t compressed_est = res.unique_payload.size() + res.chunk_table.size();
+    res.applied = (compressed_est + 65536 < len);
+    return res;
+}
+
 inline bool cdc_decode(const uint8_t* unique_payload, size_t up_len,
                 const uint8_t* chunk_table, size_t ct_len,
                 uint64_t orig_size, ByteVec& out) {
@@ -442,7 +547,7 @@ inline bool read_leb128(const uint8_t* buf, size_t len, size_t& pos, uint64_t& v
 inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_t far_dist = 4ULL * 1024 * 1024, size_t min_match_local = 64) {
     LrmResult res;
     res.orig_size = len;
-    if (!data || len < 4ULL * 1024 * 1024) {
+    if (!data || len < 4ULL * 1024 * 1024 || (mode != 4 && len > 512ULL * 1024 * 1024)) {
         res.applied = false;
         return res;
     }
@@ -453,6 +558,115 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
         return t;
     }();
 
+    if (mode == 4) {
+        const size_t HT_BITS = 20;
+        const size_t HT_SIZE = 1ULL << HT_BITS;
+        const uint64_t HT_MASK = HT_SIZE - 1;
+        const uint64_t SAMPLE_MASK = 0x7FULL;
+        const size_t MIN_MATCH_LOCAL = min_match_local;
+        const size_t MIN_MATCH_FAR = 64;
+        const size_t FAR_DIST = far_dist;
+        const size_t MAX_DIST = 4ULL * 1024 * 1024 * 1024;
+        const size_t MIN_DIST = 2048;
+
+        struct LrmSlot64 {
+            uint64_t p[2] = {~0ULL, ~0ULL};
+        };
+        std::vector<LrmSlot64> ht(HT_SIZE);
+        res.literals.reserve(len / 2);
+        res.tokens.reserve(len / 128);
+
+        size_t anchor = 0;
+        size_t pos = 0;
+        uint64_t h = 0;
+        for (size_t i = 0; i < 32 && i < len; ++i) {
+            h = (h << 1) + gear[data[i]];
+        }
+        pos = 32;
+
+        while (pos + MIN_MATCH_FAR <= len) {
+            h = (h << 1) + gear[data[pos]];
+            if ((h & SAMPLE_MASK) == 0) {
+                size_t slot_idx = static_cast<size_t>((h >> 7) & HT_MASK);
+                LrmSlot64& sl = ht[slot_idx];
+                uint64_t cands[2] = { sl.p[0], sl.p[1] };
+                sl.p[1] = sl.p[0];
+                sl.p[0] = static_cast<uint64_t>(pos);
+
+                size_t best_mlen = 0;
+                size_t best_m_start = 0, best_p_start = 0, best_m_end = 0;
+                for (int ci = 0; ci < 2; ++ci) {
+                    uint64_t prev_u64 = cands[ci];
+                    if (prev_u64 == ~0ULL) continue;
+                    size_t prev = static_cast<size_t>(prev_u64);
+                    size_t dist0 = pos - prev;
+                    if (prev >= pos || dist0 < MIN_DIST || dist0 > MAX_DIST ||
+                        prev + 8 > len || pos + 8 > len ||
+                        std::memcmp(data + prev, data + pos, 8) != 0) {
+                        continue;
+                    }
+                    size_t m_start = pos;
+                    size_t p_start = prev;
+                    while (m_start > anchor && p_start > 0 && data[m_start - 1] == data[p_start - 1]) {
+                        --m_start;
+                        --p_start;
+                    }
+                    size_t m_end = pos + 8;
+                    size_t p_end = prev + 8;
+                    while (m_end + 8 <= len) {
+                        uint64_t a, b;
+                        std::memcpy(&a, data + p_end, 8);
+                        std::memcpy(&b, data + m_end, 8);
+                        if (a != b) {
+                            size_t adv = static_cast<size_t>(__builtin_ctzll(a ^ b) >> 3);
+                            m_end += adv;
+                            p_end += adv;
+                            break;
+                        }
+                        m_end += 8;
+                        p_end += 8;
+                    }
+                    while (m_end < len && data[p_end] == data[m_end]) {
+                        ++m_end;
+                        ++p_end;
+                    }
+                    size_t mlen = m_end - m_start;
+                    size_t req = (dist0 >= FAR_DIST) ? MIN_MATCH_FAR : MIN_MATCH_LOCAL;
+                    if (mlen >= req && mlen > best_mlen) {
+                        best_mlen = mlen;
+                        best_m_start = m_start;
+                        best_p_start = p_start;
+                        best_m_end = m_end;
+                    }
+                }
+                if (best_mlen > 0) {
+                    size_t lit_len = best_m_start - anchor;
+                    size_t dist = best_m_start - best_p_start;
+                    write_leb128(res.tokens, static_cast<uint64_t>(lit_len));
+                    write_leb128(res.tokens, static_cast<uint64_t>(dist));
+                    write_leb128(res.tokens, static_cast<uint64_t>(best_mlen));
+                    if (lit_len > 0) {
+                        res.literals.insert(res.literals.end(), data + anchor, data + best_m_start);
+                    }
+                    anchor = best_m_end;
+                    pos = best_m_end;
+                    h = 0;
+                    size_t warm_start = (pos >= 32) ? (pos - 32) : 0;
+                    for (size_t wi = warm_start; wi < pos; ++wi) {
+                        h = (h << 1) + gear[data[wi]];
+                    }
+                    continue;
+                }
+            }
+            ++pos;
+        }
+        if (anchor < len) {
+            res.literals.insert(res.literals.end(), data + anchor, data + len);
+        }
+        res.applied = (res.literals.size() + res.tokens.size() < (len * 98) / 100);
+        return res;
+    }
+
     const size_t HT_BITS = (mode == 3) ? 21 : ((mode == 2) ? 19 : 20);
     const size_t HT_SIZE = 1ULL << HT_BITS;
     const uint64_t HT_MASK = HT_SIZE - 1;
@@ -461,7 +675,7 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
     const size_t MIN_MATCH_FAR = 32;
     const size_t MIN_MATCH = MIN_MATCH_FAR;
     const size_t FAR_DIST = far_dist;
-    const size_t MAX_DIST = 512ULL * 1024 * 1024;
+    const size_t MAX_DIST = 1024ULL * 1024 * 1024;
     const size_t MIN_DIST = 2048;
 
     struct LrmSlot {
@@ -684,7 +898,7 @@ inline uint8_t best_record64_stride(const uint8_t* data, size_t len) {
                 if ((val >> 48) == 0 || (val >> 48) == 0xFFFF) {
                     raw_top0_count++;
                 }
-                if ((diff >> 48) == 0 || (diff >> 48) == 0xFFFF) {
+                if (val != prev_val && ((diff >> 48) == 0 || (diff >> 48) == 0xFFFF)) {
                     dif_top0_count++;
                 }
                 total++;
@@ -1096,10 +1310,15 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
         uint32_t usize;
         uint32_t crc;
         ByteVec pre_inflated;
+        bool is_zlib = false;
+        std::vector<uint32_t> idat_chunk_lens;
     };
 
     std::vector<Candidate> candidates;
     size_t pos = 0;
+    constexpr size_t MAX_TOTAL_INFLATED_NORM = 256ULL * 1024 * 1024;
+    const size_t MAX_TOTAL_INFLATED = all_levels ? (2048ULL * 1024 * 1024) : MAX_TOTAL_INFLATED_NORM;
+    size_t total_inflated_bytes = 0;
 #ifdef __AVX2__
     const __m256i vP = _mm256_set1_epi8('P');
     const __m256i vGz = _mm256_set1_epi8(0x1F);
@@ -1131,9 +1350,82 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
 
             if (method == 8 && (flags & 8) == 0 && csize >= 16 && usize > csize &&
                 usize <= 16 * 1024 * 1024 && data_off + csize <= len) {
-                candidates.push_back(Candidate{data_off, csize, usize, crc, {}});
+                if (total_inflated_bytes + usize > MAX_TOTAL_INFLATED) break;
+                total_inflated_bytes += usize;
+                candidates.push_back(Candidate{data_off, csize, usize, crc, {}, false, {}});
                 pos = data_off + csize; // non-overlapping jump
                 continue;
+            }
+        } else if (pos + 12 <= len && data[pos] == 'I' && data[pos + 1] == 'D' && data[pos + 2] == 'A' && data[pos + 3] == 'T' && pos >= 4) {
+            uint32_t clen = (static_cast<uint32_t>(data[pos - 4]) << 24) |
+                            (static_cast<uint32_t>(data[pos - 3]) << 16) |
+                            (static_cast<uint32_t>(data[pos - 2]) << 8) |
+                            static_cast<uint32_t>(data[pos - 1]);
+            size_t zoff = pos + 4;
+            if (clen >= 64 && clen <= 16 * 1024 * 1024 && zoff + clen + 4 <= len) {
+                uint8_t cmf = data[zoff], flg = data[zoff + 1];
+                if ((cmf & 0x0F) == 8 && (((static_cast<uint16_t>(cmf) << 8) | flg) % 31 == 0)) {
+                    std::vector<uint32_t> chunk_lens;
+                    chunk_lens.push_back(clen);
+                    size_t scan_end = zoff + clen;
+                    size_t total_z = clen;
+                    while (scan_end + 12 <= len &&
+                           data[scan_end + 8] == 'I' && data[scan_end + 9] == 'D' &&
+                           data[scan_end + 10] == 'A' && data[scan_end + 11] == 'T') {
+                        uint32_t next_clen = (static_cast<uint32_t>(data[scan_end + 4]) << 24) |
+                                             (static_cast<uint32_t>(data[scan_end + 5]) << 16) |
+                                             (static_cast<uint32_t>(data[scan_end + 6]) << 8) |
+                                             static_cast<uint32_t>(data[scan_end + 7]);
+                        size_t next_zoff = scan_end + 12;
+                        if (next_clen == 0 || total_z + next_clen > 16ULL * 1024 * 1024 || next_zoff + next_clen + 4 > len) break;
+                        chunk_lens.push_back(next_clen);
+                        total_z += next_clen;
+                        scan_end = next_zoff + next_clen;
+                    }
+
+                    ByteVec zconcat;
+                    const uint8_t* zin_ptr = data + zoff;
+                    size_t zin_len = clen;
+                    if (chunk_lens.size() >= 2) {
+                        zconcat.reserve(total_z);
+                        size_t cur_z = zoff;
+                        for (size_t ci = 0; ci < chunk_lens.size(); ++ci) {
+                            zconcat.insert(zconcat.end(), data + cur_z, data + cur_z + chunk_lens[ci]);
+                            cur_z += chunk_lens[ci] + 12;
+                        }
+                        zin_ptr = zconcat.data();
+                        zin_len = zconcat.size();
+                    }
+
+                    z_stream zs;
+                    std::memset(&zs, 0, sizeof(zs));
+                    if (inflateInit2(&zs, 15) == Z_OK) {
+                        ByteVec tmp;
+                        zs.next_in = const_cast<Bytef*>(zin_ptr);
+                        zs.avail_in = static_cast<uInt>(zin_len);
+                        int ret = Z_OK;
+                        while (ret == Z_OK && tmp.size() < 16ULL * 1024 * 1024) {
+                            size_t old_sz = tmp.size();
+                            tmp.resize(old_sz + 65536);
+                            zs.next_out = tmp.data() + old_sz;
+                            zs.avail_out = 65536;
+                            ret = inflate(&zs, Z_NO_FLUSH);
+                            tmp.resize(old_sz + (65536 - zs.avail_out));
+                        }
+                        if (ret == Z_STREAM_END && zs.total_in == zin_len && tmp.size() > zin_len) {
+                            uint32_t usz = static_cast<uint32_t>(tmp.size());
+                            inflateEnd(&zs);
+                            if (total_inflated_bytes + usz > MAX_TOTAL_INFLATED) break;
+                            total_inflated_bytes += usz;
+                            uint32_t span_len = static_cast<uint32_t>(scan_end - zoff);
+                            std::vector<uint32_t> multi_lens = (chunk_lens.size() >= 2) ? std::move(chunk_lens) : std::vector<uint32_t>{};
+                            candidates.push_back(Candidate{zoff, span_len, usz, 0, std::move(tmp), true, std::move(multi_lens)});
+                            pos = scan_end + 4;
+                            continue;
+                        }
+                        inflateEnd(&zs);
+                    }
+                }
             }
         } else if (data[pos] == 0x1F && data[pos + 1] == 0x8B && data[pos + 2] == 0x08) {
             uint8_t flg = data[pos + 3];
@@ -1187,7 +1479,9 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                                     uint32_t csz = static_cast<uint32_t>(zs.total_in);
                                     uint32_t usz = static_cast<uint32_t>(tmp.size());
                                     inflateEnd(&zs);
-                                    candidates.push_back(Candidate{hpos, csz, usz, gz_crc, std::move(tmp)});
+                                    if (total_inflated_bytes + usz > MAX_TOTAL_INFLATED) break;
+                                    total_inflated_bytes += usz;
+                                    candidates.push_back(Candidate{hpos, csz, usz, gz_crc, std::move(tmp), false, {}});
                                     pos = hpos + csz + 8;
                                     continue;
                                 }
@@ -1213,6 +1507,8 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
         uint8_t level;
         ByteVec raw_buf;
         bool valid;
+        std::vector<uint32_t> idat_chunk_lens;
+        std::vector<uint8_t> preflate_meta;
     };
 
     std::vector<VerifiedPatch> verified(candidates.size());
@@ -1225,6 +1521,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
         verified[i].usize = cand.usize;
         verified[i].level = 6;
         verified[i].valid = false;
+        verified[i].idat_chunk_lens = cand.idat_chunk_lens;
 
         ByteVec raw_buf;
         bool inflated_ok = false;
@@ -1250,29 +1547,121 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
 
         if (inflated_ok) {
             static constexpr int kLevels[9] = {6, 9, 8, 5, 1, 7, 4, 3, 2};
+            static constexpr int kStrats[3] = {Z_DEFAULT_STRATEGY, Z_FILTERED, Z_RLE};
             int n_levels = all_levels ? 9 : 5;
+            int n_strats = cand.is_zlib ? 3 : 1;
+            int wbits = cand.is_zlib ? 15 : -15;
             size_t redef_cap = cand.usize + 1024;
             std::unique_ptr<uint8_t[]> redef_buf(new uint8_t[redef_cap]);
-            for (int li = 0; li < n_levels; ++li) {
-                int lvl = kLevels[li];
-                z_stream ds;
-                std::memset(&ds, 0, sizeof(ds));
-                if (deflateInit2(&ds, lvl, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
-                    ds.next_in = raw_buf.data();
-                    ds.avail_in = static_cast<uInt>(cand.usize);
-                    ds.next_out = redef_buf.get();
-                    ds.avail_out = static_cast<uInt>(redef_cap);
+            for (int si = 0; si < n_strats && !verified[i].valid; ++si) {
+                for (int li = 0; li < n_levels; ++li) {
+                    int lvl = kLevels[li];
+                    z_stream ds;
+                    std::memset(&ds, 0, sizeof(ds));
+                    if (deflateInit2(&ds, lvl, Z_DEFLATED, wbits, 8, kStrats[si]) == Z_OK) {
+                        ds.next_in = raw_buf.data();
+                        ds.avail_in = static_cast<uInt>(cand.usize);
+                        ds.next_out = redef_buf.get();
+                        ds.avail_out = static_cast<uInt>(redef_cap);
 
-                    int dret = deflate(&ds, Z_FINISH);
-                    uInt redef_len = ds.total_out;
-                    deflateEnd(&ds);
+                        int dret = deflate(&ds, Z_FINISH);
+                        uInt redef_len = ds.total_out;
+                        deflateEnd(&ds);
 
-                    if (dret == Z_STREAM_END && redef_len == cand.csize &&
-                        std::memcmp(redef_buf.get(), data + cand.data_off, cand.csize) == 0) {
-                        verified[i].level = static_cast<uint8_t>(lvl);
-                        verified[i].raw_buf = std::move(raw_buf);
+                        bool exact_match = false;
+                        if (dret == Z_STREAM_END) {
+                            if (cand.idat_chunk_lens.empty()) {
+                                exact_match = (redef_len == cand.csize &&
+                                               std::memcmp(redef_buf.get(), data + cand.data_off, cand.csize) == 0);
+                            } else {
+                                size_t sum_cl = 0;
+                                for (uint32_t cl : cand.idat_chunk_lens) sum_cl += cl;
+                                if (redef_len == sum_cl &&
+                                    sum_cl + 12 * (cand.idat_chunk_lens.size() - 1) == cand.csize) {
+                                    exact_match = true;
+                                    size_t r_off = 0, d_off = cand.data_off;
+                                    for (size_t ci = 0; ci < cand.idat_chunk_lens.size(); ++ci) {
+                                        uint32_t cl = cand.idat_chunk_lens[ci];
+                                        if (std::memcmp(redef_buf.get() + r_off, data + d_off, cl) != 0) {
+                                            exact_match = false;
+                                            break;
+                                        }
+                                        r_off += cl;
+                                        d_off += cl;
+                                        if (ci + 1 < cand.idat_chunk_lens.size()) {
+                                            uint32_t expected_crc = static_cast<uint32_t>(
+                                                crc32(crc32(0L, reinterpret_cast<const Bytef*>("IDAT"), 4),
+                                                      data + d_off - cl, cl));
+                                            uint32_t got_crc = (static_cast<uint32_t>(data[d_off]) << 24) |
+                                                               (static_cast<uint32_t>(data[d_off + 1]) << 16) |
+                                                               (static_cast<uint32_t>(data[d_off + 2]) << 8) |
+                                                               static_cast<uint32_t>(data[d_off + 3]);
+                                            if (got_crc != expected_crc) {
+                                                exact_match = false;
+                                                break;
+                                            }
+                                            d_off += 12;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (exact_match) {
+                            uint8_t packed_lvl = static_cast<uint8_t>(lvl & 0x0F);
+                            if (cand.is_zlib) packed_lvl |= 0x10u;
+                            packed_lvl |= static_cast<uint8_t>((si & 0x03) << 5);
+                            if (!cand.idat_chunk_lens.empty()) packed_lvl |= 0x80u;
+                            verified[i].level = packed_lvl;
+                            verified[i].raw_buf = std::move(raw_buf);
+                            verified[i].valid = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!verified[i].valid && !cand.is_zlib && cand.idat_chunk_lens.empty()) {
+                std::vector<unsigned char> comp_in(data + cand.data_off, data + cand.data_off + cand.csize);
+                std::vector<unsigned char> unpacked, recon_meta;
+                if (preflate_decode(unpacked, recon_meta, comp_in) &&
+                    unpacked.size() == cand.usize &&
+                    recon_meta.size() < cand.csize / 2 &&
+                    crc32(0L, unpacked.data(), static_cast<uInt>(unpacked.size())) == cand.crc) {
+                    std::vector<unsigned char> re_comp;
+                    if (preflate_reencode(re_comp, recon_meta, unpacked) &&
+                        re_comp.size() == cand.csize &&
+                        std::memcmp(re_comp.data(), data + cand.data_off, cand.csize) == 0) {
+                        verified[i].level = 0x40u;
+                        verified[i].raw_buf.assign(unpacked.begin(), unpacked.end());
+                        verified[i].preflate_meta = std::move(recon_meta);
                         verified[i].valid = true;
-                        break;
+                    }
+                }
+            } else if (!verified[i].valid && cand.is_zlib && cand.idat_chunk_lens.empty() && cand.csize > 6) {
+                std::vector<unsigned char> comp_in(data + cand.data_off + 2, data + cand.data_off + cand.csize - 4);
+                std::vector<unsigned char> unpacked, recon_meta;
+                if (preflate_decode(unpacked, recon_meta, comp_in) &&
+                    unpacked.size() == cand.usize &&
+                    recon_meta.size() + 2 < cand.csize / 2) {
+                    uLong adl = adler32(1L, unpacked.data(), static_cast<uInt>(unpacked.size()));
+                    const uint8_t* adl_ptr = data + cand.data_off + cand.csize - 4;
+                    uint32_t orig_adl = (static_cast<uint32_t>(adl_ptr[0]) << 24) |
+                                        (static_cast<uint32_t>(adl_ptr[1]) << 16) |
+                                        (static_cast<uint32_t>(adl_ptr[2]) << 8) |
+                                        static_cast<uint32_t>(adl_ptr[3]);
+                    std::vector<unsigned char> re_comp;
+                    if (static_cast<uint32_t>(adl) == orig_adl &&
+                        preflate_reencode(re_comp, recon_meta, unpacked) &&
+                        re_comp.size() == cand.csize - 6 &&
+                        std::memcmp(re_comp.data(), data + cand.data_off + 2, cand.csize - 6) == 0) {
+                        std::vector<uint8_t> full_meta;
+                        full_meta.reserve(2 + recon_meta.size());
+                        full_meta.push_back(data[cand.data_off]);
+                        full_meta.push_back(data[cand.data_off + 1]);
+                        full_meta.insert(full_meta.end(), recon_meta.begin(), recon_meta.end());
+                        verified[i].level = 0x50u;
+                        verified[i].raw_buf.assign(unpacked.begin(), unpacked.end());
+                        verified[i].preflate_meta = std::move(full_meta);
+                        verified[i].valid = true;
                     }
                 }
             }
@@ -1280,15 +1669,34 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
     }
 
     std::vector<ZipPatch> patches;
+    std::vector<std::vector<uint32_t>> multi_idat_lists;
+    std::vector<std::vector<uint8_t>> preflate_meta_lists;
+    size_t total_tr_len = 0;
+    size_t est_cursor = 0;
+    for (const auto& v : verified) {
+        if (!v.valid) continue;
+        total_tr_len += (v.data_off - est_cursor) + v.raw_buf.size();
+        est_cursor = v.data_off + v.csize;
+    }
+    total_tr_len += (len - est_cursor);
+
     ByteVec transformed;
+    transformed.reserve(total_tr_len);
     size_t prev_cursor = 0;
 
-    for (const auto& v : verified) {
+    for (auto& v : verified) {
         if (!v.valid) continue;
         transformed.insert(transformed.end(), data + prev_cursor, data + v.data_off);
         transformed.insert(transformed.end(), v.raw_buf.begin(), v.raw_buf.end());
+        ByteVec().swap(v.raw_buf);
 
         patches.push_back(ZipPatch{static_cast<uint64_t>(v.data_off), v.csize, v.usize, v.level});
+        if (v.level & 0x80u) {
+            multi_idat_lists.push_back(v.idat_chunk_lens);
+        }
+        if (v.level & 0x40u) {
+            preflate_meta_lists.push_back(std::move(v.preflate_meta));
+        }
         prev_cursor = v.data_off + v.csize;
     }
 
@@ -1307,6 +1715,25 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
     res.patch_meta.resize(4 + patches.size() * sizeof(ZipPatch));
     std::memcpy(res.patch_meta.data(), &num_p, 4);
     std::memcpy(res.patch_meta.data() + 4, patches.data(), patches.size() * sizeof(ZipPatch));
+    if (!multi_idat_lists.empty()) {
+        res.patch_meta.insert(res.patch_meta.end(), {'P', 'I', 'D', 'T'});
+        for (const auto& cl_vec : multi_idat_lists) {
+            uint32_t nc = static_cast<uint32_t>(cl_vec.size());
+            const uint8_t* pnc = reinterpret_cast<const uint8_t*>(&nc);
+            res.patch_meta.insert(res.patch_meta.end(), pnc, pnc + 4);
+            const uint8_t* pcl = reinterpret_cast<const uint8_t*>(cl_vec.data());
+            res.patch_meta.insert(res.patch_meta.end(), pcl, pcl + nc * sizeof(uint32_t));
+        }
+    }
+    if (!preflate_meta_lists.empty()) {
+        res.patch_meta.insert(res.patch_meta.end(), {'P', 'P', 'F', 'L'});
+        for (const auto& pm_vec : preflate_meta_lists) {
+            uint32_t mlen = static_cast<uint32_t>(pm_vec.size());
+            const uint8_t* pml = reinterpret_cast<const uint8_t*>(&mlen);
+            res.patch_meta.insert(res.patch_meta.end(), pml, pml + 4);
+            res.patch_meta.insert(res.patch_meta.end(), pm_vec.begin(), pm_vec.end());
+        }
+    }
 
     return res;
 }
@@ -1320,10 +1747,42 @@ inline bool zip_precomp_decode(const uint8_t* transformed, size_t tr_len,
     if (!patch_meta || pm_len < 4) return false;
 
     uint32_t num_patches = read_le32(patch_meta);
-    if (pm_len < 4 + num_patches * sizeof(ZipPatch)) return false;
+    size_t base_meta_len = 4 + static_cast<size_t>(num_patches) * sizeof(ZipPatch);
+    if (pm_len < base_meta_len) return false;
 
     std::vector<ZipPatch> patches(num_patches);
     std::memcpy(patches.data(), patch_meta + 4, num_patches * sizeof(ZipPatch));
+
+    std::vector<std::vector<uint32_t>> patch_idat_lens(num_patches);
+    size_t extra_off = base_meta_len;
+    if (pm_len >= extra_off + 4 && std::memcmp(patch_meta + extra_off, "PIDT", 4) == 0) {
+        extra_off += 4;
+        for (uint32_t i = 0; i < num_patches; ++i) {
+            if (patches[i].level & 0x80u) {
+                if (extra_off + 4 > pm_len) return false;
+                uint32_t nc = read_le32(patch_meta + extra_off);
+                extra_off += 4;
+                if (extra_off + static_cast<size_t>(nc) * 4 > pm_len) return false;
+                patch_idat_lens[i].resize(nc);
+                std::memcpy(patch_idat_lens[i].data(), patch_meta + extra_off, static_cast<size_t>(nc) * 4);
+                extra_off += static_cast<size_t>(nc) * 4;
+            }
+        }
+    }
+    std::vector<std::vector<uint8_t>> patch_preflate_meta(num_patches);
+    if (pm_len >= extra_off + 4 && std::memcmp(patch_meta + extra_off, "PPFL", 4) == 0) {
+        extra_off += 4;
+        for (uint32_t i = 0; i < num_patches; ++i) {
+            if (patches[i].level & 0x40u) {
+                if (extra_off + 4 > pm_len) return false;
+                uint32_t mlen = read_le32(patch_meta + extra_off);
+                extra_off += 4;
+                if (extra_off + mlen > pm_len) return false;
+                patch_preflate_meta[i].assign(patch_meta + extra_off, patch_meta + extra_off + mlen);
+                extra_off += mlen;
+            }
+        }
+    }
 
     size_t tr_cursor = 0;
     size_t prev_orig_off = 0;
@@ -1334,6 +1793,7 @@ inline bool zip_precomp_decode(const uint8_t* transformed, size_t tr_len,
         uint64_t orig_comp_off;
         uint32_t orig_comp_len;
         uint8_t level;
+        uint32_t patch_idx;
     };
 
     std::vector<PatchDecodeInfo> dec_infos(num_patches);
@@ -1351,7 +1811,7 @@ inline bool zip_precomp_decode(const uint8_t* transformed, size_t tr_len,
         tr_cursor += gap_len;
 
         if (tr_cursor + p.uncomp_len > tr_len) return false;
-        dec_infos[i] = PatchDecodeInfo{tr_cursor, p.uncomp_len, p.orig_comp_off, p.orig_comp_len, p.level};
+        dec_infos[i] = PatchDecodeInfo{tr_cursor, p.uncomp_len, p.orig_comp_off, p.orig_comp_len, p.level, i};
         tr_cursor += p.uncomp_len;
         prev_orig_off = p.orig_comp_off + p.orig_comp_len;
     }
@@ -1373,25 +1833,119 @@ inline bool zip_precomp_decode(const uint8_t* transformed, size_t tr_len,
     #pragma omp parallel for schedule(dynamic, 1)
     for (int idx = 0; idx < static_cast<int>(num_patches); ++idx) {
         const auto& info = dec_infos[order[idx]];
+        int lvl = info.level & 0x0F;
+        int wbits = (info.level & 0x10) ? 15 : -15;
+        int strat_idx = (info.level >> 5) & 0x03;
+        int strat = (strat_idx == 1) ? Z_FILTERED : ((strat_idx == 2) ? Z_RLE : Z_DEFAULT_STRATEGY);
+        bool is_multi_idat = (info.level & 0x80u) != 0;
+        bool is_preflate = (info.level & 0x40u) != 0;
+        const auto& chunk_lens = patch_idat_lens[info.patch_idx];
+        if (is_preflate) {
+            bool is_zlib_pf = (info.level & 0x10u) != 0;
+            std::vector<unsigned char> unpacked_in(transformed + info.tr_raw_src, transformed + info.tr_raw_src + info.uncomp_len);
+            const auto& pm = patch_preflate_meta[info.patch_idx];
+            if (!is_zlib_pf) {
+                std::vector<unsigned char> re_comp;
+                if (!preflate_reencode(re_comp, pm, unpacked_in) ||
+                    re_comp.size() != info.orig_comp_len) {
+                    #pragma omp atomic write
+                    decode_ok = false;
+                } else {
+                    std::memcpy(out.data() + info.orig_comp_off, re_comp.data(), info.orig_comp_len);
+                }
+            } else {
+                std::vector<unsigned char> re_comp;
+                if (pm.size() < 2 || info.orig_comp_len <= 6 ||
+                    !preflate_reencode(re_comp, std::vector<unsigned char>(pm.begin() + 2, pm.end()), unpacked_in) ||
+                    re_comp.size() != info.orig_comp_len - 6) {
+                    #pragma omp atomic write
+                    decode_ok = false;
+                } else {
+                    uint8_t* dst = out.data() + info.orig_comp_off;
+                    dst[0] = pm[0];
+                    dst[1] = pm[1];
+                    std::memcpy(dst + 2, re_comp.data(), re_comp.size());
+                    uLong adl = adler32(1L, unpacked_in.data(), static_cast<uInt>(unpacked_in.size()));
+                    uint8_t* adl_dst = dst + info.orig_comp_len - 4;
+                    adl_dst[0] = static_cast<uint8_t>((adl >> 24) & 0xFF);
+                    adl_dst[1] = static_cast<uint8_t>((adl >> 16) & 0xFF);
+                    adl_dst[2] = static_cast<uint8_t>((adl >> 8) & 0xFF);
+                    adl_dst[3] = static_cast<uint8_t>(adl & 0xFF);
+                }
+            }
+            continue;
+        }
         z_stream ds;
         std::memset(&ds, 0, sizeof(ds));
-        if (deflateInit2(&ds, info.level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
-            ds.next_in = const_cast<Bytef*>(transformed + info.tr_raw_src);
-            ds.avail_in = static_cast<uInt>(info.uncomp_len);
-            ds.next_out = out.data() + info.orig_comp_off;
-            ds.avail_out = static_cast<uInt>(info.orig_comp_len);
+        if (!is_multi_idat) {
+            if (deflateInit2(&ds, lvl, Z_DEFLATED, wbits, 8, strat) == Z_OK) {
+                ds.next_in = const_cast<Bytef*>(transformed + info.tr_raw_src);
+                ds.avail_in = static_cast<uInt>(info.uncomp_len);
+                ds.next_out = out.data() + info.orig_comp_off;
+                ds.avail_out = static_cast<uInt>(info.orig_comp_len);
 
-            int dret = deflate(&ds, Z_FINISH);
-            uInt redef_len = ds.total_out;
-            deflateEnd(&ds);
+                int dret = deflate(&ds, Z_FINISH);
+                uInt redef_len = ds.total_out;
+                deflateEnd(&ds);
 
-            if (dret != Z_STREAM_END || redef_len != info.orig_comp_len) {
+                if (dret != Z_STREAM_END || redef_len != info.orig_comp_len) {
+                    #pragma omp atomic write
+                    decode_ok = false;
+                }
+            } else {
                 #pragma omp atomic write
                 decode_ok = false;
             }
         } else {
-            #pragma omp atomic write
-            decode_ok = false;
+            size_t sum_cl = 0;
+            for (uint32_t cl : chunk_lens) sum_cl += cl;
+            if (chunk_lens.size() < 2 || sum_cl + 12 * (chunk_lens.size() - 1) != info.orig_comp_len) {
+                #pragma omp atomic write
+                decode_ok = false;
+            } else {
+                ByteVec redef_buf(sum_cl + 1024);
+                if (deflateInit2(&ds, lvl, Z_DEFLATED, wbits, 8, strat) == Z_OK) {
+                    ds.next_in = const_cast<Bytef*>(transformed + info.tr_raw_src);
+                    ds.avail_in = static_cast<uInt>(info.uncomp_len);
+                    ds.next_out = redef_buf.data();
+                    ds.avail_out = static_cast<uInt>(redef_buf.size());
+                    int dret = deflate(&ds, Z_FINISH);
+                    uInt redef_len = ds.total_out;
+                    deflateEnd(&ds);
+                    if (dret != Z_STREAM_END || redef_len != sum_cl) {
+                        #pragma omp atomic write
+                        decode_ok = false;
+                    } else {
+                        uint8_t* dst = out.data() + info.orig_comp_off;
+                        size_t r_off = 0, d_off = 0;
+                        for (size_t ci = 0; ci < chunk_lens.size(); ++ci) {
+                            uint32_t cl = chunk_lens[ci];
+                            std::memcpy(dst + d_off, redef_buf.data() + r_off, cl);
+                            r_off += cl;
+                            d_off += cl;
+                            if (ci + 1 < chunk_lens.size()) {
+                                uint32_t c = static_cast<uint32_t>(
+                                    crc32(crc32(0L, reinterpret_cast<const Bytef*>("IDAT"), 4),
+                                          dst + d_off - cl, cl));
+                                dst[d_off + 0] = static_cast<uint8_t>((c >> 24) & 0xFF);
+                                dst[d_off + 1] = static_cast<uint8_t>((c >> 16) & 0xFF);
+                                dst[d_off + 2] = static_cast<uint8_t>((c >> 8) & 0xFF);
+                                dst[d_off + 3] = static_cast<uint8_t>(c & 0xFF);
+                                uint32_t next_cl = chunk_lens[ci + 1];
+                                dst[d_off + 4] = static_cast<uint8_t>((next_cl >> 24) & 0xFF);
+                                dst[d_off + 5] = static_cast<uint8_t>((next_cl >> 16) & 0xFF);
+                                dst[d_off + 6] = static_cast<uint8_t>((next_cl >> 8) & 0xFF);
+                                dst[d_off + 7] = static_cast<uint8_t>(next_cl & 0xFF);
+                                dst[d_off + 8] = 'I'; dst[d_off + 9] = 'D'; dst[d_off + 10] = 'A'; dst[d_off + 11] = 'T';
+                                d_off += 12;
+                            }
+                        }
+                    }
+                } else {
+                    #pragma omp atomic write
+                    decode_ok = false;
+                }
+            }
         }
     }
 
@@ -1741,6 +2295,495 @@ inline bool tar_demux_decode(const uint8_t* meta, size_t meta_len,
     }
 
     return out_cursor == orig_size;
+}
+
+inline bool is_incompressible_file(const uint8_t* data, size_t len) {
+    if (!data || len < 4096) return false;
+    // Fast magic checks for already-compressed media & archives
+    if (len >= 12) {
+        if ((data[0] == 'F' && data[1] == 'S' && data[2] == 'B' && data[3] == '5') ||
+            (data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S') ||
+            (data[0] == 'f' && data[1] == 'L' && data[2] == 'a' && data[3] == 'C') ||
+            (data[0] == 'I' && data[1] == 'D' && data[2] == '3') ||
+            (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) ||
+            (data[0] == '7' && data[1] == 'z' && data[2] == 0xBC && data[3] == 0xAF) ||
+            (data[0] == 'R' && data[1] == 'a' && data[2] == 'r' && data[3] == '!') ||
+            (data[0] == 0x28 && data[1] == 0xB5 && data[2] == 0x2F && data[3] == 0xFD) ||
+            (data[0] == 0xFD && data[1] == '7' && data[2] == 'z' && data[3] == 'X' && data[4] == 'Z') ||
+            (data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p') ||
+            (data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+             data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P')) {
+            return true;
+        }
+    }
+    if (len < 65536) return false;
+    // Multi-slice 16 KB zlib level-1 probe: only mark incompressible if ALL slices are >= 99%
+    const size_t sample_len = 16384;
+    const size_t thresh = (sample_len * 99ULL) / 100ULL;
+    uLongf bound = compressBound(static_cast<uLong>(sample_len));
+    ByteVec tmp(bound);
+    if (len >= 256 * 1024) {
+        const size_t pos5[5] = { len * 10 / 100, len * 30 / 100, len * 50 / 100, len * 70 / 100, len * 90 / 100 };
+        for (int s = 0; s < 5; ++s) {
+            size_t off = std::min(pos5[s], len - sample_len);
+            uLongf dst_len = bound;
+            if (compress2(tmp.data(), &dst_len, data + off, static_cast<uLong>(sample_len), 1) != Z_OK || dst_len < thresh) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const size_t off = (len - sample_len) / 2;
+    uLongf dst_len = bound;
+    if (compress2(tmp.data(), &dst_len, data + off, static_cast<uLong>(sample_len), 1) == Z_OK) {
+        return dst_len >= thresh;
+    }
+    return false;
+}
+
+// Lossless WAV PCM16 (mono/stereo) channel-separated delta + byte-plane split
+struct MediaFilterResult {
+    bool applied = false;
+    ByteVec data; // [4B magic "PPCM"|"PRGB"][8B orig_len][header + payload...]
+};
+
+inline MediaFilterResult pcm16_delta_encode(const uint8_t* data, size_t len) {
+    MediaFilterResult res;
+    if (!data || len < 44 + 16384) return res;
+    if (std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WAVE", 4) != 0) return res;
+
+    size_t pos = 12;
+    uint16_t audio_fmt = 0, num_ch = 0, bps = 0;
+    bool found_fmt = false;
+    size_t data_off = 0, data_sz = 0;
+    while (pos + 8 <= len) {
+        uint32_t csz = read_le32(data + pos + 4);
+        if (std::memcmp(data + pos, "fmt ", 4) == 0 && csz >= 16 && pos + 8 + csz <= len) {
+            audio_fmt = read_le16(data + pos + 8);
+            num_ch = read_le16(data + pos + 10);
+            bps = read_le16(data + pos + 22);
+            found_fmt = true;
+        } else if (std::memcmp(data + pos, "data", 4) == 0 && pos + 8 + csz <= len) {
+            data_off = pos + 8;
+            data_sz = csz;
+            break;
+        }
+        pos += 8 + static_cast<size_t>(csz) + (csz & 1u);
+    }
+    if (!found_fmt || audio_fmt != 1 || bps != 16 || (num_ch != 1 && num_ch != 2) || data_sz < 16384) return res;
+
+    size_t frame_bytes = static_cast<size_t>(num_ch) * 2;
+    size_t num_frames = data_sz / frame_bytes;
+    size_t pcm_bytes = num_frames * frame_bytes;
+    size_t tail_off = data_off + pcm_bytes;
+    size_t tail_len = len - tail_off;
+
+    // Container: [4B "PPCM"][8B orig_len][4B data_off][4B pcm_bytes][1B num_ch][data_off hdr][lo_plane][hi_plane][tail]
+    res.data.resize(21 + data_off + pcm_bytes + tail_len);
+    uint8_t* out = res.data.data();
+    std::memcpy(out, "PPCM", 4);
+    write_le64(out + 4, static_cast<uint64_t>(len));
+    uint32_t doff32 = static_cast<uint32_t>(data_off);
+    uint32_t pbytes32 = static_cast<uint32_t>(pcm_bytes);
+    std::memcpy(out + 12, &doff32, 4);
+    std::memcpy(out + 16, &pbytes32, 4);
+    out[20] = static_cast<uint8_t>(num_ch);
+    std::memcpy(out + 21, data, data_off);
+
+    uint8_t* lo = out + 21 + data_off;
+    uint8_t* hi = lo + (pcm_bytes / 2);
+    const uint8_t* src = data + data_off;
+
+    int16_t prev[2] = {0, 0};
+    for (size_t f = 0; f < num_frames; ++f) {
+        for (uint16_t ch = 0; ch < num_ch; ++ch) {
+            int16_t s = static_cast<int16_t>(read_le16(src + (f * num_ch + ch) * 2));
+            uint16_t d = static_cast<uint16_t>(s - prev[ch]);
+            prev[ch] = s;
+            size_t idx = f * num_ch + ch;
+            lo[idx] = static_cast<uint8_t>(d & 0xFF);
+            hi[idx] = static_cast<uint8_t>((d >> 8) & 0xFF);
+        }
+    }
+    if (tail_len > 0) {
+        std::memcpy(out + 21 + data_off + pcm_bytes, data + tail_off, tail_len);
+    }
+    res.applied = true;
+    return res;
+}
+
+inline bool pcm16_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec) {
+    if (!src || len < 21 || std::memcmp(src, "PPCM", 4) != 0) return false;
+    uint64_t orig_len = read_le64(src + 4);
+    uint32_t data_off = read_le32(src + 12);
+    uint32_t pcm_bytes = read_le32(src + 16);
+    uint8_t num_ch = src[20];
+    if ((num_ch != 1 && num_ch != 2) || static_cast<size_t>(21) + data_off + pcm_bytes > len) return false;
+    size_t tail_len = len - (21 + data_off + pcm_bytes);
+    if (static_cast<uint64_t>(data_off) + pcm_bytes + tail_len != orig_len) return false;
+
+    out_vec.resize(static_cast<size_t>(orig_len));
+    uint8_t* dst = out_vec.data();
+    std::memcpy(dst, src + 21, data_off);
+
+    const uint8_t* lo = src + 21 + data_off;
+    const uint8_t* hi = lo + (pcm_bytes / 2);
+    size_t num_frames = pcm_bytes / (static_cast<size_t>(num_ch) * 2);
+    uint8_t* pcm_dst = dst + data_off;
+
+    int16_t prev[2] = {0, 0};
+    for (size_t f = 0; f < num_frames; ++f) {
+        for (uint16_t ch = 0; ch < num_ch; ++ch) {
+            size_t idx = f * num_ch + ch;
+            uint16_t d = static_cast<uint16_t>(lo[idx]) | (static_cast<uint16_t>(hi[idx]) << 8);
+            int16_t s = static_cast<int16_t>(static_cast<uint16_t>(prev[ch]) + d);
+            prev[ch] = s;
+            uint16_t u = static_cast<uint16_t>(s);
+            pcm_dst[idx * 2] = static_cast<uint8_t>(u & 0xFF);
+            pcm_dst[idx * 2 + 1] = static_cast<uint8_t>((u >> 8) & 0xFF);
+        }
+    }
+    if (tail_len > 0) {
+        std::memcpy(dst + data_off + pcm_bytes, src + 21 + data_off + pcm_bytes, tail_len);
+    }
+    return true;
+}
+
+// Probe 3 x 16 KB slices for 4-byte (RGBA32) or 3-byte (RGB24) pixel correlation
+inline uint8_t detect_rgba_channels(const uint8_t* data, size_t len) {
+    if (!data || len < 65536) return 0;
+    const size_t sl = 16384;
+    const size_t offs[3] = { len / 6, len / 2, (len * 5) / 6 };
+    uint8_t best_ch = 0;
+    double best_ratio = 0.70;
+    for (uint8_t ch : {4, 3}) {
+        uint64_t diff1 = 0, diffc = 0;
+        for (int s = 0; s < 3; ++s) {
+            size_t o = std::min(offs[s], len - sl);
+            const uint8_t* p = data + o;
+            for (size_t i = ch; i < sl; ++i) {
+                diff1 += static_cast<uint64_t>(std::abs(static_cast<int>(p[i]) - static_cast<int>(p[i - 1])));
+                diffc += static_cast<uint64_t>(std::abs(static_cast<int>(p[i]) - static_cast<int>(p[i - ch])));
+            }
+        }
+        if (diff1 > 0) {
+            double r = static_cast<double>(diffc) / static_cast<double>(diff1);
+            if (r < best_ratio) {
+                best_ratio = r;
+                best_ch = ch;
+            }
+        }
+    }
+    return best_ch;
+}
+
+// Lossless Raw RGB24 / RGBA32 planar channel separation + adaptive SubGreen + horizontal byte delta
+inline MediaFilterResult rgba_delta_encode(const uint8_t* data, size_t len) {
+    MediaFilterResult res;
+    uint8_t best_ch = detect_rgba_channels(data, len);
+    if (best_ch == 0) return res;
+
+    bool use_subgreen = false;
+    {
+        const size_t sl = 16384;
+        const size_t offs[3] = { len / 6, len / 2, (len * 5) / 6 };
+        uint64_t plain_sum = 0, sg_sum = 0;
+        for (int s = 0; s < 3; ++s) {
+            size_t o = std::min(offs[s], len - sl);
+            const uint8_t* p = data + o;
+            for (size_t i = best_ch; i + best_ch <= sl; i += best_ch) {
+                int dr = static_cast<int>(p[i]) - static_cast<int>(p[i - best_ch]);
+                int db = static_cast<int>(p[i + 2]) - static_cast<int>(p[i + 2 - best_ch]);
+                plain_sum += static_cast<uint64_t>(std::abs(dr) + std::abs(db));
+
+                uint8_t sg_r_cur = static_cast<uint8_t>(p[i] - p[i + 1]);
+                uint8_t sg_r_prv = static_cast<uint8_t>(p[i - best_ch] - p[i + 1 - best_ch]);
+                uint8_t sg_b_cur = static_cast<uint8_t>(p[i + 2] - p[i + 1]);
+                uint8_t sg_b_prv = static_cast<uint8_t>(p[i + 2 - best_ch] - p[i + 1 - best_ch]);
+                sg_sum += static_cast<uint64_t>(
+                    std::abs(static_cast<int>(sg_r_cur) - static_cast<int>(sg_r_prv)) +
+                    std::abs(static_cast<int>(sg_b_cur) - static_cast<int>(sg_b_prv)));
+            }
+        }
+        use_subgreen = (sg_sum * 100ULL < plain_sum * 95ULL);
+    }
+
+    size_t pixels = len / best_ch;
+    size_t aligned = pixels * best_ch;
+    size_t tail = len - aligned;
+    // Container: [4B "PRGB"][8B orig_len][1B ch|subgreen_flag][planar delta bytes][tail]
+    res.data.resize(13 + len);
+    uint8_t* out = res.data.data();
+    std::memcpy(out, "PRGB", 4);
+    write_le64(out + 4, static_cast<uint64_t>(len));
+    out[12] = best_ch | (use_subgreen ? 0x80u : 0x00u);
+    uint8_t* planes = out + 13;
+
+    for (uint8_t c = 0; c < best_ch; ++c) {
+        uint8_t* dst = planes + static_cast<size_t>(c) * pixels;
+        uint8_t prev = 0;
+        if (use_subgreen && (c == 0 || c == 2)) {
+            for (size_t i = 0; i < pixels; ++i) {
+                uint8_t v = static_cast<uint8_t>(data[i * best_ch + c] - data[i * best_ch + 1]);
+                dst[i] = static_cast<uint8_t>(v - prev);
+                prev = v;
+            }
+        } else {
+            for (size_t i = 0; i < pixels; ++i) {
+                uint8_t v = data[i * best_ch + c];
+                dst[i] = static_cast<uint8_t>(v - prev);
+                prev = v;
+            }
+        }
+    }
+    if (tail > 0) {
+        std::memcpy(planes + aligned, data + aligned, tail);
+    }
+    res.applied = true;
+    return res;
+}
+
+inline bool rgba_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec) {
+    if (!src || len < 13 || std::memcmp(src, "PRGB", 4) != 0) return false;
+    uint64_t orig_len = read_le64(src + 4);
+    uint8_t raw_ch = src[12];
+    bool use_subgreen = (raw_ch & 0x80u) != 0;
+    uint8_t ch = raw_ch & 0x7Fu;
+    if ((ch != 3 && ch != 4) || orig_len + 13 != len) return false;
+
+    size_t pixels = static_cast<size_t>(orig_len) / ch;
+    size_t aligned = pixels * ch;
+    size_t tail = static_cast<size_t>(orig_len) - aligned;
+
+    out_vec.resize(static_cast<size_t>(orig_len));
+    uint8_t* dst = out_vec.data();
+    const uint8_t* planes = src + 13;
+
+    for (uint8_t c = 0; c < ch; ++c) {
+        const uint8_t* p = planes + static_cast<size_t>(c) * pixels;
+        uint8_t prev = 0;
+        for (size_t i = 0; i < pixels; ++i) {
+            prev = static_cast<uint8_t>(prev + p[i]);
+            dst[i * ch + c] = prev;
+        }
+    }
+    if (use_subgreen) {
+        for (size_t i = 0; i < pixels; ++i) {
+            uint8_t g = dst[i * ch + 1];
+            dst[i * ch + 0] = static_cast<uint8_t>(dst[i * ch + 0] + g);
+            dst[i * ch + 2] = static_cast<uint8_t>(dst[i * ch + 2] + g);
+        }
+    }
+    if (tail > 0) {
+        std::memcpy(dst + aligned, planes + aligned, tail);
+    }
+    return true;
+}
+
+// Lossless uncompressed BMP 24/32-bit header-preserving planar delta + adaptive SubGreen
+inline MediaFilterResult bmp_delta_encode(const uint8_t* data, size_t len) {
+    MediaFilterResult res;
+    if (!data || len < 54 + 16384 || data[0] != 'B' || data[1] != 'M') return res;
+    uint32_t pixel_off = read_le32(data + 10);
+    uint32_t dib_sz = read_le32(data + 14);
+    if (dib_sz < 40 || pixel_off < 54 || pixel_off >= len) return res;
+    uint16_t bpp = read_le16(data + 28);
+    uint32_t comp = read_le32(data + 30);
+    uint32_t bf_size = read_le32(data + 2);
+    if (bf_size != len || comp != 0 || (bpp != 24 && bpp != 32)) return res;
+    size_t pixel_bytes = len - pixel_off;
+    if (pixel_bytes < 16384) return res;
+
+    uint8_t ch = static_cast<uint8_t>(bpp / 8);
+    size_t pixels = pixel_bytes / ch;
+    size_t aligned = pixels * ch;
+    size_t tail = pixel_bytes - aligned;
+
+    const uint8_t* src = data + pixel_off;
+    bool use_subgreen = false;
+    {
+        size_t probe_px = std::min<size_t>(pixels, 16384);
+        uint64_t plain_sum = 0, sg_sum = 0;
+        for (size_t i = 1; i < probe_px; ++i) {
+            const uint8_t* cur = src + i * ch;
+            const uint8_t* prv = cur - ch;
+            plain_sum += static_cast<uint64_t>(
+                std::abs(static_cast<int>(cur[0]) - static_cast<int>(prv[0])) +
+                std::abs(static_cast<int>(cur[2]) - static_cast<int>(prv[2])));
+            uint8_t sg0_c = static_cast<uint8_t>(cur[0] - cur[1]);
+            uint8_t sg0_p = static_cast<uint8_t>(prv[0] - prv[1]);
+            uint8_t sg2_c = static_cast<uint8_t>(cur[2] - cur[1]);
+            uint8_t sg2_p = static_cast<uint8_t>(prv[2] - prv[1]);
+            sg_sum += static_cast<uint64_t>(
+                std::abs(static_cast<int>(sg0_c) - static_cast<int>(sg0_p)) +
+                std::abs(static_cast<int>(sg2_c) - static_cast<int>(sg2_p)));
+        }
+        use_subgreen = (sg_sum * 100ULL < plain_sum * 95ULL);
+    }
+
+    // Container: [4B "PBMP"][8B orig_len][4B pixel_off][1B ch|subgreen_flag][header][planar delta][tail]
+    res.data.resize(17 + len);
+    uint8_t* out = res.data.data();
+    std::memcpy(out, "PBMP", 4);
+    write_le64(out + 4, static_cast<uint64_t>(len));
+    std::memcpy(out + 12, &pixel_off, 4);
+    out[16] = ch | (use_subgreen ? 0x80u : 0x00u);
+    std::memcpy(out + 17, data, pixel_off);
+
+    uint8_t* planes = out + 17 + pixel_off;
+    for (uint8_t c = 0; c < ch; ++c) {
+        uint8_t* dst = planes + static_cast<size_t>(c) * pixels;
+        uint8_t prev = 0;
+        if (use_subgreen && (c == 0 || c == 2)) {
+            for (size_t i = 0; i < pixels; ++i) {
+                uint8_t v = static_cast<uint8_t>(src[i * ch + c] - src[i * ch + 1]);
+                dst[i] = static_cast<uint8_t>(v - prev);
+                prev = v;
+            }
+        } else {
+            for (size_t i = 0; i < pixels; ++i) {
+                uint8_t v = src[i * ch + c];
+                dst[i] = static_cast<uint8_t>(v - prev);
+                prev = v;
+            }
+        }
+    }
+    if (tail > 0) {
+        std::memcpy(planes + aligned, src + aligned, tail);
+    }
+    res.applied = true;
+    return res;
+}
+
+inline bool bmp_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec) {
+    if (!src || len < 17 || std::memcmp(src, "PBMP", 4) != 0) return false;
+    uint64_t orig_len = read_le64(src + 4);
+    uint32_t pixel_off = read_le32(src + 12);
+    uint8_t raw_ch = src[16];
+    bool use_subgreen = (raw_ch & 0x80u) != 0;
+    uint8_t ch = raw_ch & 0x7Fu;
+    if ((ch != 3 && ch != 4) || orig_len + 17 != len || pixel_off >= orig_len) return false;
+
+    out_vec.resize(static_cast<size_t>(orig_len));
+    uint8_t* dst = out_vec.data();
+    std::memcpy(dst, src + 17, pixel_off);
+
+    size_t pixel_bytes = static_cast<size_t>(orig_len) - pixel_off;
+    size_t pixels = pixel_bytes / ch;
+    size_t aligned = pixels * ch;
+    size_t tail = pixel_bytes - aligned;
+    const uint8_t* planes = src + 17 + pixel_off;
+    uint8_t* pix_dst = dst + pixel_off;
+
+    for (uint8_t c = 0; c < ch; ++c) {
+        const uint8_t* p = planes + static_cast<size_t>(c) * pixels;
+        uint8_t prev = 0;
+        for (size_t i = 0; i < pixels; ++i) {
+            prev = static_cast<uint8_t>(prev + p[i]);
+            pix_dst[i * ch + c] = prev;
+        }
+    }
+    if (use_subgreen) {
+        for (size_t i = 0; i < pixels; ++i) {
+            uint8_t g = pix_dst[i * ch + 1];
+            pix_dst[i * ch + 0] = static_cast<uint8_t>(pix_dst[i * ch + 0] + g);
+            pix_dst[i * ch + 2] = static_cast<uint8_t>(pix_dst[i * ch + 2] + g);
+        }
+    }
+    if (tail > 0) {
+        std::memcpy(pix_dst + aligned, planes + aligned, tail);
+    }
+    return true;
+}
+
+// Multi-entry media precomp ("PMED"): scans concatenated WAV/BMP entries in BUCKET_STRIDE
+inline MediaFilterResult media_multi_encode(const uint8_t* data, size_t len) {
+    MediaFilterResult res;
+    if (!data || len < 16384) return res;
+    res.data.reserve(len + 1024);
+    res.data.insert(res.data.end(), {'P', 'M', 'E', 'D'});
+    uint8_t len_buf[8];
+    write_le64(len_buf, static_cast<uint64_t>(len));
+    res.data.insert(res.data.end(), len_buf, len_buf + 8);
+
+    auto emit_rec = [&](uint8_t kind, const uint8_t* ptr, size_t rlen) {
+        res.data.push_back(kind);
+        uint32_t rl32 = static_cast<uint32_t>(rlen);
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&rl32);
+        res.data.insert(res.data.end(), p, p + 4);
+        res.data.insert(res.data.end(), ptr, ptr + rlen);
+    };
+
+    size_t pos = 0, raw_start = 0;
+    bool any_applied = false;
+    while (pos < len) {
+        if (pos + 44 + 16384 <= len && std::memcmp(data + pos, "RIFF", 4) == 0 && std::memcmp(data + pos + 8, "WAVE", 4) == 0) {
+            uint32_t rsz = read_le32(data + pos + 4);
+            size_t total_wav = 8ULL + rsz;
+            if (total_wav >= 44 + 16384 && pos + total_wav <= len) {
+                auto pcm = pcm16_delta_encode(data + pos, total_wav);
+                if (pcm.applied) {
+                    if (pos > raw_start) emit_rec(0, data + raw_start, pos - raw_start);
+                    emit_rec(1, pcm.data.data(), pcm.data.size());
+                    any_applied = true;
+                    pos += total_wav;
+                    raw_start = pos;
+                    continue;
+                }
+            }
+        } else if (pos + 54 + 16384 <= len && data[pos] == 'B' && data[pos + 1] == 'M') {
+            uint32_t bsz = read_le32(data + pos + 2);
+            if (bsz >= 54 + 16384 && pos + bsz <= len) {
+                auto bmp = bmp_delta_encode(data + pos, bsz);
+                if (bmp.applied) {
+                    if (pos > raw_start) emit_rec(0, data + raw_start, pos - raw_start);
+                    emit_rec(2, bmp.data.data(), bmp.data.size());
+                    any_applied = true;
+                    pos += bsz;
+                    raw_start = pos;
+                    continue;
+                }
+            }
+        }
+        pos++;
+    }
+    if (!any_applied) {
+        res.data.clear();
+        return res;
+    }
+    if (len > raw_start) emit_rec(0, data + raw_start, len - raw_start);
+    res.applied = true;
+    return res;
+}
+
+inline bool media_multi_decode(const uint8_t* src, size_t len, ByteVec& out_vec) {
+    if (!src || len < 12 || std::memcmp(src, "PMED", 4) != 0) return false;
+    uint64_t orig_len = read_le64(src + 4);
+    out_vec.clear();
+    out_vec.reserve(static_cast<size_t>(orig_len));
+    size_t pos = 12;
+    while (pos < len) {
+        if (pos + 5 > len) return false;
+        uint8_t kind = src[pos++];
+        uint32_t rlen = read_le32(src + pos);
+        pos += 4;
+        if (pos + rlen > len) return false;
+        if (kind == 0) {
+            out_vec.insert(out_vec.end(), src + pos, src + pos + rlen);
+        } else if (kind == 1) {
+            ByteVec dec;
+            if (!pcm16_delta_decode(src + pos, rlen, dec)) return false;
+            out_vec.insert(out_vec.end(), dec.begin(), dec.end());
+        } else if (kind == 2) {
+            ByteVec dec;
+            if (!bmp_delta_decode(src + pos, rlen, dec)) return false;
+            out_vec.insert(out_vec.end(), dec.begin(), dec.end());
+        } else {
+            return false;
+        }
+        pos += rlen;
+    }
+    return out_vec.size() == orig_len;
 }
 
 } // namespace prism::precond

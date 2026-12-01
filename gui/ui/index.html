@@ -1,0 +1,1011 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PRISM Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 22 19 2 19"></polygon>
+            <line x1="12" y1="2" x2="12" y2="19"></line>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">PRISM</div>
+          <div class="brand-sub">Studio v2.0</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="explorer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>Explorer</span>
+        </button>
+        <button class="nav-item" data-view="compress">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
+          <span>Compress / Pack</span>
+          <span class="nav-badge hidden" id="nav-comp-badge">0</span>
+        </button>
+        <button class="nav-item" data-view="media">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          <span>Media Re-encode</span>
+          <span class="nav-badge hidden" id="nav-media-badge">0</span>
+        </button>
+        <button class="nav-item" data-view="optimizer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Storage Optimizer</span>
+        </button>
+        <button class="nav-item" data-view="vault">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Direct-Use Vault</span>
+        </button>
+        <button class="nav-item" data-view="benchmarks">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span>Benchmarks</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-theme-quick" class="btn-ghost btn-sm" title="Toggle Dark/Light Theme">Toggle Theme</button>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-area">
+      <!-- VIEW 1: EXPLORER -->
+      <section id="view-explorer" class="view active">
+        <header class="view-header">
+          <div>
+            <h1>Explorer</h1>
+            <p class="subtitle" id="exp-subtitle">Browse local files &amp; folders, or double-click any .prism archive</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn-secondary hidden" id="btn-exp-back-fs">&larr; Back to Folder</button>
+            <button class="btn-secondary" id="btn-exp-open">Open Archive</button>
+            <button class="btn-secondary" id="btn-exp-send-queue" disabled>+ Send to Queue</button>
+            <button class="btn-secondary" id="btn-exp-send-bench" disabled>Send to Benchmark</button>
+            <button class="btn-secondary" id="btn-exp-extract-fs" disabled>Extract Archive</button>
+            <button class="btn-secondary" id="btn-exp-repack" disabled>Recompress Archive</button>
+            <button class="btn-secondary" id="btn-exp-compress-sel" disabled>Compress Selected</button>
+            <button class="btn-primary" id="btn-exp-compress-tog" disabled>Compress Together</button>
+            <button class="btn-secondary hidden" id="btn-exp-verify" disabled>Verify SHA-256</button>
+            <button class="btn-secondary hidden" id="btn-exp-extract-sel" disabled>Extract Selected</button>
+            <button class="btn-primary hidden" id="btn-exp-extract-all" disabled>Extract All</button>
+          </div>
+        </header>
+
+        <div id="exp-loaded" class="explorer-grid">
+          <div class="card explorer-main">
+            <div class="explorer-nav-bar">
+              <div class="nav-btns">
+                <button class="btn-secondary btn-sm" id="btn-exp-hist-back" title="Back" disabled>&larr;</button>
+                <button class="btn-secondary btn-sm" id="btn-exp-hist-fwd" title="Forward" disabled>&rarr;</button>
+                <button class="btn-secondary btn-sm" id="btn-exp-up" title="Up">&uarr;</button>
+                <button class="btn-secondary btn-sm" id="btn-exp-refresh" title="Refresh">&#x21bb;</button>
+                <button class="btn-secondary btn-sm" id="btn-exp-drives">Drives</button>
+              </div>
+              <div class="address-wrap">
+                <input type="text" id="exp-address" class="input" placeholder="Type path or shortcut (e.g. downloads, documents, desktop, C:\Users) and press Enter" />
+                <button class="btn-secondary btn-sm" id="btn-exp-go">Go</button>
+              </div>
+              <div class="path-actions">
+                <button class="btn-ghost btn-sm" id="btn-exp-copy-path" title="Copy current path">Copy</button>
+                <button class="btn-ghost btn-sm" id="btn-exp-open-win" title="Open in Windows Explorer">Win Explorer</button>
+                <button class="btn-secondary btn-sm" id="btn-exp-new-folder" title="Create new folder">+ Folder</button>
+              </div>
+            </div>
+
+            <div class="explorer-toolbar">
+              <div class="breadcrumbs" id="exp-breadcrumbs"></div>
+              <input type="text" id="exp-search" class="input" placeholder="Filter current folder..." />
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:32px"><input type="checkbox" id="exp-select-all" /></th>
+                    <th class="sortable" data-sort="name">Name</th>
+                    <th class="sortable" data-sort="size" style="width:130px">Size</th>
+                    <th class="sortable" data-sort="type" style="width:120px">Type</th>
+                    <th style="width:210px">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="exp-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside class="card explorer-inspector hidden" id="exp-inspector">
+            <h3>Archive Details</h3>
+            <div class="ring-wrap">
+              <svg class="ratio-ring" viewBox="0 0 120 120">
+                <circle class="ring-bg" cx="60" cy="60" r="50" />
+                <circle class="ring-fg" id="exp-ring-fg" cx="60" cy="60" r="50" />
+              </svg>
+              <div class="ring-label">
+                <span id="exp-savings-pct">0%</span>
+                <small>Saved</small>
+              </div>
+            </div>
+            <div class="kv-list" id="exp-meta-kv"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 2: COMPRESS / PACK -->
+      <section id="view-compress" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Compress / Pack</h1>
+            <p class="subtitle">Adaptive multi-bucket solid archiving with lossless SHA-256 verification</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn-secondary" id="btn-comp-add-files">+ Add Files</button>
+            <button class="btn-secondary" id="btn-comp-add-folder">+ Add Folder</button>
+            <button class="btn-ghost" id="btn-comp-clear">Clear Queue</button>
+          </div>
+        </header>
+
+        <div class="compress-grid">
+          <div class="card">
+            <div class="queue-header">
+              <h3>Input Queue</h3>
+              <span class="subtitle" id="comp-queue-summary">0 items</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Item</th>
+                    <th style="width:90px">Type</th>
+                    <th style="width:110px">Size</th>
+                    <th style="width:85px">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="comp-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Compression Settings</h3>
+            <div class="preset-cards">
+              <button class="preset-card" data-level="1"><strong>Fast</strong><span>Max speed</span></button>
+              <button class="preset-card active" data-level="5"><strong>Normal</strong><span>Balanced</span></button>
+              <button class="preset-card" data-level="9"><strong>Ultra</strong><span>Smallest size</span></button>
+            </div>
+            <label class="field-label">Level: <span id="comp-level-val">5</span></label>
+            <input type="range" id="comp-level" min="1" max="9" value="5" class="slider" />
+
+            <label class="field-label">Threads</label>
+            <select id="comp-threads" class="input">
+              <option value="0" selected>Auto (All CPU Cores)</option>
+              <option value="2">2 Threads</option>
+              <option value="4">4 Threads</option>
+              <option value="6">6 Threads</option>
+              <option value="8">8 Threads</option>
+              <option value="10">10 Threads</option>
+              <option value="12">12 Threads</option>
+              <option value="16">16 Threads</option>
+            </select>
+
+            <label class="field-label">Output Archive</label>
+            <div class="input-row">
+              <input type="text" id="comp-out" class="input" placeholder="C:\path\to\output.prism" />
+              <button class="btn-secondary" id="btn-comp-browse-out">Browse</button>
+            </div>
+
+            <label class="field-label">Overwrite Policy</label>
+            <select id="comp-overwrite" class="input">
+              <option value="ask">Ask before overwriting</option>
+              <option value="overwrite">Overwrite existing</option>
+              <option value="skip">Skip if exists (-n)</option>
+            </select>
+
+            <div class="toggles">
+              <label><input type="checkbox" id="comp-meta" checked /> Embed metadata (--meta)</label>
+              <label><input type="checkbox" id="comp-verify" checked /> Verify SHA-256 after pack</label>
+            </div>
+
+            <button class="btn-primary btn-full" id="btn-comp-start">Start Compression</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2B: MEDIA RE-ENCODE (STANDALONE) -->
+      <section id="view-media" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Media Re-encode</h1>
+            <p class="subtitle">Standalone lossless image (JXL / WebP) &amp; visually lossless video (AV1 / HEVC) re-encoding without archiving</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn-secondary" id="btn-media-add-files">+ Add Files</button>
+            <button class="btn-secondary" id="btn-media-add-folder">+ Add Folder</button>
+            <button class="btn-ghost" id="btn-media-clear">Clear Queue</button>
+          </div>
+        </header>
+
+        <div class="compress-grid">
+          <div class="card">
+            <div class="queue-header">
+              <h3>Input Queue</h3>
+              <span class="subtitle" id="media-queue-summary">0 items</span>
+            </div>
+            <div class="subtitle" id="media-scan-pill">Add photos, videos, or folders to re-encode or restore.</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Item</th>
+                    <th style="width:90px">Type</th>
+                    <th style="width:110px">Size</th>
+                    <th style="width:85px">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="media-tbody"></tbody>
+              </table>
+            </div>
+            <div id="media-result-box" class="media-result-box hidden">
+              <div id="media-result-text"></div>
+              <button class="btn-secondary btn-sm hidden" id="btn-media-open-out">Open Output Folder</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Re-encode Settings</h3>
+            <label class="field-label">Operation</label>
+            <select id="media-op-mode" class="input">
+              <option value="optimize">Optimize Media (Shrink Images &amp; Videos)</option>
+              <option value="restore">Restore Original Quality (.jxl / .webp &rarr; .jpg / .png)</option>
+            </select>
+
+            <div id="media-opt-panel">
+              <label class="field-label">Images (.jpg / .png)</label>
+              <select id="media-img-mode" class="input">
+                <option value="hybrid" selected>Hybrid Lossless (JXL + WebP Best)</option>
+                <option value="jxl">JPEG XL Lossless (.jxl)</option>
+                <option value="webp">WebP Lossless (.webp, PNGs)</option>
+                <option value="native">Native Lossless (Keep .jpg / .png)</option>
+                <option value="off">Off (Skip Images)</option>
+              </select>
+
+              <label class="field-label">Videos (H.264 .mp4 / .mkv)</label>
+              <select id="media-vid-mode" class="input">
+                <option value="visual_lossless" selected>Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
+                <option value="lossless">Best Lossless Re-encode (.mkv)</option>
+                <option value="native">Native Lossless (Same Format)</option>
+                <option value="off">Off (Skip Videos)</option>
+              </select>
+
+              <label class="field-label">Audio (.wav / .flac / .mp3 / .ogg)</label>
+              <select id="media-aud-mode" class="input">
+                <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
+                <option value="native">Native Lossless (Same Format)</option>
+                <option value="off" selected>Off (Skip Audio)</option>
+              </select>
+
+              <div class="toggles" style="margin-top:8px">
+                <label><input type="checkbox" id="media-native-all" /> Optimize images, videos &amp; audio in native format (Lossless &mdash; keeps exact formats, live-open ready)</label>
+                <label id="media-copy-non-media-wrap"><input type="checkbox" id="media-copy-non-media" checked /> Copy non-media files to output folder</label>
+                <label><input type="checkbox" id="media-write-manifest" checked /> Write restore manifest (enables 1-click original restore)</label>
+              </div>
+            </div>
+
+            <div id="media-restore-panel" class="hidden">
+              <div class="toggles" style="margin-top:8px">
+                <label><input type="checkbox" id="media-rest-img" checked /> Restore Images (.jxl / .webp &rarr; .jpg / .png &mdash; Lossless)</label>
+                <label><input type="checkbox" id="media-rest-aud" checked /> Restore Audio (.flac &rarr; .wav &mdash; Lossless)</label>
+                <label><input type="checkbox" id="media-rest-vid" /> Re-encode Videos (AV1 / HEVC &rarr; H.264 Legacy)</label>
+              </div>
+            </div>
+
+            <label class="field-label">Output Destination</label>
+            <select id="media-out-mode" class="input">
+              <option value="folder" selected>Save to Output Folder (Keep Originals Safe)</option>
+              <option value="inplace">In-Place (Replace Originals)</option>
+            </select>
+
+            <div id="media-out-dir-wrap">
+              <label class="field-label">Output Folder</label>
+              <div class="input-row">
+                <input type="text" id="media-out-dir" class="input" placeholder="C:\path\to\output_folder" />
+                <button class="btn-secondary" id="btn-media-browse-out">Browse</button>
+              </div>
+            </div>
+
+            <button class="btn-primary btn-full" id="btn-media-start">Start Re-encode</button>
+            <p class="subtitle status-note" id="media-tab-cap">Detecting codecs...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: STORAGE OPTIMIZER -->
+      <section id="view-optimizer" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Storage Optimizer</h1>
+            <p class="subtitle">Find &amp; reclaim disk space via lossless media re-encoding, solid archiving, or archive repacking</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn-secondary hidden" id="btn-opt-back">&larr; Back</button>
+            <button class="btn-secondary" id="btn-opt-browse">+ Add Folder</button>
+            <button class="btn-ghost" id="btn-opt-toggle-opts">Scan Options</button>
+            <button class="btn-primary" id="btn-opt-scan">Scan Now</button>
+          </div>
+        </header>
+
+        <div class="card opt-scope-card">
+          <div class="opt-scope-row">
+            <div class="pill-bar" id="opt-quick-folders" style="margin-top:0"></div>
+          </div>
+          <div class="opt-scope-row">
+            <div class="pill-bar" id="opt-root-pills" style="margin-top:0;flex:1"></div>
+            <button class="btn-ghost btn-sm" id="btn-opt-clear-roots">Clear</button>
+          </div>
+
+          <div id="opt-advanced-opts" class="opt-adv-grid hidden">
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <div>
+                <label class="field-label">Unused For (Days): <span id="opt-age-val">Any</span></label>
+                <input type="range" id="opt-age" min="0" max="365" value="0" class="slider" />
+              </div>
+              <div>
+                <label class="field-label">Min Size (MB): <span id="opt-min-val">5</span></label>
+                <input type="range" id="opt-min" min="1" max="200" value="5" class="slider" />
+              </div>
+            </div>
+            <div class="toggles">
+              <label><input type="checkbox" id="opt-include-media" checked /> Scan photos &amp; videos for Media Re-encoding (JXL/WebP Lossless + AV1/HEVC)</label>
+              <label><input type="checkbox" id="opt-scan-folders" checked /> Group &amp; scan whole subfolders (games / projects / photo albums)</label>
+              <label><input type="checkbox" id="opt-include-archives" checked /> Scan existing archives (.7z, .zip, .tar, .gz, .xz) &mdash; PRISM vs LZMA2 probe</label>
+              <label><input type="checkbox" id="opt-low-storage" /> Low-storage mode: free space immediately after SHA-256 verify (bypass Recycle Bin)</label>
+            </div>
+          </div>
+
+          <div class="opt-status-row">
+            <div class="opt-summary" id="opt-summary">Ready to scan.</div>
+            <div class="input-row">
+              <div class="opt-summary" id="opt-disk-banner"></div>
+              <button class="btn-ghost btn-sm hidden" id="btn-opt-toggle-notes">Scan Log</button>
+            </div>
+          </div>
+          <div class="scan-notes hidden" id="opt-notes"></div>
+        </div>
+
+        <div class="kpi-row kpi-row-4" id="opt-kpis">
+          <div class="kpi-card"><small>Total Reclaimable</small><strong id="opt-kpi-total">0 B</strong></div>
+          <div class="kpi-card"><small>Media Re-encode</small><strong id="opt-kpi-media">0 B</strong></div>
+          <div class="kpi-card"><small>Archive / Compress</small><strong id="opt-kpi-comp">0 B</strong></div>
+          <div class="kpi-card"><small>Selected Savings</small><strong id="opt-kpi-sel">0 B</strong></div>
+        </div>
+
+        <div class="opt-workspace">
+          <div class="card card-fill opt-results-card">
+            <div class="filter-bar">
+              <div class="filter-pills" id="opt-filter-pills">
+                <button class="filter-pill active" data-opt-filter="all">All (<span id="opt-cnt-all">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="media">Media (<span id="opt-cnt-media">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="folder">Folders (<span id="opt-cnt-folder">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="archive">Archives (<span id="opt-cnt-archive">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="file">Files (<span id="opt-cnt-file">0</span>)</button>
+              </div>
+              <div class="input-row">
+                <input type="text" id="opt-filter-search" class="input" placeholder="Filter results..." style="max-width:165px" />
+                <select id="opt-sort" class="input" style="max-width:155px">
+                  <option value="saved">Sort: Est. Savings</option>
+                  <option value="size">Sort: Size</option>
+                  <option value="pct">Sort: Savings %</option>
+                  <option value="age">Sort: Age</option>
+                  <option value="name">Sort: Name</option>
+                </select>
+                <button class="btn-secondary btn-sm" id="btn-opt-select-media" disabled>Select Media</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:32px"><input type="checkbox" id="opt-select-all" /></th>
+                    <th>Item</th>
+                    <th style="width:95px">Strategy</th>
+                    <th style="width:95px">Size</th>
+                    <th style="width:125px">Est. Savings</th>
+                    <th style="width:165px">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="opt-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="opt-action-footer">
+              <div class="opt-media-opts">
+                <select id="opt-img-mode" class="input" title="Image Re-encode Mode">
+                  <option value="hybrid" selected>Img: Hybrid (JXL+WebP)</option>
+                  <option value="jxl">Img: JXL Lossless</option>
+                  <option value="webp">Img: WebP Lossless</option>
+                  <option value="native">Img: Native (.jpg/.png)</option>
+                  <option value="off">Img: Off</option>
+                </select>
+                <select id="opt-vid-mode" class="input" title="Video Re-encode Mode">
+                  <option value="visual_lossless" selected>Vid: AV1 / HEVC</option>
+                  <option value="off">Vid: Off</option>
+                </select>
+                <select id="opt-comp-level" class="input" title="Archive Compression Level">
+                  <option value="1">Archive: L1</option>
+                  <option value="5" selected>Archive: L5</option>
+                  <option value="9">Archive: L9</option>
+                </select>
+              </div>
+              <div class="input-row" style="flex-wrap:wrap">
+                <button class="btn-primary btn-sm" id="btn-opt-reencode" disabled title="Shrink images/videos in-place or to a folder while keeping them directly playable/viewable">Re-encode Media</button>
+                <button class="btn-secondary btn-sm" id="btn-opt-compress" disabled title="Pack each selected item into its own .prism archive, verify SHA-256, and optionally free the original">Compress</button>
+                <button class="btn-secondary btn-sm" id="btn-opt-compress-together" disabled title="Pack all selected items into one solid .prism bundle for maximum savings">Compress Together</button>
+                <button class="btn-secondary btn-sm" id="btn-opt-vault" disabled title="Move selected items into the Direct-Use Vault (compressed, 1-click open)">Vault</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="card card-fill opt-preview-panel" id="opt-preview-panel">
+            <div class="preview-head">
+              <h3>Preview</h3>
+              <button class="btn-secondary btn-sm hidden" id="btn-opt-preview-full">Fullscreen</button>
+            </div>
+            <div id="opt-preview-body" class="preview-body">
+              <p class="subtitle">Click any row or <strong>Preview</strong> button to inspect images, play videos, or browse folder thumbnails.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 4: DIRECT-USE VAULT -->
+      <section id="view-vault" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Direct-Use Vault</h1>
+            <p class="subtitle">Permanently compressed files you can open directly with one click</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn-primary" id="btn-vault-add">+ Add File to Vault</button>
+          </div>
+        </header>
+
+        <div class="kpi-row" id="vault-kpis"></div>
+
+        <div class="card card-fill">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th style="width:110px">Original</th>
+                  <th style="width:110px">Compressed</th>
+                  <th style="width:110px">Saved</th>
+                  <th style="width:220px">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="vault-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: BENCHMARKS -->
+      <section id="view-benchmarks" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Benchmarks</h1>
+            <p class="subtitle">PRISM vs LZMA2 compression ratio, throughput, and custom runs</p>
+          </div>
+          <div class="subtab-bar">
+            <button class="subtab-btn active" data-bench-tab="corpus">Corpus Baselines</button>
+            <button class="subtab-btn" data-bench-tab="custom">Custom Benchmarks</button>
+          </div>
+        </header>
+
+        <div id="bench-tab-corpus" class="bench-panel active">
+          <div class="kpi-row" id="bench-kpis"></div>
+          <div class="card">
+            <div class="bench-toolbar">
+              <label class="field-label" style="margin:0">Compare Metric:</label>
+              <select id="bench-metric" class="input" style="max-width:240px">
+                <option value="ratio">Compression Ratio (%)</option>
+                <option value="size">Archive Size</option>
+                <option value="enc">Encode Speed</option>
+                <option value="dec">Decode Speed</option>
+                <option value="ram">Peak RAM</option>
+              </select>
+            </div>
+            <div id="bench-chart" class="bench-chart"></div>
+          </div>
+          <div class="card card-fill">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Workload</th>
+                    <th>Original</th>
+                    <th>PRISM</th>
+                    <th>LZMA2</th>
+                    <th>PRISM Enc</th>
+                    <th>PRISM Dec</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="bench-tab-custom" class="bench-panel hidden">
+          <div class="card">
+            <div class="input-row">
+              <input type="text" id="bench-target" class="input" placeholder="Select a file or folder to benchmark..." />
+              <button class="btn-secondary" id="btn-bench-pick-file">+ Pick File</button>
+              <button class="btn-secondary" id="btn-bench-pick-folder">+ Pick Folder</button>
+            </div>
+            <div class="bench-custom-opts">
+              <select id="bench-level" class="input" style="max-width:170px">
+                <option value="1">Fast (Level 1)</option>
+                <option value="5" selected>Normal (Level 5)</option>
+                <option value="9">Ultra (Level 9)</option>
+              </select>
+              <label><input type="checkbox" id="bench-cmp-lzma2" checked /> Compare vs Python LZMA2</label>
+              <label><input type="checkbox" id="bench-verify" checked /> Verify SHA-256</label>
+              <button class="btn-primary" id="btn-bench-run">Run Benchmark</button>
+              <button class="btn-ghost" id="btn-bench-clear">Clear History</button>
+            </div>
+          </div>
+          <div class="card card-fill">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Target</th>
+                    <th>Level</th>
+                    <th>Original</th>
+                    <th>PRISM</th>
+                    <th>LZMA2</th>
+                    <th>Delta</th>
+                    <th>Enc / Dec</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-custom-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: SETTINGS -->
+      <section id="view-settings" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Settings</h1>
+            <p class="subtitle">Appearance, compression defaults, folder size engine, and shell integration</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn-ghost" id="btn-set-reset">Reset Defaults</button>
+          </div>
+        </header>
+
+        <div class="settings-grid">
+          <div class="card">
+            <h3>Appearance &amp; Units</h3>
+            <label class="field-label">Theme</label>
+            <select id="set-theme" class="input">
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+
+            <label class="field-label">Size &amp; Speed Units</label>
+            <select id="set-unit" class="input">
+              <option value="MB (1024)">MB (1024 base &mdash; KB / MB / GB)</option>
+              <option value="MiB (IEC 1024)">MiB (IEC 1024 &mdash; KiB / MiB / GiB)</option>
+              <option value="MB (SI 1000)">MB (SI 1000 &mdash; KB / MB / GB)</option>
+            </select>
+
+            <div class="toggles" style="margin-top:8px">
+              <label><input type="checkbox" id="set-drawer-default" /> Expand bottom Stats &amp; Log drawer on startup</label>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Compression Defaults</h3>
+            <label class="field-label">Default Compression Level</label>
+            <select id="set-level" class="input">
+              <option value="1">Fast (Level 1)</option>
+              <option value="5">Normal (Level 5)</option>
+              <option value="9">Ultra (Level 9)</option>
+            </select>
+
+            <label class="field-label">Default Threads</label>
+            <select id="set-threads" class="input">
+              <option value="0" selected>Auto (All CPU Cores)</option>
+            </select>
+            <p class="subtitle status-note" id="cpu-info-note">Detecting CPU...</p>
+
+            <label class="field-label">Default Overwrite Policy</label>
+            <select id="set-overwrite" class="input">
+              <option value="ask">Ask before overwriting</option>
+              <option value="overwrite">Always overwrite</option>
+              <option value="skip">Always skip existing</option>
+            </select>
+
+            <label class="field-label">Default Output Folder (Optional)</label>
+            <div class="input-row">
+              <input type="text" id="set-out-dir" class="input" placeholder="Same folder as source" />
+              <button class="btn-secondary" id="btn-set-browse-out">Browse</button>
+            </div>
+
+            <div class="toggles">
+              <label><input type="checkbox" id="set-meta" checked /> Embed metadata (--meta) by default</label>
+              <label><input type="checkbox" id="set-verify" checked /> Verify SHA-256 after packing by default</label>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Explorer Folder Sizes &amp; Everything</h3>
+            <label class="field-label">Folder Size Mode</label>
+            <select id="set-folder-size-mode" class="input">
+              <option value="auto">Auto (Everything + Native Fast)</option>
+              <option value="everything">Everything Only</option>
+              <option value="native">Native Fast Parallel Only</option>
+              <option value="off">Off</option>
+            </select>
+
+            <label class="field-label">Custom Everything Path (Optional)</label>
+            <div class="input-row">
+              <input type="text" id="set-everything-path" class="input" placeholder="Optional: custom Everything path (leave blank for automatic native IPC)" />
+              <button class="btn-secondary" id="btn-set-browse-es">Browse</button>
+            </div>
+            <div class="subtitle status-note" id="everything-status">Checking Everything...</div>
+          </div>
+
+          <div class="card">
+            <h3>Advanced Media Optimization</h3>
+            <p class="subtitle status-note" id="media-cap-status">Detecting codecs...</p>
+            <div class="toggles">
+              <label><input type="checkbox" id="set-media-prompt" checked /> Prompt when compressing folders with photos/videos</label>
+            </div>
+            <label class="field-label">Default Image Optimization</label>
+            <select id="set-media-img-mode" class="input">
+              <option value="off">Off (100% Bit-Exact)</option>
+              <option value="jxl">JPEG XL Lossless (.jxl)</option>
+              <option value="webp">WebP Lossless (.webp, PNGs)</option>
+              <option value="hybrid">Hybrid Lossless (JXL + WebP Best)</option>
+              <option value="native">Native Lossless (Keep .jpg / .png)</option>
+            </select>
+            <label class="field-label">Default Video Optimization</label>
+            <select id="set-media-vid-mode" class="input">
+              <option value="off">Off (100% Bit-Exact)</option>
+              <option value="native">Native Lossless (Same Format)</option>
+              <option value="lossless">Best Lossless Re-encode (.mkv)</option>
+              <option value="visual_lossless">Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
+            </select>
+            <label class="field-label">Default Audio Optimization</label>
+            <select id="set-media-aud-mode" class="input">
+              <option value="off">Off (100% Bit-Exact)</option>
+              <option value="native">Native Lossless (Same Format)</option>
+              <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
+            </select>
+            <label class="field-label">Default Extract Image Format</label>
+            <select id="set-ext-restore-img" class="input">
+              <option value="restore">Restore Original Quality &amp; Format (.jpg / .png &mdash; Lossless)</option>
+              <option value="modern">Keep Optimized (.jxl / .webp &mdash; Instant)</option>
+            </select>
+            <label class="field-label">Default Extract Video Format</label>
+            <select id="set-ext-restore-vid" class="input">
+              <option value="modern">Keep Optimized (AV1 / HEVC &mdash; Instant)</option>
+              <option value="restore">Re-encode to H.264 (Legacy)</option>
+            </select>
+            <div id="native-tools-box" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <label class="field-label">Native Lossless Optimizers (Optional)</label>
+              <p class="subtitle status-note" id="native-tools-status">Checking native optimizers...</p>
+              <div class="input-row" style="margin-top:6px;flex-wrap:wrap">
+                <button class="btn-secondary btn-sm" id="btn-inst-ect">Install ECT (PNG + JPEG)</button>
+                <button class="btn-ghost btn-sm hidden" id="btn-uninst-ect">Uninstall ECT</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card settings-card-wide">
+            <h3>Windows Shell Integration</h3>
+            <p class="subtitle">Associate .prism files and add Explorer context menu actions.</p>
+            <div class="toggles" style="margin-bottom:10px">
+              <label><input type="checkbox" id="set-prism-assoc" /> Associate <strong>.prism</strong> files with Windows (double-click to open directly in PRISM Studio)</label>
+            </div>
+            <p class="subtitle status-note" id="prism-assoc-status"></p>
+            <div class="input-row">
+              <button class="btn-primary" id="btn-reg-shell">Register Shell Integration</button>
+              <button class="btn-secondary" id="btn-unreg-shell">Unregister</button>
+            </div>
+            <span id="shell-status" class="subtitle"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Expandable Telemetry & Log Drawer -->
+      <section id="status-drawer" class="status-drawer hidden">
+        <div class="drawer-stats">
+          <div class="stat-tile"><small>Task / Phase</small><strong id="stat-task">Idle</strong></div>
+          <div class="stat-tile"><small>Real-Time Speed</small><strong id="stat-speed">0.00 MB/s</strong></div>
+          <div class="stat-tile"><small>Processed / Total</small><strong id="stat-processed">&mdash;</strong></div>
+          <div class="stat-tile"><small>Elapsed / ETA</small><strong id="stat-elapsed">0.0s</strong></div>
+          <div class="stat-tile"><small>Output / Ratio</small><strong id="stat-output">&mdash;</strong></div>
+        </div>
+        <div class="drawer-log-head">
+          <span>Activity Log</span>
+          <div class="input-row">
+            <button class="btn-ghost btn-sm" id="btn-log-copy">Copy</button>
+            <button class="btn-ghost btn-sm" id="btn-log-clear">Clear</button>
+          </div>
+        </div>
+        <div id="status-log" class="status-log"></div>
+      </section>
+
+      <!-- Persistent Status Bar -->
+      <footer class="status-bar">
+        <div class="status-left">
+          <button class="btn-ghost btn-sm" id="btn-toggle-drawer">&#9650; Stats</button>
+          <span id="status-text">Ready</span>
+        </div>
+        <div class="status-right">
+          <span class="speed-pill" id="status-speed">0.00 MB/s</span>
+          <span class="subtitle" id="status-elapsed"></span>
+          <div class="progress-track hidden" id="progress-track">
+            <div class="progress-fill" id="progress-fill"></div>
+          </div>
+          <span id="status-pct"></span>
+          <button class="btn-danger btn-sm hidden" id="btn-cancel-task">Cancel</button>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Overwrite Conflict Modal -->
+  <div id="modal-overwrite" class="modal hidden">
+    <div class="modal-card">
+      <h3>Overwrite Existing Files?</h3>
+      <p id="modal-ow-msg"></p>
+      <div id="modal-ow-list" class="scan-notes"></div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="ow-cancel">Cancel</button>
+        <button class="btn-secondary" id="ow-skip">Skip Existing</button>
+        <button class="btn-primary" id="ow-yes">Overwrite All</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Folder Modal -->
+  <div id="modal-new-folder" class="modal hidden">
+    <div class="modal-card">
+      <h3>Create New Folder</h3>
+      <input type="text" id="new-folder-name" class="input" placeholder="Folder name" />
+      <div class="modal-actions">
+        <button class="btn-ghost" id="nf-cancel">Cancel</button>
+        <button class="btn-primary" id="nf-create">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Extract Archive Modal -->
+  <div id="modal-extract" class="modal hidden">
+    <div class="modal-card">
+      <h3>Extract Archive</h3>
+      <p class="subtitle" id="ext-arc-label"></p>
+      <label class="field-label">Destination Folder</label>
+      <div class="input-row">
+        <input type="text" id="ext-dest" class="input" placeholder="C:\path\to\output" />
+        <button class="btn-secondary" id="btn-ext-browse">Browse</button>
+      </div>
+      <div class="toggles" style="margin-top:10px">
+        <label><input type="checkbox" id="ext-create-sub" checked /> Create subfolder with archive name</label>
+      </div>
+      <p class="subtitle" id="ext-preview" style="margin-top:4px"></p>
+      <label class="field-label">Overwrite Policy</label>
+      <select id="ext-overwrite" class="input">
+        <option value="ask">Ask before overwriting</option>
+        <option value="overwrite">Overwrite existing</option>
+        <option value="skip">Skip existing</option>
+      </select>
+      <div id="ext-media-section" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+        <p class="subtitle" id="ext-media-status">Checking archive for optimized media...</p>
+        <div id="ext-media-img-row" class="hidden">
+          <label class="field-label" id="ext-media-img-label">Images</label>
+          <select id="ext-restore-img" class="input">
+            <option value="restore">Restore Original Quality &amp; Format (.jpg / .png &mdash; Lossless)</option>
+            <option value="modern">Keep Optimized (.jxl / .webp &mdash; Instant)</option>
+          </select>
+        </div>
+        <div id="ext-media-vid-row" class="hidden">
+          <label class="field-label" id="ext-media-vid-label">Videos</label>
+          <select id="ext-restore-vid" class="input">
+            <option value="modern">Keep Optimized (AV1 / HEVC &mdash; Visual Quality, Instant)</option>
+            <option value="restore">Re-encode to H.264 (.mp4 &mdash; Legacy Compatibility)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="ext-cancel">Cancel</button>
+        <button class="btn-secondary" id="ext-here">Extract Here</button>
+        <button class="btn-primary" id="ext-go">Extract</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Media Optimization Compress Prompt Modal -->
+  <div id="modal-media-compress" class="modal hidden">
+    <div class="modal-card">
+      <h3>Smart Media Optimization</h3>
+      <p class="subtitle" id="mc-summary"></p>
+      <label class="field-label">Images (.jpg / .png)</label>
+      <select id="mc-img-mode" class="input">
+        <option value="off">Off (100% Bit-Exact)</option>
+        <option value="jxl">JPEG XL Lossless (.jxl)</option>
+        <option value="webp">WebP Lossless (.webp, PNGs)</option>
+        <option value="hybrid">Hybrid Lossless (JXL + WebP Best)</option>
+        <option value="native">Native Lossless (Keep .jpg / .png)</option>
+      </select>
+      <label class="field-label">Videos</label>
+      <select id="mc-vid-mode" class="input">
+        <option value="off">Off (100% Bit-Exact)</option>
+        <option value="native">Native Lossless (Same Format)</option>
+        <option value="lossless">Best Lossless Re-encode (.mkv)</option>
+        <option value="visual_lossless">Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
+      </select>
+      <label class="field-label">Audio (.wav / .flac / .mp3 / .ogg)</label>
+      <select id="mc-aud-mode" class="input">
+        <option value="off">Off (100% Bit-Exact)</option>
+        <option value="native">Native Lossless (Same Format)</option>
+        <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
+      </select>
+      <div class="toggles" style="margin-top:8px">
+        <label><input type="checkbox" id="mc-native-img" /> Optimize images, videos &amp; audio in native format (Lossless &mdash; keeps exact formats, live-open ready)</label>
+        <label><input type="checkbox" id="mc-remember" /> Save as my default</label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="mc-cancel">Cancel</button>
+        <button class="btn-secondary" id="mc-skip">Keep 100% Bit-Exact</button>
+        <button class="btn-primary" id="mc-apply">Compress</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Recompress Archive to PRISM Modal -->
+  <div id="modal-repack" class="modal hidden">
+    <div class="modal-card" style="width:min(540px,92vw)">
+      <h3>Recompress Archive to PRISM</h3>
+      <p class="subtitle" id="rp-summary">Inspecting archive...</p>
+      <div id="rp-resume-banner" class="subtitle hidden" style="color:var(--accent)"></div>
+      <label class="field-label">Recompress Mode</label>
+      <select id="rp-mode" class="input">
+        <option value="single_streaming" selected>Single .prism Archive (Low-Storage Streaming &mdash; Same Structure, Resumable)</option>
+        <option value="per_folder">Split Per-Folder .prism Archives (One .prism per Folder)</option>
+      </select>
+      <label class="field-label">Output Folder</label>
+      <div class="input-row">
+        <input type="text" id="rp-out-dir" class="input" placeholder="C:\path\to\output" />
+        <button class="btn-secondary btn-sm" id="btn-rp-browse">Browse</button>
+      </div>
+      <label class="field-label">Compression Level</label>
+      <select id="rp-level" class="input">
+        <option value="1">Fast (Level 1)</option>
+        <option value="5" selected>Normal (Level 5)</option>
+        <option value="9">Ultra (Level 9)</option>
+      </select>
+      <label class="field-label">Threads</label>
+      <select id="rp-threads" class="input">
+        <option value="0" selected>Auto (All CPU Cores)</option>
+        <option value="2">2 Threads</option>
+        <option value="4">4 Threads</option>
+        <option value="6">6 Threads</option>
+        <option value="8">8 Threads</option>
+        <option value="10">10 Threads</option>
+        <option value="12">12 Threads</option>
+        <option value="16">16 Threads</option>
+      </select>
+      <div class="toggles" style="margin-top:4px">
+        <label><input type="checkbox" id="rp-native-img" /> Optimize images, videos &amp; audio in native format (Lossless &mdash; keeps exact formats, live-open ready)</label>
+      </div>
+      <label class="field-label">Format-Changing Image Re-encoding</label>
+      <select id="rp-img-mode" class="input">
+        <option value="off">Off (Use native or bit-exact)</option>
+        <option value="hybrid">Hybrid Lossless (JXL + WebP Best)</option>
+        <option value="jxl">JPEG XL Lossless (.jxl)</option>
+        <option value="webp">WebP Lossless (.webp, PNGs)</option>
+      </select>
+      <label class="field-label">Video Optimization</label>
+      <select id="rp-vid-mode" class="input">
+        <option value="off">Off (100% Bit-Exact)</option>
+        <option value="native">Native Lossless (Same Format)</option>
+        <option value="lossless">Best Lossless Re-encode (.mkv)</option>
+        <option value="visual_lossless">Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
+      </select>
+      <label class="field-label">Audio Optimization</label>
+      <select id="rp-aud-mode" class="input">
+        <option value="off">Off (100% Bit-Exact)</option>
+        <option value="native">Native Lossless (Same Format)</option>
+        <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
+      </select>
+      <label class="field-label">Original Archive After Verified Completion</label>
+      <select id="rp-orig-policy" class="input">
+        <option value="keep" selected>Keep Original Archive</option>
+        <option value="recycle">Send Original to Recycle Bin</option>
+        <option value="delete">Delete Original Permanently</option>
+      </select>
+      <p class="subtitle" style="margin-top:-6px">Original archive is read-only during repack and is ONLY touched after 100% of contents pass SHA-256 verification.</p>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="rp-cancel">Cancel</button>
+        <button class="btn-secondary" id="rp-bit-exact">Keep 100% Bit-Exact</button>
+        <button class="btn-primary" id="rp-go">Start Recompress</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Storage Optimizer Action Confirmation Modal -->
+  <div id="modal-opt-confirm" class="modal hidden">
+    <div class="modal-card" style="width:min(520px,92vw)">
+      <h3 id="opt-conf-title">Confirm Action</h3>
+      <p class="subtitle" id="opt-conf-summary"></p>
+      <ul id="opt-conf-details" style="margin-left:18px;font-size:12.5px;line-height:1.45;color:var(--text-muted)"></ul>
+      <div id="opt-conf-orig-wrap">
+        <label class="field-label" id="opt-conf-orig-label">What happens to original files?</label>
+        <select id="opt-conf-orig-policy" class="input"></select>
+      </div>
+      <div id="opt-conf-out-wrap" class="hidden">
+        <label class="field-label">Output Folder</label>
+        <div class="input-row">
+          <input type="text" id="opt-conf-out-dir" class="input" placeholder="C:\path\to\output" />
+          <button class="btn-secondary btn-sm" id="btn-opt-conf-browse">Browse</button>
+        </div>
+      </div>
+      <div id="opt-conf-list" class="scan-notes"></div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="opt-conf-cancel">Cancel</button>
+        <button class="btn-primary" id="opt-conf-go">Start</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Media Preview Lightbox Modal -->
+  <div id="modal-preview" class="modal hidden">
+    <div class="modal-card modal-preview-card">
+      <div class="preview-head">
+        <div>
+          <h3 id="prev-title">Media Preview</h3>
+          <p class="subtitle" id="prev-meta"></p>
+        </div>
+        <button class="btn-ghost btn-sm" id="prev-close">&times; Close</button>
+      </div>
+      <div id="prev-stage" class="lightbox-stage"></div>
+      <div class="modal-actions" style="justify-content:space-between">
+        <div class="input-row">
+          <button class="btn-secondary btn-sm" id="prev-prev">&larr; Prev</button>
+          <button class="btn-secondary btn-sm" id="prev-next">Next &rarr;</button>
+        </div>
+        <div class="input-row">
+          <button class="btn-secondary btn-sm" id="prev-open-os">Open in OS</button>
+          <button class="btn-primary btn-sm" id="prev-close-btn">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

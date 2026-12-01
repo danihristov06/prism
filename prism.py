@@ -21,7 +21,7 @@ def find_prism_exe() -> str:
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-def compress(src: str, dst: str, check: bool = True, fast: bool = False, overwrite: bool = True, no_overwrite: bool = False, embed_meta: bool = False, ultra: bool = False, level: Optional[int] = None) -> subprocess.CompletedProcess:
+def compress(src: str, dst: str, check: bool = True, fast: bool = False, overwrite: bool = True, no_overwrite: bool = False, embed_meta: bool = False, ultra: bool = False, level: Optional[int] = None, threads: int = 0) -> subprocess.CompletedProcess:
     """Compress src to dst using prism."""
     exe = find_prism_exe()
     cmd = [exe, "c", src, dst]
@@ -31,6 +31,8 @@ def compress(src: str, dst: str, check: bool = True, fast: bool = False, overwri
         cmd.append("--fast")
     elif ultra:
         cmd.append("--ultra")
+    if int(threads or 0) > 0:
+        cmd.extend(["--threads", str(int(threads))])
     if embed_meta:
         cmd.append("--meta")
     if no_overwrite or not overwrite:
@@ -75,6 +77,8 @@ def _describe_algorithm(flags: int) -> str:
         parts.append("Parallel LZMA")
     if flags & (1 << 8):
         parts.append("Parallel LZMA2")
+    if flags & (1 << 9):
+        parts.append("Multi-Part Solid")
     if (flags & ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8))) == 0:
         parts.append("Parallel BSC (BWT+QLFC)")
     return " + ".join(parts) if parts else "Standard"
@@ -259,8 +263,13 @@ if __name__ == "__main__":
             sys.exit(1)
         sys.exit(0)
         
+    if len(sys.argv) >= 2 and sys.argv[1] == "mcp":
+        import prism_mcp
+        prism_mcp.main()
+        sys.exit(0)
+
     if len(sys.argv) < 2:
-        print("Usage: python prism.py [c|d|i|t|l|x1|xm|gui] ...")
+        print("Usage: python prism.py [c|d|i|t|l|x1|xm|gui|mcp] ...")
         exe = find_prism_exe()
         try:
             subprocess.run([exe])

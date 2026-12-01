@@ -194,18 +194,19 @@ Prebuilt Windows x64 PGO binaries (`prism-v1.0.2-windows-x64.zip`, `prism.exe`, 
 
 ## Roadmap & TODO
 
-- **Desktop GUI (`prism_gui.py`)**:
-  - [ ] Improve overall UI layout, visual polish, and responsiveness
-  - [ ] Fix UI loading states (non-blocking async loading/progress, prevent freezes on large archives, clean cancellation)
-  - [ ] Support opening files directly from inside an archive (extract-to-temp and open with default OS application)
-  - [ ] Fix overwrite behavior (currently not working properly — reliable overwrite / skip / prompt handling in GUI and CLI sync)
-  - [ ] Add drag-and-drop archiving/extraction, in-archive search/filter, and persistent settings
+- **Desktop GUI (`PRISM Studio` — `prism_gui.py` + `gui/`)**:
+  - [x] Improve overall UI layout, visual polish, and responsiveness (redesigned in `pywebview` with modern Dark/Light themes, SVG ratio ring, and sidebar navigation)
+  - [x] Fix UI loading states (non-blocking async loading/progress, prevent freezes on large archives, clean cancellation)
+  - [x] Support opening files directly from inside an archive (extract-to-temp and open with default OS application)
+  - [x] Fix overwrite behavior (pre-flight conflict detection + Overwrite All / Skip Existing / Cancel modal and `-y`/`-n` CLI sync)
+  - [x] Add PC Storage Optimizer (cold-file scanner + compressibility estimator) and Direct-Use Vault (permanently compressed files with 1-click direct open)
+  - [x] Add persistent settings & in-archive search/filter
 - **CLI, Packaging & Platform**:
-  - [ ] Windows Explorer context-menu integration & `.prism` file association
+  - [x] Windows Explorer context-menu integration & `.prism` file association (`gui/win_integration.py`)
+  - [x] Automated CI & benchmark pipeline (`tools/auto_pipeline.py`, `.github/workflows/ci.yml`, `tools/test_gui_backend.py`)
   - [ ] Standalone GUI bundle / installer (no separate Python install needed)
-  - [ ] Automated Linux & macOS builds and CI release pipeline
 - **Compression Engine**:
-  - [ ] Further Ultra decode throughput tuning without sacrificing compression ratio
+  - [x] File-aware adaptive `TarDemux` (`BUCKET_STORE` for incompressible media, `BUCKET_BINARY_BWT`, `pcm16_delta_encode` for WAV PCM16, `rgba_delta_encode` for raw RGB24/RGBA32)
   - [ ] Archive append/update support and streaming (`stdin`/`stdout`) mode
 
 ---
