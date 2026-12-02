@@ -745,7 +745,7 @@
           <div class="stat-tile"><small>Task / Phase</small><strong id="stat-task">Idle</strong></div>
           <div class="stat-tile"><small>Real-Time Speed</small><strong id="stat-speed">0.00 MB/s</strong></div>
           <div class="stat-tile"><small>Processed / Total</small><strong id="stat-processed">&mdash;</strong></div>
-          <div class="stat-tile"><small>Elapsed / ETA</small><strong id="stat-elapsed">0.0s</strong></div>
+          <div class="stat-tile"><small>Step / Total Time</small><strong id="stat-elapsed">0.0s</strong></div>
           <div class="stat-tile"><small>Output / Ratio</small><strong id="stat-output">&mdash;</strong></div>
         </div>
         <div class="drawer-log-head">
@@ -880,7 +880,6 @@
       </div>
       <div class="modal-actions">
         <button class="btn-ghost" id="mc-cancel">Cancel</button>
-        <button class="btn-secondary" id="mc-skip">Keep 100% Bit-Exact</button>
         <button class="btn-primary" id="mc-apply">Compress</button>
       </div>
     </div>
@@ -888,70 +887,89 @@
 
   <!-- Recompress Archive to PRISM Modal -->
   <div id="modal-repack" class="modal hidden">
-    <div class="modal-card" style="width:min(540px,92vw)">
+    <div class="modal-card" style="width:min(640px,94vw)">
       <h3>Recompress Archive to PRISM</h3>
       <p class="subtitle" id="rp-summary">Inspecting archive...</p>
       <div id="rp-resume-banner" class="subtitle hidden" style="color:var(--accent)"></div>
-      <label class="field-label">Recompress Mode</label>
-      <select id="rp-mode" class="input">
-        <option value="single_streaming" selected>Single .prism Archive (Low-Storage Streaming &mdash; Same Structure, Resumable)</option>
-        <option value="per_folder">Split Per-Folder .prism Archives (One .prism per Folder)</option>
-      </select>
-      <label class="field-label">Output Folder</label>
-      <div class="input-row">
-        <input type="text" id="rp-out-dir" class="input" placeholder="C:\path\to\output" />
-        <button class="btn-secondary btn-sm" id="btn-rp-browse">Browse</button>
+      <div class="modal-field">
+        <label class="field-label">Output Folder</label>
+        <div class="input-row">
+          <input type="text" id="rp-out-dir" class="input" placeholder="C:\path\to\output" />
+          <button class="btn-secondary btn-sm" id="btn-rp-browse">Browse</button>
+        </div>
       </div>
-      <label class="field-label">Compression Level</label>
-      <select id="rp-level" class="input">
-        <option value="1">Fast (Level 1)</option>
-        <option value="5" selected>Normal (Level 5)</option>
-        <option value="9">Ultra (Level 9)</option>
-      </select>
-      <label class="field-label">Threads</label>
-      <select id="rp-threads" class="input">
-        <option value="0" selected>Auto (All CPU Cores)</option>
-        <option value="2">2 Threads</option>
-        <option value="4">4 Threads</option>
-        <option value="6">6 Threads</option>
-        <option value="8">8 Threads</option>
-        <option value="10">10 Threads</option>
-        <option value="12">12 Threads</option>
-        <option value="16">16 Threads</option>
-      </select>
-      <div class="toggles" style="margin-top:4px">
-        <label><input type="checkbox" id="rp-native-img" /> Optimize images, videos &amp; audio in native format (Lossless &mdash; keeps exact formats, live-open ready)</label>
+      <div class="modal-grid-2">
+        <div class="modal-field">
+          <label class="field-label">Compression Level</label>
+          <select id="rp-level" class="input">
+            <option value="1">Fast (Level 1)</option>
+            <option value="5" selected>Normal (Level 5)</option>
+            <option value="9">Ultra (Level 9)</option>
+          </select>
+        </div>
+        <div class="modal-field">
+          <label class="field-label">Threads</label>
+          <select id="rp-threads" class="input">
+            <option value="0" selected>Auto</option>
+          </select>
+        </div>
       </div>
-      <label class="field-label">Format-Changing Image Re-encoding</label>
-      <select id="rp-img-mode" class="input">
-        <option value="off">Off (Use native or bit-exact)</option>
-        <option value="hybrid">Hybrid Lossless (JXL + WebP Best)</option>
-        <option value="jxl">JPEG XL Lossless (.jxl)</option>
-        <option value="webp">WebP Lossless (.webp, PNGs)</option>
-      </select>
-      <label class="field-label">Video Optimization</label>
-      <select id="rp-vid-mode" class="input">
-        <option value="off">Off (100% Bit-Exact)</option>
-        <option value="native">Native Lossless (Same Format)</option>
-        <option value="lossless">Best Lossless Re-encode (.mkv)</option>
-        <option value="visual_lossless">Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
-      </select>
-      <label class="field-label">Audio Optimization</label>
-      <select id="rp-aud-mode" class="input">
-        <option value="off">Off (100% Bit-Exact)</option>
-        <option value="native">Native Lossless (Same Format)</option>
-        <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
-      </select>
-      <label class="field-label">Original Archive After Verified Completion</label>
-      <select id="rp-orig-policy" class="input">
-        <option value="keep" selected>Keep Original Archive</option>
-        <option value="recycle">Send Original to Recycle Bin</option>
-        <option value="delete">Delete Original Permanently</option>
-      </select>
-      <p class="subtitle" style="margin-top:-6px">Original archive is read-only during repack and is ONLY touched after 100% of contents pass SHA-256 verification.</p>
+      <div class="modal-grid-2">
+        <div class="modal-field">
+          <label class="field-label">Recompress Mode</label>
+          <select id="rp-mode" class="input">
+            <option value="single_streaming" selected>Single .prism Archive (Resumable)</option>
+            <option value="per_folder">Split Per-Folder .prism</option>
+          </select>
+        </div>
+        <div class="modal-field">
+          <label class="field-label">Original Archive Policy</label>
+          <select id="rp-orig-policy" class="input">
+            <option value="keep" selected>Keep Original Archive</option>
+            <option value="recycle">Send Original to Recycle Bin</option>
+            <option value="delete">Delete Original Permanently</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-grid-2">
+        <div class="modal-field">
+          <label class="field-label">Images (.jpg / .png)</label>
+          <select id="rp-img-mode" class="input">
+            <option value="off">Off (100% Bit-Exact)</option>
+            <option value="native">Native Lossless (Keep .jpg / .png)</option>
+            <option value="hybrid">Hybrid Lossless (JXL + WebP Best)</option>
+            <option value="jxl">JPEG XL Lossless (.jxl)</option>
+            <option value="webp">WebP Lossless (.webp, PNGs)</option>
+          </select>
+        </div>
+        <div class="modal-field">
+          <label class="field-label">Video Optimization</label>
+          <select id="rp-vid-mode" class="input">
+            <option value="off">Off (100% Bit-Exact)</option>
+            <option value="native">Native Lossless (Same Format)</option>
+            <option value="lossless">Best Lossless Re-encode (.mkv)</option>
+            <option value="visual_lossless">Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-grid-2">
+        <div class="modal-field">
+          <label class="field-label">Audio Optimization</label>
+          <select id="rp-aud-mode" class="input">
+            <option value="off">Off (100% Bit-Exact)</option>
+            <option value="native">Native Lossless (Same Format)</option>
+            <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
+          </select>
+        </div>
+        <div class="modal-field" style="justify-content:center">
+          <div class="toggles" style="margin-top:14px">
+            <label><input type="checkbox" id="rp-native-img" /> Native same-format lossless (img/vid/aud)</label>
+          </div>
+        </div>
+      </div>
+      <p class="subtitle" style="margin-top:-2px">Original archive is read-only during repack and is ONLY touched after 100% of contents pass SHA-256 verification.</p>
       <div class="modal-actions">
         <button class="btn-ghost" id="rp-cancel">Cancel</button>
-        <button class="btn-secondary" id="rp-bit-exact">Keep 100% Bit-Exact</button>
         <button class="btn-primary" id="rp-go">Start Recompress</button>
       </div>
     </div>

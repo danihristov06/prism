@@ -335,8 +335,12 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 }
 .modal-card {
   background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
-  padding: 20px; width: 440px; display: flex; flex-direction: column; gap: 14px;
+  padding: 16px 18px; width: 440px; max-height: 88vh; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 10px;
 }
+.modal-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.modal-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+@media (max-width: 560px) { .modal-grid-2 { grid-template-columns: 1fr; } }
 .modal-preview-card { width: min(920px, 92vw); max-height: 90vh; padding: 16px; }
 .lightbox-stage {
   min-height: 260px; max-height: 68vh; display: grid; place-items: center;

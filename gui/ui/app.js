@@ -138,6 +138,21 @@ function fmtSpeedMibs(mibs) {
   return `${val.toFixed(2)} ${speed}`;
 }
 
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${rem}s`;
+  }
+  return `${s}s`;
+}
+
 function appendLog(line) {
   const el = document.getElementById("status-log");
   if (!el) return;
@@ -171,9 +186,16 @@ function setStatus(text, pct = null, stats = null) {
       document.getElementById("stat-speed").textContent = sp;
     }
     if (stats.elapsed !== undefined) {
-      const eta = stats.eta_sec > 0 ? ` / ETA ${stats.eta_sec}s` : "";
-      document.getElementById("status-elapsed").textContent = `${stats.elapsed}s`;
-      document.getElementById("stat-elapsed").textContent = `${stats.elapsed}s${eta}`;
+      const totEl = stats.total_elapsed !== undefined ? stats.total_elapsed : stats.elapsed;
+      const totEta = stats.total_eta_sec !== undefined ? stats.total_eta_sec : stats.eta_sec;
+      const etaStr = totEta > 0 ? ` / ETA ${fmtDuration(totEta)}` : "";
+      document.getElementById("status-elapsed").textContent = `${fmtDuration(totEl)}${etaStr}`;
+      if (stats.step_elapsed !== undefined && stats.step_elapsed > 0) {
+        const sEta = stats.step_eta_sec > 0 ? ` (ETA ${fmtDuration(stats.step_eta_sec)})` : "";
+        document.getElementById("stat-elapsed").textContent = `Step ${fmtDuration(stats.step_elapsed)}${sEta} · Total ${fmtDuration(totEl)}${etaStr}`;
+      } else {
+        document.getElementById("stat-elapsed").textContent = `${fmtDuration(totEl)}${etaStr}`;
+      }
     }
     if (stats.orig_bytes !== undefined) {
       document.getElementById("stat-processed").textContent = stats.orig_bytes > 0
@@ -585,21 +607,19 @@ async function openRepackModal(archivePath, opts = {}) {
   const vidEl = document.getElementById("rp-vid-mode");
   const audEl = document.getElementById("rp-aud-mode");
   const polEl = document.getElementById("rp-orig-policy");
-  const bitBtn = document.getElementById("rp-bit-exact");
 
   sumEl.textContent = "Inspecting archive...";
   resBanner.classList.add("hidden");
   lvlEl.value = String(opts.level || (state.settings && state.settings.default_level) || 5);
   if (thEl) thEl.value = String((state.settings && state.settings.default_threads) || 0);
   natEl.checked = (state.settings && state.settings.media_image_mode === "native" && state.settings.media_video_mode === "native" && state.settings.media_audio_mode === "native");
-  imgEl.value = (state.settings && state.settings.media_image_mode && state.settings.media_image_mode !== "native") ? state.settings.media_image_mode : "off";
-  vidEl.value = (state.settings && state.settings.media_video_mode && state.settings.media_video_mode !== "native") ? state.settings.media_video_mode : "off";
-  if (audEl) audEl.value = (state.settings && state.settings.media_audio_mode && state.settings.media_audio_mode !== "native") ? state.settings.media_audio_mode : "off";
+  imgEl.value = (state.settings && state.settings.media_image_mode) || "off";
+  vidEl.value = (state.settings && state.settings.media_video_mode) || "off";
+  if (audEl) audEl.value = (state.settings && state.settings.media_audio_mode) || "off";
   polEl.value = "keep";
 
   const _syncBitBtn = () => {
     const nat = !!natEl.checked;
-    bitBtn.textContent = nat ? "Bit-Exact + Native Lossless Media" : "Keep 100% Bit-Exact";
     for (const el of [imgEl, vidEl, audEl]) {
       if (el) {
         el.disabled = nat;
@@ -656,10 +676,13 @@ async function openRepackModal(archivePath, opts = {}) {
       alert(msg);
     }
   };
-  bitBtn.onclick = () => _launchRepack(natEl.checked ? "native" : "off", "off");
   document.getElementById("rp-go").onclick = () => {
-    const effImg = (imgEl.value && imgEl.value !== "off") ? imgEl.value : (natEl.checked ? "native" : "off");
-    _launchRepack(effImg, vidEl.value);
+    const nat = !!natEl.checked;
+    _launchRepack(
+      nat ? "native" : imgEl.value,
+      nat ? "native" : vidEl.value,
+      nat ? "native" : (audEl ? audEl.value : "off")
+    );
   };
 }
 
@@ -1551,10 +1574,8 @@ window.addEventListener("pywebviewready", async () => {
         const mcNative = document.getElementById("mc-native-img");
         const mcImgSel = document.getElementById("mc-img-mode");
         const mcVidSel = document.getElementById("mc-vid-mode");
-        const mcSkipBtn = document.getElementById("mc-skip");
         const _syncMcSkip = () => {
           const nat = !!(mcNative && mcNative.checked);
-          mcSkipBtn.textContent = nat ? "Bit-Exact + Native Lossless Media" : "Keep 100% Bit-Exact";
           for (const el of [mcImgSel, mcVidSel, mcAudSel]) {
             if (el) {
               el.disabled = nat;
@@ -1568,11 +1589,6 @@ window.addEventListener("pywebviewready", async () => {
         }
         _syncMcSkip();
         document.getElementById("mc-cancel").onclick = () => modal.classList.add("hidden");
-        document.getElementById("mc-skip").onclick = () => {
-          modal.classList.add("hidden");
-          const nat = !!(mcNative && mcNative.checked);
-          launchCompress(nat ? "native" : "off", nat ? "native" : "off", nat ? "native" : "off");
-        };
         document.getElementById("mc-apply").onclick = async () => {
           const nat = !!(mcNative && mcNative.checked);
           imgMode = nat ? "native" : document.getElementById("mc-img-mode").value;

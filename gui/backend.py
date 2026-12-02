@@ -1048,6 +1048,8 @@ class PrismStudioAPI:
         audio_mode: str = "off",
     ) -> dict:
         eff_threads = int(threads or self._settings.get("default_threads", 0) or 0)
+        if eff_threads <= 0:
+            eff_threads = max(1, self._cpu_info["logical_threads"] - 1)
         if not archive_path or not os.path.isfile(archive_path):
             return {"ok": False, "error": f"Archive not found: {archive_path}"}
         if self._is_busy:
@@ -1066,23 +1068,28 @@ class PrismStudioAPI:
                     "elapsed": 0.0, "orig_bytes": arc_sz, "processed_bytes": 0, "out_bytes": 0, "speed_bps": 0, "eta_sec": 0, "ratio_pct": 0,
                 })
                 def _on_stats(st: dict):
-                    el = round(st.get("elapsed") or (time.perf_counter() - t_start), 2)
+                    el = round(time.perf_counter() - t_start, 2)
                     ob = int(st.get("orig_bytes") or arc_sz)
                     pb = int(st.get("processed_bytes") or 0)
                     outb = int(st.get("out_bytes") or 0)
                     sp = float(st.get("speed_bps") or (pb / el if el > 0 else 0.0))
-                    eta = float(st.get("eta_sec") or (((ob - pb) / sp) if (sp > 0 and ob > pb) else 0.0))
+                    eta = float(st.get("total_eta_sec") or st.get("eta_sec") or (((ob - pb) / sp) if (sp > 0 and ob > pb) else 0.0))
                     rat = float(st.get("ratio_pct") or ((outb / pb * 100.0) if pb > 0 and outb > 0 else 0.0))
                     self._emit("task_progress", {
                         "task": "repack",
                         "pct": int(st.get("pct", 0)),
                         "msg": st.get("msg", "Recompressing..."),
                         "elapsed": el,
+                        "total_elapsed": el,
                         "orig_bytes": ob,
                         "processed_bytes": pb,
                         "out_bytes": outb,
                         "speed_bps": sp,
                         "eta_sec": round(eta, 1),
+                        "total_eta_sec": round(eta, 1),
+                        "step_elapsed": round(float(st.get("step_elapsed") or 0.0), 2),
+                        "step_eta_sec": round(float(st.get("step_eta_sec") or 0.0), 1),
+                        "step_pct": int(st.get("step_pct") or 0),
                         "ratio_pct": round(rat, 2),
                     })
                 res = repacker.repack_archive_streaming(

@@ -302,6 +302,67 @@ def _extract_subset(archive_path: str, stage_dir: str, item: dict, cancel_check:
                     pass
 
 
+class _OverallRepackProgress:
+    """Tracks both overall repack progress/ETA and current-step progress/ETA."""
+
+    def __init__(self, total_bytes: int, has_media_opt: bool, t0: float, stats_cb: Optional[Callable[[dict], None]]):
+        self.total_bytes = max(1, int(total_bytes))
+        self.has_media_opt = bool(has_media_opt)
+        self.t0 = t0
+        self.stats_cb = stats_cb
+        self.completed_bytes = 0
+        self.batch_bytes = 0
+        self.batch_idx = 0
+        self.num_batches = 1
+        self.step_t0 = t0
+        self._ewma_bps = 0.0
+
+    def begin_batch(self, bi: int, num_batches: int, batch_bytes: int) -> None:
+        self.batch_idx = bi
+        self.num_batches = max(1, num_batches)
+        self.batch_bytes = max(0, int(batch_bytes))
+        self.step_t0 = time.perf_counter()
+
+    def finish_batch(self) -> None:
+        self.completed_bytes = min(self.total_bytes, self.completed_bytes + self.batch_bytes)
+
+    def emit(self, phase: str, phase_pct: float, msg: str, step_eta: float = 0.0, out_bytes: int = 0) -> None:
+        if not self.stats_cb:
+            return
+        p = max(0.0, min(1.0, phase_pct / 100.0))
+        if self.has_media_opt:
+            bounds = {"extract": (0.0, 0.10), "media": (0.10, 0.35), "pack": (0.35, 1.00)}
+        else:
+            bounds = {"extract": (0.0, 0.10), "pack": (0.10, 1.00)}
+        lo, hi = bounds.get(phase, (0.0, 1.0))
+        batch_frac = lo + (hi - lo) * p
+        overall_done = min(self.total_bytes, self.completed_bytes + int(self.batch_bytes * batch_frac))
+        now = time.perf_counter()
+        total_elapsed = max(0.01, now - self.t0)
+        step_elapsed = max(0.01, now - self.step_t0)
+        inst_bps = overall_done / total_elapsed
+        if total_elapsed >= 3.0 and inst_bps > 0:
+            self._ewma_bps = inst_bps if self._ewma_bps <= 0 else (0.3 * inst_bps + 0.7 * self._ewma_bps)
+        eff_bps = self._ewma_bps if self._ewma_bps > 0 else inst_bps
+        total_eta = ((self.total_bytes - overall_done) / eff_bps) if (eff_bps > 0 and overall_done >= self.total_bytes * 0.01) else 0.0
+        pct = min(99, int(overall_done / self.total_bytes * 100))
+        self.stats_cb({
+            "pct": pct,
+            "orig_bytes": self.total_bytes,
+            "processed_bytes": overall_done,
+            "out_bytes": out_bytes,
+            "elapsed": round(total_elapsed, 2),
+            "total_elapsed": round(total_elapsed, 2),
+            "speed_bps": eff_bps,
+            "eta_sec": round(total_eta, 1),
+            "total_eta_sec": round(total_eta, 1),
+            "step_elapsed": round(step_elapsed, 2),
+            "step_eta_sec": round(max(0.0, step_eta), 1),
+            "step_pct": int(max(0, min(100, phase_pct))),
+            "msg": f"Batch {self.batch_idx}/{self.num_batches} \u00b7 {msg}",
+        })
+
+
 def repack_archive_streaming(
     archive_path: str,
     output_dir: str = "",
@@ -383,6 +444,8 @@ def repack_archive_streaming(
             bf.truncate(written_offset)
 
         processed_so_far = sum(it["size_bytes"] for it in items if it["name"] in done_folders)
+        prog = _OverallRepackProgress(total_bytes, (image_mode != "off" or video_mode != "off" or audio_mode != "off"), t0, stats_cb)
+        prog.completed_bytes = processed_so_far
         for bi, batch in enumerate(batches, 1):
             if cancel_check and cancel_check():
                 raise RuntimeError("Cancelled")
@@ -392,6 +455,7 @@ def repack_archive_streaming(
                 if log_cb:
                     log_cb(f"[{bi}/{len(batches)}] Resumed batch ({len(batch)} folders)")
                 continue
+            prog.begin_batch(bi, len(batches), batch_bytes)
 
             free_b = shutil.disk_usage(drive + os.sep).free
             req_b = _required_headroom(batch_bytes)
@@ -406,6 +470,7 @@ def repack_archive_streaming(
             try:
                 if log_cb:
                     log_cb(f"[{bi}/{len(batches)}] Extracting batch ({len(batch)} folders, {batch_bytes/1048576:.1f} MB)...")
+                prog.emit("extract", 0, "Extracting batch...")
                 for it in batch:
                     _extract_subset(ap, stage_dir, it, cancel_check=cancel_check)
                     if cross_sigs:
@@ -427,12 +492,11 @@ def repack_archive_streaming(
                         [stage_dir], image_mode=image_mode, video_mode=video_mode,
                         output_mode="inplace", write_manifest=True, cancel_check=cancel_check,
                         audio_mode=audio_mode,
+                        stats_cb=lambda st: prog.emit("media", st.get("pct", 0), st.get("msg", "Optimizing media..."), step_eta=st.get("eta_sec", 0)),
                     )
 
                 def _on_prog(st: dict):
-                    if stats_cb and total_bytes > 0:
-                        cur_done = processed_so_far + int(st.get("processed_bytes", 0))
-                        stats_cb({**st, "pct": min(99, int(cur_done / total_bytes * 100)), "orig_bytes": total_bytes, "processed_bytes": cur_done, "msg": f"Packing batch {bi}/{len(batches)}"})
+                    prog.emit("pack", st.get("pct", 0), st.get("msg", "Compressing..."), step_eta=st.get("eta_sec", 0), out_bytes=st.get("out_bytes", 0))
 
                 scanner._run_prism_with_progress(stage_dir, part_tmp, level=level, orig_bytes=batch_bytes, stats_cb=_on_prog, cancel_check=cancel_check, threads=threads)
                 v = prism.verify_bench(part_tmp, compute_sha256=True)
@@ -458,6 +522,7 @@ def repack_archive_streaming(
                 part_count += 1
                 sum_orig_size += int(v.get("orig_bytes") or batch_bytes)
                 processed_so_far += batch_bytes
+                prog.finish_batch()
                 done_set.add(batch_key)
                 state.update({
                     "done": sorted(done_set), "written_offset": written_offset,

@@ -470,7 +470,7 @@ def _convert_image(
         new_rel = (os.path.splitext(rel)[0] + ".webp") if ext else (rel + ".webp")
         out_p = os.path.join(dst_dir, new_rel)
         os.makedirs(os.path.dirname(out_p), exist_ok=True)
-        cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-c:v", "libwebp", "-lossless", "1", "-compression_level", "6", out_p]
+        cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-threads", "1", "-i", src, "-c:v", "libwebp", "-lossless", "1", "-compression_level", "6", out_p]
         rc = _run_cancellable(cmd, cancel_check)
         if rc == 0 and os.path.isfile(out_p):
             new_sz = os.path.getsize(out_p)
@@ -717,7 +717,7 @@ def _convert_audio(
             new_rel = os.path.splitext(rel)[0] + ".flac"
             out_p = os.path.join(dst_dir, new_rel)
             os.makedirs(os.path.dirname(out_p), exist_ok=True)
-            cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-c:a", "flac", "-compression_level", "8", "-map_metadata", "0", out_p]
+            cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-threads", "1", "-i", src, "-c:a", "flac", "-compression_level", "8", "-map_metadata", "0", out_p]
             rc = _run_cancellable(cmd, cancel_check)
             if rc == 0 and os.path.isfile(out_p):
                 new_sz = os.path.getsize(out_p)
@@ -736,9 +736,9 @@ def _convert_audio(
         os.makedirs(os.path.dirname(out_p), exist_ok=True)
         tmp_p = os.path.join(os.path.dirname(out_p), f".prism_atmp_{os.path.basename(out_p)}")
         if ext == ".flac":
-            cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-c:a", "flac", "-compression_level", "8", "-map_metadata", "0", tmp_p]
+            cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-threads", "1", "-i", src, "-c:a", "flac", "-compression_level", "8", "-map_metadata", "0", tmp_p]
         else:
-            cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-map", "0", "-c", "copy", "-map_metadata", "0"]
+            cmd = [caps["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-threads", "1", "-i", src, "-map", "0", "-c", "copy", "-map_metadata", "0"]
             if ext == ".m4a":
                 cmd += ["-movflags", "+faststart"]
             cmd.append(tmp_p)
@@ -921,7 +921,7 @@ def prepare_media_stage(
 
     tracker.start()
     try:
-        cpu_workers = os.cpu_count() or 4
+        cpu_workers = max(1, (os.cpu_count() or 4) - 1)
         vid_w = max(1, hw_vid_workers) if (caps.get("hw_accel") and video_mode == "visual_lossless") else 1
         if parallel_hw_video and (img_jobs or (copy_jobs and copy_non_media)) and vid_jobs and caps.get("hw_accel") and video_mode == "visual_lossless":
             with ThreadPoolExecutor(max_workers=3) as coord:
@@ -1086,7 +1086,7 @@ def reencode_standalone(
 
     tracker.start()
     try:
-        cpu_workers = os.cpu_count() or 4
+        cpu_workers = max(1, (os.cpu_count() or 4) - 1)
         vid_w = max(1, hw_vid_workers) if (caps.get("hw_accel") and video_mode == "visual_lossless") else 1
         if parallel_hw_video and img_jobs and vid_jobs and caps.get("hw_accel") and video_mode == "visual_lossless":
             with ThreadPoolExecutor(max_workers=2) as coord:

@@ -1,0 +1,136 @@
+{
+  "total_ms": 16562.3,
+  "tests": {
+    "edge_empty_file": {
+      "ok": true,
+      "orig_bytes": 0,
+      "comp_bytes": 44,
+      "enc_ms": 47.6,
+      "dec_ms": 45.8
+    },
+    "edge_one_byte": {
+      "ok": true,
+      "orig_bytes": 1,
+      "comp_bytes": 81,
+      "enc_ms": 52.4,
+      "dec_ms": 49.1
+    },
+    "edge_unicode_dir": {
+      "ok": true,
+      "orig_bytes": 4200,
+      "comp_bytes": 763,
+      "enc_ms": 48.2,
+      "dec_ms": 51.2
+    },
+    "codec_pcm16_wav": {
+      "ok": true,
+      "orig_bytes": 240044,
+      "comp_bytes": 406,
+      "ratio_pct": 0.17,
+      "enc_ms": 299.0,
+      "dec_ms": 89.5
+    },
+    "codec_ress_repeat": {
+      "ok": true,
+      "orig_bytes": 1024000,
+      "comp_bytes": 296,
+      "ratio_pct": 0.03,
+      "enc_ms": 200.3,
+      "dec_ms": 192.5
+    },
+    "codec_incompressible": {
+      "ok": true,
+      "orig_bytes": 524288,
+      "comp_bytes": 524316,
+      "ratio_pct": 100.01,
+      "enc_ms": 360.7,
+      "dec_ms": 72.2
+    },
+    "codec_zip_preflate": {
+      "ok": true,
+      "orig_bytes": 1020,
+      "comp_bytes": 986,
+      "ratio_pct": 96.67,
+      "enc_ms": 349.2,
+      "dec_ms": 85.1
+    },
+    "codec_text": {
+      "ok": true,
+      "orig_bytes": 1525000,
+      "comp_bytes": 708,
+      "ratio_pct": 0.05,
+      "enc_ms": 390.5,
+      "dec_ms": 307.0
+    },
+    "codec_stride64": {
+      "ok": true,
+      "orig_bytes": 960000,
+      "comp_bytes": 123788,
+      "ratio_pct": 12.89,
+      "enc_ms": 454.8,
+      "dec_ms": 411.3
+    },
+    "codec_exec_x86": {
+      "ok": true,
+      "orig_bytes": 3158528,
+      "comp_bytes": 1095501,
+      "ratio_pct": 34.68,
+      "enc_ms": 1591.8,
+      "dec_ms": 256.4
+    },
+    "media_batch_img_native": {
+      "ok": true,
+      "orig_bytes": 414238,
+      "comp_bytes": 378558,
+      "enc_ms": 732.5
+    },
+    "media_batch_aud_lossless": {
+      "ok": true,
+      "orig_bytes": 1058664,
+      "comp_bytes": 50568,
+      "enc_ms": 344.5
+    },
+    "media_batch_mixed": {
+      "ok": true,
+      "orig_bytes": 1472902,
+      "comp_bytes": 429126,
+      "enc_ms": 1136.0
+    },
+    "media_vid_lossless": {
+      "ok": true,
+      "orig_bytes": 545800,
+      "comp_bytes": 475601,
+      "enc_ms": 550.9
+    },
+    "eta_dual_progress": {
+      "ok": true,
+      "orig_bytes": 4000,
+      "comp_bytes": 4000,
+      "enc_ms": 1.0
+    },
+    "cpu_and_win_assoc": {
+      "ok": true,
+      "orig_bytes": 12,
+      "comp_bytes": 6,
+      "enc_ms": 1.0
+    },
+    "test_gui_backend": {
+      "ok": true,
+      "orig_bytes": 1,
+      "comp_bytes": 1,
+      "enc_ms": 7326.7
+    },
+    "test_prism_mcp": {
+      "ok": true,
+      "orig_bytes": 1,
+      "comp_bytes": 1,
+      "enc_ms": 2231.0
+    },
+    "node_check_app_js": {
+      "ok": true,
+      "orig_bytes": 1,
+      "comp_bytes": 1,
+      "enc_ms": 79.7
+    }
+  }
+}
