@@ -9,7 +9,12 @@ import threading
 import time
 from typing import Callable, Optional
 
-_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import sys
+_ROOT_DIR = (
+    os.path.dirname(sys.executable)
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 NATIVE_OPT_DIR = os.path.join(_ROOT_DIR, "deps", "native_opt")
 MANIFEST_NAME = "__prism_media_manifest__.json"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -211,7 +216,11 @@ def detect_media_capabilities(force: bool = False) -> dict:
             return dict(_CAP_CACHE)
 
         root_dir = _ROOT_DIR
-        extra = (NATIVE_OPT_DIR, os.path.join(root_dir, "tools"), os.path.join(root_dir, "deps", "libjxl"))
+        extra_list = [NATIVE_OPT_DIR, os.path.join(root_dir, "tools"), os.path.join(root_dir, "deps", "libjxl")]
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            extra_list.extend([os.path.join(meipass, "deps", "native_opt"), os.path.join(meipass, "deps", "libjxl")])
+        extra = tuple(extra_list)
         ffmpeg = _find_tool("ffmpeg", extra)
         ffprobe = _find_tool("ffprobe", extra)
         if not ffprobe and ffmpeg:

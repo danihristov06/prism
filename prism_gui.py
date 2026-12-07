@@ -21,7 +21,10 @@ def _parse_startup_args(argv: list[str]) -> tuple[str | None, str | None]:
 def main():
     open_path, pack_path = _parse_startup_args(sys.argv)
     api = PrismStudioAPI(initial_open_path=open_path, initial_pack_path=pack_path)
-    ui_html = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui", "ui", "index.html")
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    ui_html = os.path.join(base_dir, "gui", "ui", "index.html")
+    if not os.path.exists(ui_html):
+        ui_html = os.path.join(os.path.dirname(sys.executable), "gui", "ui", "index.html")
     window = webview.create_window(
         "PRISM Studio",
         url=ui_html,

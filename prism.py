@@ -12,11 +12,21 @@ def find_prism_exe() -> str:
     env_exe = os.environ.get("PRISM_EXE")
     if env_exe and os.path.exists(env_exe):
         return env_exe
-    
+
+    if getattr(sys, "frozen", False):
+        exe_dir_prism = os.path.join(os.path.dirname(sys.executable), "prism.exe")
+        if os.path.exists(exe_dir_prism):
+            return exe_dir_prism
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            meipass_prism = os.path.join(meipass, "prism.exe")
+            if os.path.exists(meipass_prism):
+                return meipass_prism
+
     local_exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prism.exe")
     if os.path.exists(local_exe):
         return local_exe
-        
+
     return "prism.exe"
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -252,6 +262,18 @@ def extract_many(archive_path: str, output_dir: str, entry_paths: list[str], che
     if check:
         raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
     return res
+
+def update(archive: str, paths: list[str], level: Optional[int] = None, embed_meta: bool = False, threads: int = 0, check: bool = True) -> subprocess.CompletedProcess:
+    """Append or update files/directories in an existing directory .prism archive."""
+    exe = find_prism_exe()
+    cmd = [exe, "u", archive, *paths]
+    if level is not None:
+        cmd.extend(["--level", str(int(level))])
+    if embed_meta:
+        cmd.append("--meta")
+    if int(threads or 0) > 0:
+        cmd.extend(["--threads", str(int(threads))])
+    return subprocess.run(cmd, check=check, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
 
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "gui":

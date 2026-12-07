@@ -1,6 +1,6 @@
 # PRISM — High-Ratio Parallel Archiver
 
-[![Release](https://img.shields.io/badge/release-v1.0.2-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v1.0.2)
+[![Release](https://img.shields.io/badge/release-v2.0.0-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v2.0.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-58a6ff?style=flat-square)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue?style=flat-square)](#building-from-source)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey?style=flat-square)](#prebuilt-release)
@@ -19,7 +19,7 @@
   - **Parallel LZMA2 + BCJ2 + `PMCH`**: Multi-threaded LZMA2 with adaptive `(lc, lp, pb)` context probing, x86 `BCJ2`, Mach-O (`ARM64` & `x86_64`) and ELF64 (`ARM64` & `x86_64`) branch filters, plus a PE `SizeOfCode` guard so pure data-table DLLs (e.g. `icudt64.dll`) are not mangled.
 - **Columnar Stride v2 Preconditioner**: Auto-detects 8/32/64-bit record strides, applies column-wise delta coding + blocked byte transposition, and un-transposes in parallel on decode.
 - **TarDemux & Lossless Deflate Precompression**: Unpacks `.tar` / `.tar.gz` / `.zip` streams losslessly into solid buckets and recompresses with zero-copy deflate reconstruction.
-- **Low-Level Win32 & SIMD Optimizations**: Direct Win32 `CreateFileW`/`ReadFile` I/O, parallel `BCJ2` stream decoding, 3-stage PGO (Profile-Guided Optimization) builds, Python wrapper (`prism.py`), and Tkinter Desktop GUI (`prism_gui.py`).
+- **Low-Level Win32 & SIMD Optimizations**: Direct Win32 `CreateFileW`/`ReadFile` I/O, parallel `BCJ2` stream decoding, 3-stage PGO (Profile-Guided Optimization) builds, Python wrapper (`prism.py`), and standalone **PRISM Studio** Desktop GUI (`PRISM-Studio.exe` via `pywebview`, no Python install required).
 
 ---
 
@@ -105,6 +105,13 @@ prism c <input_path> <output.prism> --ultra -y
 # Compress with a specific level (1..9)
 prism c <input_path> <output.prism> --level 7 -y
 
+# Stream via stdin / stdout (use '-' for input or output)
+type data.bin | prism c - - > data.prism
+prism d data.prism - > restored.bin
+
+# Append or update files/directories in an existing directory archive
+prism u <archive.prism> <path1> [path2 ...] [--level 5] [--meta]
+
 # Decompress
 prism d <input.prism> <output_path> [-y|-n]
 
@@ -120,10 +127,15 @@ prism x1 <input.prism> <entry_path> <output_file> [-y|-n]
 prism xm <input.prism> <out_dir> <entry1> [entry2 ...] [-y|-n]
 ```
 
-### Desktop GUI & Python API
+### PRISM Studio (Desktop GUI) & Python API
+
+**PRISM Studio** is a modern WebView2 desktop application (`pywebview`) with Dark/Light themes, live dual Step/Total ETA progress, non-blocking async archive browsing, direct-open from inside archives, PC Storage Optimizer, Direct-Use Vault, Smart Media Optimization (`JXL`/`WebP`/`ECT`/`AV1`/`FLAC`), and Windows Explorer `.prism` file association.
+
+- **Standalone Windows x64 Bundle**: Download `prism-studio-v2.0.0-windows-x64.zip` from Releases and run `PRISM-Studio.exe` directly — **no Python installation required**.
+- **From Source**:
 
 ```bash
-# Launch the Tkinter Desktop GUI
+# Launch PRISM Studio from source
 python prism_gui.py
 ```
 
@@ -143,13 +155,13 @@ prism.decompress("archive.prism", "restored_folder")
 - **C++17 compiler** with OpenMP (`gcc` / `g++` / `ar` — e.g. [w64devkit](https://github.com/skeeto/w64devkit) or MinGW-w64 on Windows)
 - **Python 3.9+** (used by `build.py` to fetch dependencies and orchestrate parallel builds)
 
-### Build Steps
+### Build Steps (CLI Engine)
 
 ```bash
 git clone https://github.com/danihristov06/prism.git
 cd prism
 
-# Fetch libbsc, LZMA SDK, and zlib, then compile static libs + prism.exe
+# Fetch libbsc, LZMA SDK, zlib, and preflate, then compile static libs + prism.exe
 python build.py
 ```
 
@@ -158,17 +170,34 @@ Optional flags:
 - `--toolchain <dir>`: point to a directory containing `gcc`, `g++`, and `ar`.
 - `--skip-fetch`: reuse already-downloaded archives in `deps/`.
 
+### Building Standalone PRISM Studio
+
+```bash
+pip install pywebview pillow pyinstaller
+python build_studio.py
+```
+
+This packages `dist/PRISM-Studio/PRISM-Studio.exe` (with `prism.exe`, UI assets, and optional native media optimizers bundled) alongside `dist/prism-studio-v2.0.0-windows-x64.zip` and `dist/prism-cli-v2.0.0-windows-x64.zip`.
+
 ---
 
 ## Prebuilt Release
 
-Prebuilt Windows x64 PGO binaries (`prism-v1.0.2-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are available on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
+Prebuilt Windows x64 binaries (`prism-studio-v2.0.0-windows-x64.zip`, `prism-cli-v2.0.0-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are available on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
 
 ---
 
 ## What's New
 
-### v1.0.2
+### v2.0.0
+
+- **Standalone PRISM Studio Bundle (`PRISM-Studio.exe`)**: Self-contained Windows x64 `pywebview` desktop application (`build_studio.py`) — zero Python installation required, bundling `prism.exe`, UI assets, Explorer `.prism` association, PC Storage Optimizer, Direct-Use Vault, and Smart Media Optimization.
+- **Streaming `stdin`/`stdout` Mode**: `prism c - -` and `prism d - -` support binary `stdin`/`stdout` piping for UNIX-style pipelines.
+- **Archive Append / Update (`prism u`)**: `prism u <archive.prism> <path1> [path2 ...]` appends or updates files and directories in existing directory `.prism` archives.
+- **Preflate DEFLATE Precompression & v2 Engine**: Integrated `preflate` (`build.py`) for lossless DEFLATE stream reconstruction, alongside `prism_cm.hpp` / `prism_tensor.hpp`, dual Step/Total ETA, and `90–95%` CPU stability.
+
+<details>
+<summary>v1.0.2 Changelog</summary>
 
 - **Hardware SHA-NI Acceleration**: Added x86 SHA-NI (`_mm_sha256rnds2_epu32`, `_mm_sha256msg1_epu32`, `_mm_sha256msg2_epu32`) for `Sha256::compress_block` with automatic scalar fallback for `--portable` builds, cutting 467 MB SHA-256 verification overhead from ~2.2–2.6s to ~0.1–0.4s.
 - **Zero-Alloc `PDIR` SHA-256 Verification**: Eliminated 35,576+ `std::string` / `std::to_string` heap allocations in `cmd_verify` using zero-copy `const char*` views, stack formatting, and an `O(N)` already-sorted fast path.
@@ -180,6 +209,8 @@ Prebuilt Windows x64 PGO binaries (`prism-v1.0.2-windows-x64.zip`, `prism.exe`, 
   - **9-Workload Normal (`--level 5`)**: GeoMean **`+3.75%` faster encode**, **`+2.02%` faster decode** (`exec_x86` `+32.1%`), **`+0.000%` size**.
   - **9-Workload Ultra (`--level 9`)**: GeoMean **`-0.804%` smaller** (`exec_x86` `-4.602%`) and **`+13.17%` faster decode** (`exec_x86` `+368.7%`).
 
+</details>
+
 <details>
 <summary>v1.0.1 Changelog</summary>
 
@@ -189,25 +220,6 @@ Prebuilt Windows x64 PGO binaries (`prism-v1.0.2-windows-x64.zip`, `prism.exe`, 
 - **Full Multi-Bucket Parallel Pipeline & Solid Normal Blocks**: Runs `TEXT`, `BINARY`, `EXEC_X86`, and `TAR_ARCHIVE` buckets concurrently, and uses `64 MB` solid LZMA2 dictionaries in Normal mode (`--level 5`).
 
 </details>
-
----
-
-## Roadmap & TODO
-
-- **Desktop GUI (`PRISM Studio` — `prism_gui.py` + `gui/`)**:
-  - [x] Improve overall UI layout, visual polish, and responsiveness (redesigned in `pywebview` with modern Dark/Light themes, SVG ratio ring, and sidebar navigation)
-  - [x] Fix UI loading states (non-blocking async loading/progress, prevent freezes on large archives, clean cancellation)
-  - [x] Support opening files directly from inside an archive (extract-to-temp and open with default OS application)
-  - [x] Fix overwrite behavior (pre-flight conflict detection + Overwrite All / Skip Existing / Cancel modal and `-y`/`-n` CLI sync)
-  - [x] Add PC Storage Optimizer (cold-file scanner + compressibility estimator) and Direct-Use Vault (permanently compressed files with 1-click direct open)
-  - [x] Add persistent settings & in-archive search/filter
-- **CLI, Packaging & Platform**:
-  - [x] Windows Explorer context-menu integration & `.prism` file association (`gui/win_integration.py`)
-  - [x] Automated CI & benchmark pipeline (`tools/auto_pipeline.py`, `.github/workflows/ci.yml`, `tools/test_gui_backend.py`)
-  - [ ] Standalone GUI bundle / installer (no separate Python install needed)
-- **Compression Engine**:
-  - [x] File-aware adaptive `TarDemux` (`BUCKET_STORE` for incompressible media, `BUCKET_BINARY_BWT`, `pcm16_delta_encode` for WAV PCM16, `rgba_delta_encode` for raw RGB24/RGBA32)
-  - [ ] Archive append/update support and streaming (`stdin`/`stdout`) mode
 
 ---
 

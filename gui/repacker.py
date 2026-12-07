@@ -377,6 +377,7 @@ def repack_archive_streaming(
     _batch_cap_override: Optional[int] = None,
     threads: int = 0,
     audio_mode: str = "off",
+    enable_ptns: bool = True,
 ) -> dict:
     """Crash-safe, resumable, low-storage streaming recompression of an archive into PRISM."""
     ap = os.path.abspath(archive_path)

@@ -5,8 +5,27 @@ import os
 import sys
 
 
+def _app_root() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _resource_root() -> str:
+    return getattr(sys, "_MEIPASS", _app_root())
+
+
+def get_prism_icon_path() -> str:
+    res = os.path.join(_resource_root(), "gui", "assets", "prism.ico")
+    if os.path.exists(res):
+        return res
+    return os.path.join(_app_root(), "gui", "assets", "prism.ico")
+
+
 def get_launch_command() -> str:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    root = _app_root()
     gui_py = os.path.join(root, "prism_gui.py")
     py_exe = sys.executable
     if py_exe.lower().endswith("python.exe"):
@@ -57,8 +76,7 @@ def register_prism_association() -> dict:
     try:
         import winreg
         cmd = get_launch_command()
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        prism_exe = os.path.join(root, "prism.exe")
+        prism_exe = os.path.join(_app_root(), "prism.exe")
         open_cmd = f'{cmd} "%1"'
 
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.prism") as k:
@@ -70,9 +88,11 @@ def register_prism_association() -> dict:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\PRISMStudio.Archive") as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "PRISM Compressed Archive")
             winreg.SetValueEx(k, "FriendlyTypeName", 0, winreg.REG_SZ, "PRISM Compressed Archive")
-        if os.path.exists(prism_exe):
+        ico_path = get_prism_icon_path()
+        icon_val = f'"{ico_path}",0' if os.path.exists(ico_path) else (f'"{prism_exe}",0' if os.path.exists(prism_exe) else "")
+        if icon_val:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\PRISMStudio.Archive\DefaultIcon") as k:
-                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'"{prism_exe}",0')
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, icon_val)
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\PRISMStudio.Archive\shell\open") as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Open in PRISM Studio")
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\PRISMStudio.Archive\shell\open\command") as k:
@@ -117,8 +137,7 @@ def register_shell_integration() -> dict:
         if not assoc.get("ok"):
             return assoc
         cmd = get_launch_command()
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        prism_exe = os.path.join(root, "prism.exe")
+        prism_exe = os.path.join(_app_root(), "prism.exe")
 
         # Explorer context menu on files & folders: "Compress with PRISM"
         for base in (r"Software\Classes\*\shell\PRISMCompress", r"Software\Classes\Directory\shell\PRISMCompress"):

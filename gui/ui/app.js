@@ -537,7 +537,7 @@ async function refreshFolder() {
   const tbody = document.getElementById("exp-tbody");
   tbody.innerHTML = state.arcItems.map((it) => `
     <tr>
-      <td>${it.is_dir ? "" : `<input type="checkbox" class="exp-cb" data-path="${it.path}" ${state.selectedEntries.has(it.path) ? "checked" : ""} />`}</td>
+      <td><input type="checkbox" class="exp-cb" data-path="${it.path}" ${state.selectedEntries.has(it.path) ? "checked" : ""} /></td>
       <td class="row-link" data-dir="${it.is_dir}" data-path="${it.path}">${it.is_dir ? "📁" : "📄"} ${it.name}</td>
       <td>${fmtBytes(it.size)}</td>
       <td>${it.is_dir ? "Folder" : (it.kind || "File")}</td>
@@ -697,17 +697,22 @@ function openExtractModal(archivePath, entries = null) {
   const arcName = archivePath.split(/[\\/]/).pop() || "archive.prism";
   const stem = arcName.replace(/\.prism$/i, "") || "extracted";
   const parentDir = archivePath.replace(/[\\/][^\\/]+$/, "") || state.fsPath || "";
+  const singleDir = (entries && entries.length === 1 && entries[0].endsWith("/")) ? entries[0] : "";
+  const subName = singleDir ? singleDir.replace(/\/+$/, "").split("/").pop() : stem;
 
   document.getElementById("ext-arc-label").textContent = entries && entries.length
     ? `${arcName} (${entries.length} selected item(s))`
     : arcName;
   destEl.value = parentDir;
-  subEl.checked = !(entries && entries.length);
+  subEl.checked = !(entries && entries.length) || !!singleDir;
+  if (subEl.parentElement) {
+    subEl.parentElement.lastChild.textContent = ` Create subfolder (${subName})`;
+  }
   owEl.value = (state.settings && state.settings.overwrite_policy) || "ask";
 
   const updatePreview = () => {
     const base = destEl.value.trim().replace(/[\\/]+$/, "");
-    const target = subEl.checked ? (base ? `${base}\\${stem}` : stem) : (base || "(choose folder)");
+    const target = subEl.checked ? (base ? `${base}\\${subName}` : subName) : (base || "(choose folder)");
     prevEl.textContent = `Target: ${target}`;
   };
   updatePreview();
@@ -753,7 +758,6 @@ function openExtractModal(archivePath, entries = null) {
     const pol = await resolveExtractOverwrite(archivePath, dest, entries, owEl.value, useSub);
     if (pol) api().start_extract(archivePath, dest, entries, pol, useSub, restoreImg, restoreVid);
   };
-  document.getElementById("ext-here").onclick = () => runExtract(false);
   document.getElementById("ext-go").onclick = () => runExtract(subEl.checked);
   modal.classList.remove("hidden");
 }
@@ -1267,6 +1271,8 @@ async function loadSettings() {
   document.getElementById("set-out-dir").value = s.default_output_dir || "";
   document.getElementById("set-meta").checked = s.embed_meta !== false;
   document.getElementById("set-verify").checked = s.auto_verify !== false;
+  const setPtns = document.getElementById("set-ptns");
+  if (setPtns) setPtns.checked = s.enable_ptns !== false;
   document.getElementById("set-drawer-default").checked = !!s.show_stats_drawer;
   document.getElementById("set-folder-size-mode").value = s.folder_size_mode || "auto";
   document.getElementById("set-everything-path").value = s.everything_path || "";
@@ -1568,7 +1574,8 @@ window.addEventListener("pywebviewready", async () => {
         const launchCompress = async (im, vm, am) => {
           setStatus("Starting compression...", 2);
           const th = Number((document.getElementById("comp-threads") && document.getElementById("comp-threads").value) || (state.settings && state.settings.default_threads) || 0);
-          const res = await api().start_compress(paths, out, lvl, pol, meta, verify, im, vm, th, am);
+          const ptns = !state.settings || state.settings.enable_ptns !== false;
+          const res = await api().start_compress(paths, out, lvl, pol, meta, verify, im, vm, th, am, ptns);
           if (res && !res.ok && res.error) { setStatus("Ready", null); alert(res.error); }
         };
         const mcNative = document.getElementById("mc-native-img");
@@ -1605,7 +1612,8 @@ window.addEventListener("pywebviewready", async () => {
     }
     setStatus("Starting compression...", 2);
     const th = Number((document.getElementById("comp-threads") && document.getElementById("comp-threads").value) || (state.settings && state.settings.default_threads) || 0);
-    const res = await api().start_compress(paths, out, lvl, pol, meta, verify, imgMode, vidMode, th, audMode);
+    const ptns = !state.settings || state.settings.enable_ptns !== false;
+    const res = await api().start_compress(paths, out, lvl, pol, meta, verify, imgMode, vidMode, th, audMode, ptns);
     if (res && !res.ok && res.error) { setStatus("Ready", null); alert(res.error); }
   };
 
@@ -1931,7 +1939,8 @@ window.addEventListener("pywebviewready", async () => {
     document.getElementById("btn-bench-run").disabled = true;
     api().start_custom_benchmark(
       target, Number(document.getElementById("bench-level").value),
-      document.getElementById("bench-cmp-lzma2").checked, document.getElementById("bench-verify").checked
+      document.getElementById("bench-cmp-lzma2").checked, document.getElementById("bench-verify").checked,
+      !state.settings || state.settings.enable_ptns !== false
     );
   };
   document.getElementById("btn-bench-clear").onclick = async () => { await api().clear_custom_benchmarks(); loadCustomBenchmarks(); };
@@ -1968,6 +1977,8 @@ window.addEventListener("pywebviewready", async () => {
   };
   document.getElementById("set-meta").onchange = (e) => saveSet({ embed_meta: e.target.checked });
   document.getElementById("set-verify").onchange = (e) => saveSet({ auto_verify: e.target.checked });
+  const setPtnsEl = document.getElementById("set-ptns");
+  if (setPtnsEl) setPtnsEl.onchange = (e) => saveSet({ enable_ptns: e.target.checked });
   document.getElementById("set-drawer-default").onchange = (e) => saveSet({ show_stats_drawer: e.target.checked });
   document.getElementById("set-folder-size-mode").onchange = (e) => saveSet({ folder_size_mode: e.target.value });
   document.getElementById("set-media-prompt").onchange = (e) => saveSet({ media_prompt_on_compress: e.target.checked });

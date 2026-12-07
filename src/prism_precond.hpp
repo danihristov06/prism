@@ -90,6 +90,12 @@ inline uint32_t read_le32(const uint8_t* p) {
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
 }
+inline uint32_t read_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
 inline uint64_t read_le64(const uint8_t* p) {
     uint64_t v = 0;
     for (int i = 7; i >= 0; --i) {
@@ -131,6 +137,35 @@ inline size_t count_printable_ascii(const uint8_t* data, size_t len) {
         }
     }
     return count;
+}
+
+// Counts printable ASCII bytes plus valid UTF-8 multibyte sequences so UTF-8 text
+// (e.g. CJK/Cyrillic/accented JSON/JS/MD) routes to BUCKET_TEXT instead of binary/stride.
+inline size_t count_printable_text(const uint8_t* data, size_t len) {
+    size_t ascii = count_printable_ascii(data, len);
+    if (ascii * 100 >= len * 78 || ascii * 100 < len * 15) return ascii;
+    size_t total = 0;
+    for (size_t i = 0; i < len; ) {
+        uint8_t c = data[i];
+        if ((c >= 32 && c <= 126) || c == 9 || c == 10 || c == 13) {
+            ++total;
+            ++i;
+        } else if (c >= 0xC2 && c <= 0xDF && i + 1 < len && (data[i + 1] & 0xC0) == 0x80) {
+            total += 2;
+            i += 2;
+        } else if (c >= 0xE0 && c <= 0xEF && i + 2 < len &&
+                   (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80) {
+            total += 3;
+            i += 3;
+        } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < len &&
+                   (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80 && (data[i + 3] & 0xC0) == 0x80) {
+            total += 4;
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    return total;
 }
 
 inline ExecType detect_executable(const uint8_t* data, size_t len) {
@@ -455,8 +490,9 @@ inline bool cdc_decode(const uint8_t* unique_payload, size_t up_len,
         size_t dst_off;
         size_t len;
     };
+    const bool use_spans = (out_size >= 4ULL * 1024 * 1024 && omp_get_max_threads() > 1);
     std::vector<CopySpan> spans;
-    if (out_size >= 4ULL * 1024 * 1024) {
+    if (use_spans) {
         spans.reserve(ct_len / 4);
     }
 
@@ -471,7 +507,7 @@ inline bool cdc_decode(const uint8_t* unique_payload, size_t up_len,
             chunk_lengths.push_back(clen);
 
             if (clen > 0) {
-                if (out_size >= 4ULL * 1024 * 1024) {
+                if (use_spans) {
                     spans.push_back(CopySpan{unique_payload + up_cursor, out_cursor, clen});
                 } else {
                     std::memcpy(out.data() + out_cursor, unique_payload + up_cursor, clen);
@@ -487,7 +523,7 @@ inline bool cdc_decode(const uint8_t* unique_payload, size_t up_len,
             if (off > up_len || clen > up_len - off || clen > out_size - out_cursor) return false;
 
             if (clen > 0) {
-                if (out_size >= 4ULL * 1024 * 1024) {
+                if (use_spans) {
                     spans.push_back(CopySpan{unique_payload + off, out_cursor, clen});
                 } else {
                     std::memcpy(out.data() + out_cursor, unique_payload + off, clen);
@@ -678,10 +714,16 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
     const size_t MAX_DIST = 1024ULL * 1024 * 1024;
     const size_t MIN_DIST = 2048;
 
-    struct LrmSlot {
-        uint32_t p[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    struct alignas(32) LrmSlot {
+        uint32_t p[4];  // 0 = empty (pos starts at 32)
+        uint32_t fp[4]; // 32-bit fingerprint of 8 bytes at data+pos
     };
-    std::vector<LrmSlot> ht(HT_SIZE);
+    struct FreeDeleter {
+        void operator()(void* ptr) const noexcept { std::free(ptr); }
+    };
+    std::unique_ptr<LrmSlot[], FreeDeleter> ht(
+        static_cast<LrmSlot*>(std::calloc(HT_SIZE, sizeof(LrmSlot))));
+    if (!ht) throw std::bad_alloc();
     res.literals.reserve(len / 2);
     res.tokens.reserve(len / 64);
 
@@ -698,13 +740,16 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
     while (pos + MIN_MATCH <= len) {
         h = (h << 1) + gear[data[pos]];
         if ((h & SAMPLE_MASK) == 0) {
+            uint64_t w8;
+            std::memcpy(&w8, data + pos, 8);
+            uint32_t cur_fp = static_cast<uint32_t>((w8 * 0x9e3779b97f4a7c15ULL) >> 32);
+
             size_t slot_idx = static_cast<size_t>((h >> 5) & HT_MASK);
             LrmSlot& sl = ht[slot_idx];
             uint32_t cands[4] = { sl.p[0], sl.p[1], sl.p[2], sl.p[3] };
-            sl.p[3] = sl.p[2];
-            sl.p[2] = sl.p[1];
-            sl.p[1] = sl.p[0];
-            sl.p[0] = static_cast<uint32_t>(pos);
+            uint32_t cfp[4]   = { sl.fp[0], sl.fp[1], sl.fp[2], sl.fp[3] };
+            sl.p[3] = sl.p[2]; sl.p[2] = sl.p[1]; sl.p[1] = sl.p[0]; sl.p[0] = static_cast<uint32_t>(pos);
+            sl.fp[3] = sl.fp[2]; sl.fp[2] = sl.fp[1]; sl.fp[1] = sl.fp[0]; sl.fp[0] = cur_fp;
 
             size_t best_mlen = 0;
             size_t best_m_start = 0, best_p_start = 0, best_m_end = 0;
@@ -712,12 +757,16 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
             const int max_ci = (mode >= 3) ? 4 : 2;
             for (int ci = 0; ci < max_ci; ++ci) {
                 uint32_t prev_u32 = cands[ci];
-                if (prev_u32 == 0xFFFFFFFFu) continue;
+                if (prev_u32 == 0 || cfp[ci] != cur_fp) continue;
                 size_t prev = static_cast<size_t>(prev_u32);
                 size_t dist0 = pos - prev;
                 if (prev >= pos || dist0 < MIN_DIST || dist0 > MAX_DIST ||
-                    prev + 8 > len || pos + 8 > len ||
-                    std::memcmp(data + prev, data + pos, 8) != 0) {
+                    prev + 8 > len || pos + 8 > len) {
+                    continue;
+                }
+                uint64_t pw8;
+                std::memcpy(&pw8, data + prev, 8);
+                if (pw8 != w8) {
                     continue;
                 }
                 size_t m_start = pos;
@@ -2168,7 +2217,7 @@ inline bool demux_tar_span(const uint8_t* buf, size_t span_len,
                     b_id = BUCKET_EXEC_X86;
                 } else {
                     size_t sample_sz = std::min<size_t>(file_size, 8192);
-                    size_t ascii_c = count_printable_ascii(file_data, sample_sz);
+                    size_t ascii_c = count_printable_text(file_data, sample_sz);
                     if (static_cast<double>(ascii_c) / sample_sz >= 0.78) {
                         b_id = BUCKET_TEXT;
                     } else if ((file_size >= 4 && file_data[0] == 'P' && file_data[1] == 'K' && file_data[2] == 3 && file_data[3] == 4) ||
@@ -2225,7 +2274,7 @@ inline bool tar_demux_decode(const uint8_t* meta, size_t meta_len,
     size_t meta_cursor = 0;
     size_t out_cursor = 0;
 
-    if (orig_size >= 4ULL * 1024 * 1024) {
+    if (orig_size >= 4ULL * 1024 * 1024 && omp_get_max_threads() > 1) {
         struct CopySpan {
             const uint8_t* src;
             size_t dst_off;
@@ -2318,16 +2367,17 @@ inline bool is_incompressible_file(const uint8_t* data, size_t len) {
     }
     if (len < 65536) return false;
     // Multi-slice 16 KB zlib level-1 probe: only mark incompressible if ALL slices are >= 99%
-    const size_t sample_len = 16384;
-    const size_t thresh = (sample_len * 99ULL) / 100ULL;
+    constexpr size_t sample_len = 16384;
+    constexpr size_t thresh = (sample_len * 99ULL) / 100ULL;
     uLongf bound = compressBound(static_cast<uLong>(sample_len));
-    ByteVec tmp(bound);
+    uint8_t tmp[17000];
+    if (bound > sizeof(tmp)) return false;
     if (len >= 256 * 1024) {
         const size_t pos5[5] = { len * 10 / 100, len * 30 / 100, len * 50 / 100, len * 70 / 100, len * 90 / 100 };
         for (int s = 0; s < 5; ++s) {
             size_t off = std::min(pos5[s], len - sample_len);
             uLongf dst_len = bound;
-            if (compress2(tmp.data(), &dst_len, data + off, static_cast<uLong>(sample_len), 1) != Z_OK || dst_len < thresh) {
+            if (compress2(tmp, &dst_len, data + off, static_cast<uLong>(sample_len), 1) != Z_OK || dst_len < thresh) {
                 return false;
             }
         }
@@ -2335,7 +2385,7 @@ inline bool is_incompressible_file(const uint8_t* data, size_t len) {
     }
     const size_t off = (len - sample_len) / 2;
     uLongf dst_len = bound;
-    if (compress2(tmp.data(), &dst_len, data + off, static_cast<uLong>(sample_len), 1) == Z_OK) {
+    if (compress2(tmp, &dst_len, data + off, static_cast<uLong>(sample_len), 1) == Z_OK) {
         return dst_len >= thresh;
     }
     return false;
@@ -2449,7 +2499,9 @@ inline bool pcm16_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec)
     return true;
 }
 
-// Probe 3 x 16 KB slices for 4-byte (RGBA32) or 3-byte (RGB24) pixel correlation
+// Probe 3 x 16 KB slices for 4-byte (RGBA32) or 3-byte (RGB24) pixel correlation,
+// strictly self-gated with a fast zlib level-1 compressibility check so non-image tables/text
+// (e.g. icudt64.dll, TTF fonts, UTF-8 JSON) never trigger false-positive regressions.
 inline uint8_t detect_rgba_channels(const uint8_t* data, size_t len) {
     if (!data || len < 65536) return 0;
     const size_t sl = 16384;
@@ -2473,6 +2525,39 @@ inline uint8_t detect_rgba_channels(const uint8_t* data, size_t len) {
                 best_ch = ch;
             }
         }
+    }
+    if (best_ch == 0) return 0;
+
+    // Fast 3 x 16 KiB zlib level-1 self-gate: reject if planar delta doesn't beat raw by >= 8%
+    const size_t probe_total = sl * 3;
+    ByteVec raw_probe(probe_total), xf_probe(probe_total);
+    for (int s = 0; s < 3; ++s) {
+        size_t o = std::min(offs[s], len - sl);
+        o -= (o % best_ch);
+        std::memcpy(raw_probe.data() + static_cast<size_t>(s) * sl, data + o, sl);
+    }
+    size_t pixels = probe_total / best_ch;
+    for (uint8_t c = 0; c < best_ch; ++c) {
+        uint8_t* dst = xf_probe.data() + static_cast<size_t>(c) * pixels;
+        uint8_t prev = 0;
+        for (size_t i = 0; i < pixels; ++i) {
+            uint8_t v = raw_probe[i * best_ch + c];
+            dst[i] = static_cast<uint8_t>(v - prev);
+            prev = v;
+        }
+    }
+    if (pixels * best_ch < probe_total) {
+        std::memcpy(xf_probe.data() + pixels * best_ch, raw_probe.data() + pixels * best_ch, probe_total - pixels * best_ch);
+    }
+    uLongf zbound = compressBound(static_cast<uLong>(probe_total));
+    ByteVec ztmp(zbound);
+    uLongf raw_z = zbound, xf_z = zbound;
+    if (compress2(ztmp.data(), &raw_z, raw_probe.data(), static_cast<uLong>(probe_total), 1) != Z_OK ||
+        compress2(ztmp.data(), &xf_z, xf_probe.data(), static_cast<uLong>(probe_total), 1) != Z_OK) {
+        return 0;
+    }
+    if (static_cast<uint64_t>(xf_z) * 100ULL >= static_cast<uint64_t>(raw_z) * 92ULL) {
+        return 0;
     }
     return best_ch;
 }
@@ -2784,6 +2869,531 @@ inline bool media_multi_decode(const uint8_t* src, size_t len, ByteVec& out_vec)
         pos += rlen;
     }
     return out_vec.size() == orig_len;
+}
+
+// ============================================================================
+// Novel Preconditioner 1: Canonical Base64 Stream Preconditioner ("PB64")
+// Detects contiguous canonical Base64 runs (>= 512 chars, multiple of 4, non-uniform),
+// decodes them inline so BWT/LRM compress embedded sourceMaps/WASM/assets directly,
+// and stores a compact LEB128 delta-offset patch table for 100% lossless round-trip.
+// ============================================================================
+struct B64PrecondResult {
+    bool applied = false;
+    uint64_t orig_size = 0;
+    ByteVec transformed;
+    ByteVec patch_meta;
+};
+
+inline int b64_char_val(uint8_t c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+inline bool b64_decode_canonical_span(const uint8_t* src, size_t n, ByteVec& out) {
+    if (n < 512 || (n & 3u) != 0) return false;
+    size_t pad = 0;
+    if (src[n - 1] == '=') {
+        ++pad;
+        if (src[n - 2] == '=') ++pad;
+    }
+    size_t out_len = (n / 4) * 3 - pad;
+    out.resize(out_len);
+    size_t di = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        int a = b64_char_val(src[i]);
+        int b = b64_char_val(src[i + 1]);
+        if (a < 0 || b < 0) return false;
+        int c = (src[i + 2] == '=' && i + 4 == n) ? 0 : b64_char_val(src[i + 2]);
+        int d = (src[i + 3] == '=' && i + 4 == n) ? 0 : b64_char_val(src[i + 3]);
+        if (c < 0 || d < 0) return false;
+        if (src[i + 2] == '=' && src[i + 3] != '=') return false;
+        uint32_t v = (static_cast<uint32_t>(a) << 18) | (static_cast<uint32_t>(b) << 12) |
+                     (static_cast<uint32_t>(c) << 6) | static_cast<uint32_t>(d);
+        if (di < out_len) out[di++] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        if (di < out_len) out[di++] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        if (di < out_len) out[di++] = static_cast<uint8_t>(v & 0xFF);
+    }
+    if (pad == 1 && (b64_char_val(src[n - 2]) & 0x03) != 0) return false;
+    if (pad == 2 && (b64_char_val(src[n - 3]) & 0x0F) != 0) return false;
+    return di == out_len;
+}
+
+inline void b64_encode_canonical_span(const uint8_t* src, size_t n, ByteVec& out) {
+    static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.reserve(out.size() + ((n + 2) / 3) * 4);
+    size_t i = 0;
+    for (; i + 3 <= n; i += 3) {
+        uint32_t v = (static_cast<uint32_t>(src[i]) << 16) |
+                     (static_cast<uint32_t>(src[i + 1]) << 8) |
+                     static_cast<uint32_t>(src[i + 2]);
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 18) & 63]));
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 12) & 63]));
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 6) & 63]));
+        out.push_back(static_cast<uint8_t>(tbl[v & 63]));
+    }
+    size_t rem = n - i;
+    if (rem == 1) {
+        uint32_t v = static_cast<uint32_t>(src[i]) << 16;
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 18) & 63]));
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 12) & 63]));
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2) {
+        uint32_t v = (static_cast<uint32_t>(src[i]) << 16) | (static_cast<uint32_t>(src[i + 1]) << 8);
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 18) & 63]));
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 12) & 63]));
+        out.push_back(static_cast<uint8_t>(tbl[(v >> 6) & 63]));
+        out.push_back('=');
+    }
+}
+
+inline B64PrecondResult b64_precond_encode(const uint8_t* data, size_t len) {
+    B64PrecondResult res;
+    res.orig_size = len;
+    if (!data || len < 65536) return res;
+
+    struct Patch { uint64_t tr_off; uint32_t dec_len; };
+    std::vector<Patch> patches;
+    res.transformed.reserve(len);
+
+    size_t pos = 0, raw_start = 0;
+    size_t raw_saved = 0;
+    ByteVec dec;
+    while (pos < len) {
+        if (b64_char_val(data[pos]) >= 0) {
+            size_t run = pos;
+            while (run < len && b64_char_val(data[run]) >= 0) ++run;
+            if (run < len && data[run] == '=') {
+                ++run;
+                if (run < len && data[run] == '=') ++run;
+            }
+            size_t rlen = run - pos;
+            bool left_ok = (pos == 0 || (b64_char_val(data[pos - 1]) < 0 && data[pos - 1] != '='));
+            bool right_ok = (run == len || b64_char_val(data[run]) < 0);
+            if (left_ok && right_ok && rlen >= 512 && (rlen & 3u) == 0 &&
+                b64_decode_canonical_span(data + pos, rlen, dec)) {
+                bool varied = false;
+                uint8_t first = dec[0];
+                for (size_t k = 1; k < std::min<size_t>(dec.size(), 64); ++k) {
+                    if (dec[k] != first) { varied = true; break; }
+                }
+                if (varied) {
+                    if (pos > raw_start) {
+                        res.transformed.insert(res.transformed.end(), data + raw_start, data + pos);
+                    }
+                    uint64_t tr_off = static_cast<uint64_t>(res.transformed.size());
+                    patches.push_back(Patch{tr_off, static_cast<uint32_t>(dec.size())});
+                    res.transformed.insert(res.transformed.end(), dec.begin(), dec.end());
+                    raw_saved += (rlen - dec.size());
+                    raw_start = run;
+                    pos = run;
+                    continue;
+                }
+            }
+            pos = run;
+        } else {
+            ++pos;
+        }
+    }
+
+    if (patches.empty() || raw_saved < 65536) {
+        res.transformed.clear();
+        return res;
+    }
+    if (len > raw_start) {
+        res.transformed.insert(res.transformed.end(), data + raw_start, data + len);
+    }
+
+    // Encode patch_meta as [4B num_patches][LEB128 delta_off, LEB128 dec_len]...
+    uint32_t np = static_cast<uint32_t>(patches.size());
+    res.patch_meta.resize(4);
+    std::memcpy(res.patch_meta.data(), &np, 4);
+    uint64_t prev_end = 0;
+    for (const auto& p : patches) {
+        write_leb128(res.patch_meta, p.tr_off - prev_end);
+        write_leb128(res.patch_meta, p.dec_len);
+        prev_end = p.tr_off + p.dec_len;
+    }
+    if (res.patch_meta.size() * 2 >= raw_saved) {
+        res.transformed.clear();
+        res.patch_meta.clear();
+        return res;
+    }
+    res.applied = true;
+    return res;
+}
+
+inline bool b64_precond_decode(const uint8_t* tr, size_t tr_len,
+                               const uint8_t* patch_meta, size_t pm_len,
+                               uint64_t orig_size, ByteVec& out) {
+    if (!patch_meta || pm_len < 4) return false;
+    uint32_t np = read_le32(patch_meta);
+    size_t pm_pos = 4;
+    out.clear();
+    out.reserve(static_cast<size_t>(orig_size));
+    size_t cur = 0;
+    for (uint32_t i = 0; i < np; ++i) {
+        uint64_t delta = 0, dlen = 0;
+        if (!read_leb128(patch_meta, pm_len, pm_pos, delta)) return false;
+        if (!read_leb128(patch_meta, pm_len, pm_pos, dlen)) return false;
+        size_t off = cur + static_cast<size_t>(delta);
+        if (off > tr_len || dlen > tr_len - off) return false;
+        if (off > cur) out.insert(out.end(), tr + cur, tr + off);
+        b64_encode_canonical_span(tr + off, static_cast<size_t>(dlen), out);
+        cur = off + static_cast<size_t>(dlen);
+    }
+    if (pm_pos != pm_len) return false;
+    if (cur < tr_len) out.insert(out.end(), tr + cur, tr + tr_len);
+    return out.size() == orig_size;
+}
+
+// ============================================================================
+// Novel Preconditioner 2: Fat Mach-O __DWARF Section Pairing ("PMFD")
+// Scans a binary stream for 0xCAFEBABE Fat Mach-O binaries with >= 2 64-bit LE
+// slices and pairs matching __DWARF sections adjacently so LZMA2/LRM exploits
+// cross-architecture debug correlation, while keeping __TEXT/__DATA intact for BCJ.
+// ============================================================================
+struct FatDwarfResult {
+    bool applied = false;
+    uint64_t orig_size = 0;
+    ByteVec data;
+};
+
+inline FatDwarfResult fat_dwarf_pair_encode(const uint8_t* data, size_t len) {
+    FatDwarfResult res;
+    res.orig_size = len;
+    if (!data || len < 1024 * 1024) return res;
+
+    struct SecSpan {
+        uint64_t group_id; // hash of (file_idx, secname)
+        uint64_t abs_off;
+        uint64_t sz;
+    };
+    std::vector<SecSpan> all_paired;
+
+    size_t pos = 0;
+    uint32_t file_idx = 0;
+    while (pos + 64 <= len) {
+        const void* hit = std::memchr(data + pos, 0xCA, (len - 64) - pos + 1);
+        if (!hit) break;
+        size_t off0 = static_cast<size_t>(static_cast<const uint8_t*>(hit) - data);
+        if (data[off0 + 1] == 0xFE && data[off0 + 2] == 0xBA && data[off0 + 3] == 0xBE) {
+            uint32_t nfat = read_be32(data + off0 + 4);
+            if (nfat >= 2 && nfat <= 8 && off0 + 8 + static_cast<size_t>(nfat) * 20 <= len) {
+                struct Slice { uint64_t off, sz; };
+                std::vector<Slice> slices;
+                bool ok = true;
+                uint64_t max_end = off0 + 8 + static_cast<uint64_t>(nfat) * 20;
+                for (uint32_t si = 0; si < nfat; ++si) {
+                    uint32_t soff = read_be32(data + off0 + 8 + si * 20 + 8);
+                    uint32_t ssz = read_be32(data + off0 + 8 + si * 20 + 12);
+                    if (ssz < 64 || off0 + static_cast<uint64_t>(soff) + ssz > len) { ok = false; break; }
+                    const uint8_t* sp = data + off0 + soff;
+                    if (sp[0] != 0xCF || sp[1] != 0xFA || sp[2] != 0xED || sp[3] != 0xFE) { ok = false; break; }
+                    slices.push_back(Slice{off0 + soff, ssz});
+                    if (off0 + static_cast<uint64_t>(soff) + ssz > max_end) {
+                        max_end = off0 + static_cast<uint64_t>(soff) + ssz;
+                    }
+                }
+                if (ok) {
+                    struct LocalSec { std::string name; uint64_t abs_off, sz; };
+                    std::vector<LocalSec> local_secs;
+                    for (const auto& sl : slices) {
+                        uint32_t ncmds = read_le32(data + sl.off + 16);
+                        uint32_t sizeofcmds = read_le32(data + sl.off + 20);
+                        if (ncmds > 4096 || 32ULL + sizeofcmds > sl.sz) continue;
+                        uint64_t cmd_off = sl.off + 32;
+                        uint64_t cmd_end = cmd_off + sizeofcmds;
+                        for (uint32_t ci = 0; ci < ncmds && cmd_off + 8 <= cmd_end; ++ci) {
+                            uint32_t cmd = read_le32(data + cmd_off);
+                            uint32_t cmdsize = read_le32(data + cmd_off + 4);
+                            if (cmdsize < 8 || cmd_off + cmdsize > cmd_end) break;
+                            if (cmd == 0x19u && cmdsize >= 72 &&
+                                std::memcmp(data + cmd_off + 8, "__DWARF\0", 8) == 0) {
+                                uint32_t nsects = read_le32(data + cmd_off + 64);
+                                if (72ULL + static_cast<uint64_t>(nsects) * 80ULL <= cmdsize) {
+                                    for (uint32_t k = 0; k < nsects; ++k) {
+                                        uint64_t sh = cmd_off + 72 + static_cast<uint64_t>(k) * 80;
+                                        uint64_t sec_sz = read_le64(data + sh + 40);
+                                        uint32_t sec_off = read_le32(data + sh + 48);
+                                        if (sec_sz >= 4096 && sec_off >= 32 + sizeofcmds &&
+                                            static_cast<uint64_t>(sec_off) + sec_sz <= sl.sz) {
+                                            char sn[17] = {0};
+                                            std::memcpy(sn, data + sh, 16);
+                                            local_secs.push_back(LocalSec{std::string(sn), sl.off + sec_off, sec_sz});
+                                        }
+                                    }
+                                }
+                            }
+                            cmd_off += cmdsize;
+                        }
+                    }
+                    // Keep only section names that appear >= 2 times in this Fat Mach-O
+                    std::unordered_map<std::string, std::vector<LocalSec>> by_name;
+                    for (const auto& ls : local_secs) by_name[ls.name].push_back(ls);
+                    for (const auto& kv : by_name) {
+                        if (kv.second.size() >= 2) {
+                            uint64_t gid = (static_cast<uint64_t>(file_idx) << 32) ^
+                                           hash_bytes(reinterpret_cast<const uint8_t*>(kv.first.data()), kv.first.size());
+                            for (const auto& ls : kv.second) {
+                                all_paired.push_back(SecSpan{gid, ls.abs_off, ls.sz});
+                            }
+                        }
+                    }
+                    ++file_idx;
+                    pos = static_cast<size_t>(max_end);
+                    continue;
+                }
+            }
+        }
+        pos = off0 + 1;
+    }
+
+    if (all_paired.size() < 2) return res;
+
+    // Sort by abs_off to verify strictly non-overlapping
+    std::vector<SecSpan> by_off = all_paired;
+    std::sort(by_off.begin(), by_off.end(), [](const SecSpan& a, const SecSpan& b) { return a.abs_off < b.abs_off; });
+    for (size_t i = 1; i < by_off.size(); ++i) {
+        if (by_off[i].abs_off < by_off[i - 1].abs_off + by_off[i - 1].sz) return res;
+    }
+
+    // Group paired spans by group_id (keeping deterministic order), and emit gaps first
+    std::stable_sort(all_paired.begin(), all_paired.end(), [](const SecSpan& a, const SecSpan& b) {
+        return a.group_id < b.group_id;
+    });
+
+    struct OutSpan { uint64_t off, sz; };
+    std::vector<OutSpan> out_spans;
+    uint64_t cur = 0;
+    for (const auto& p : by_off) {
+        if (p.abs_off > cur) out_spans.push_back(OutSpan{cur, p.abs_off - cur});
+        cur = p.abs_off + p.sz;
+    }
+    if (cur < len) out_spans.push_back(OutSpan{cur, len - cur});
+    for (const auto& p : all_paired) out_spans.push_back(OutSpan{p.abs_off, p.sz});
+
+    uint32_t n_spans = static_cast<uint32_t>(out_spans.size());
+    res.data.resize(16 + static_cast<size_t>(n_spans) * 16 + len);
+    uint8_t* dst = res.data.data();
+    std::memcpy(dst, "PMFD", 4);
+    write_le64(dst + 4, static_cast<uint64_t>(len));
+    std::memcpy(dst + 12, &n_spans, 4);
+    size_t hdr_off = 16;
+    size_t pay_off = 16 + static_cast<size_t>(n_spans) * 16;
+    for (const auto& sp : out_spans) {
+        write_le64(dst + hdr_off, sp.off);
+        write_le64(dst + hdr_off + 8, sp.sz);
+        hdr_off += 16;
+        std::memcpy(dst + pay_off, data + sp.off, static_cast<size_t>(sp.sz));
+        pay_off += static_cast<size_t>(sp.sz);
+    }
+    res.applied = true;
+    return res;
+}
+
+inline bool fat_dwarf_pair_decode(const uint8_t* src, size_t len, ByteVec& out) {
+    if (!src || len < 16 || std::memcmp(src, "PMFD", 4) != 0) return false;
+    uint64_t orig_u64 = read_le64(src + 4);
+    uint32_t n_spans = read_le32(src + 12);
+    size_t hdr_sz = 16 + static_cast<size_t>(n_spans) * 16;
+    if (hdr_sz > len || hdr_sz + orig_u64 != len) return false;
+    out.resize(static_cast<size_t>(orig_u64));
+    size_t pos = hdr_sz;
+    for (uint32_t i = 0; i < n_spans; ++i) {
+        uint64_t off = read_le64(src + 16 + static_cast<size_t>(i) * 16);
+        uint64_t sz = read_le64(src + 16 + static_cast<size_t>(i) * 16 + 8);
+        if (pos + sz > len || off > orig_u64 || sz > orig_u64 - off) return false;
+        std::memcpy(out.data() + off, src + pos, static_cast<size_t>(sz));
+        pos += static_cast<size_t>(sz);
+    }
+    return pos == len;
+}
+
+// ============================================================================
+// Novel Preconditioner 3: Stream-Level Reversible JSON Unescaper ("PJSN")
+// Scans text streams for balanced JSON objects >= 4 KiB containing escaped
+// strings (\n, \r, \t, \", \\), unescapes them to raw newlines/tabs/etc. using
+// unused control bytes for \" and \\, restoring source-code alignment for LRM/BWT.
+// ============================================================================
+struct JsnStreamResult {
+    bool applied = false;
+    uint64_t orig_size = 0;
+    ByteVec transformed;
+    ByteVec patch_meta;
+};
+
+inline JsnStreamResult jsn_stream_encode(const uint8_t* d, size_t n) {
+    JsnStreamResult res;
+    res.orig_size = n;
+    if (!d || n < 4096) return res;
+
+    struct JsnSpan {
+        uint64_t tr_off;
+        uint32_t orig_len;
+        uint32_t tr_len;
+        uint8_t sym_qt;
+        uint8_t sym_bs;
+    };
+    std::vector<JsnSpan> spans;
+    res.transformed.reserve(n);
+    size_t pos = 0, raw_start = 0;
+    size_t total_saved = 0;
+
+    while (pos + 4096 <= n) {
+        if (d[pos] == '{' && pos + 2 < n &&
+            (d[pos + 1] == '"' || d[pos + 1] == '\n' || d[pos + 1] == '\r' || d[pos + 1] == ' ')) {
+            size_t limit = std::min(n, pos + 32ULL * 1024 * 1024);
+            int depth = 0;
+            bool in_str = false;
+            bool valid = true;
+            bool used[32] = {false};
+            size_t hits = 0;
+            size_t end_pos = 0;
+
+            for (size_t i = pos; i < limit; ++i) {
+                uint8_t c = d[i];
+                if (c < 32) used[c] = true;
+                if (!in_str) {
+                    if (c == '"') in_str = true;
+                    else if (c == '{') ++depth;
+                    else if (c == '}') {
+                        --depth;
+                        if (depth == 0) { end_pos = i + 1; break; }
+                    }
+                } else {
+                    if (c < 32) { valid = false; break; }
+                    if (c == '\\') {
+                        if (i + 1 >= limit) { valid = false; break; }
+                        uint8_t nx = d[i + 1];
+                        if (nx == 'n' || nx == 'r' || nx == 't' || nx == '"' || nx == '\\') ++hits;
+                        ++i;
+                    } else if (c == '"') {
+                        in_str = false;
+                    }
+                }
+            }
+
+            if (valid && end_pos > pos && end_pos - pos >= 4096 && hits >= 64) {
+                uint8_t sym_qt = 0, sym_bs = 0;
+                for (int c = 1; c < 32; ++c) {
+                    if (c == 9 || c == 10 || c == 13) continue;
+                    if (!used[c]) {
+                        if (!sym_qt) sym_qt = static_cast<uint8_t>(c);
+                        else if (!sym_bs) { sym_bs = static_cast<uint8_t>(c); break; }
+                    }
+                }
+                if (sym_qt && sym_bs) {
+                    if (pos > raw_start) {
+                        res.transformed.insert(res.transformed.end(), d + raw_start, d + pos);
+                    }
+                    size_t tr_start = res.transformed.size();
+                    bool instr2 = false;
+                    for (size_t i = pos; i < end_pos; ) {
+                        uint8_t c = d[i];
+                        if (!instr2) {
+                            if (c == '"') instr2 = true;
+                            res.transformed.push_back(c);
+                            ++i;
+                        } else {
+                            if (c == '"') { instr2 = false; res.transformed.push_back(c); ++i; }
+                            else if (c == '\\' && i + 1 < end_pos) {
+                                uint8_t nx = d[i + 1];
+                                if (nx == 'n') { res.transformed.push_back(0x0A); i += 2; }
+                                else if (nx == 'r') { res.transformed.push_back(0x0D); i += 2; }
+                                else if (nx == 't') { res.transformed.push_back(0x09); i += 2; }
+                                else if (nx == '"') { res.transformed.push_back(sym_qt); i += 2; }
+                                else if (nx == '\\') { res.transformed.push_back(sym_bs); i += 2; }
+                                else { res.transformed.push_back(c); res.transformed.push_back(nx); i += 2; }
+                            } else { res.transformed.push_back(c); ++i; }
+                        }
+                    }
+                    uint32_t olen = static_cast<uint32_t>(end_pos - pos);
+                    uint32_t tlen = static_cast<uint32_t>(res.transformed.size() - tr_start);
+                    spans.push_back(JsnSpan{static_cast<uint64_t>(tr_start), olen, tlen, sym_qt, sym_bs});
+                    total_saved += (olen - tlen);
+                    raw_start = end_pos;
+                    pos = end_pos;
+                    continue;
+                }
+            }
+            if (end_pos > pos) { pos = end_pos; continue; }
+        }
+        ++pos;
+    }
+
+    if (spans.empty() || total_saved < 16384) {
+        res.transformed.clear();
+        return res;
+    }
+    if (n > raw_start) {
+        res.transformed.insert(res.transformed.end(), d + raw_start, d + n);
+    }
+
+    uint32_t ns = static_cast<uint32_t>(spans.size());
+    res.patch_meta.resize(4);
+    std::memcpy(res.patch_meta.data(), &ns, 4);
+    uint64_t prev_end = 0;
+    for (const auto& s : spans) {
+        write_leb128(res.patch_meta, s.tr_off - prev_end);
+        write_leb128(res.patch_meta, s.tr_len);
+        write_leb128(res.patch_meta, s.orig_len);
+        res.patch_meta.push_back(s.sym_qt);
+        res.patch_meta.push_back(s.sym_bs);
+        prev_end = s.tr_off + s.tr_len;
+    }
+    if (res.patch_meta.size() * 2 >= total_saved) {
+        res.transformed.clear();
+        res.patch_meta.clear();
+        return res;
+    }
+    res.applied = true;
+    return res;
+}
+
+inline bool jsn_stream_decode(const uint8_t* tr, size_t tr_len,
+                              const uint8_t* meta, size_t mlen,
+                              uint64_t orig_sz, ByteVec& out) {
+    if (!meta || mlen < 4) return false;
+    uint32_t ns = read_le32(meta);
+    size_t mp = 4;
+    out.clear();
+    out.reserve(static_cast<size_t>(orig_sz));
+    size_t cur = 0;
+    for (uint32_t i = 0; i < ns; ++i) {
+        uint64_t delta = 0, tlen = 0, olen = 0;
+        if (!read_leb128(meta, mlen, mp, delta) ||
+            !read_leb128(meta, mlen, mp, tlen) ||
+            !read_leb128(meta, mlen, mp, olen) || mp + 2 > mlen) return false;
+        uint8_t sym_qt = meta[mp++], sym_bs = meta[mp++];
+        size_t off = cur + static_cast<size_t>(delta);
+        if (off > tr_len || tlen > tr_len - off) return false;
+        if (off > cur) out.insert(out.end(), tr + cur, tr + off);
+        bool instr = false;
+        for (size_t j = 0; j < tlen; ++j) {
+            uint8_t c = tr[off + j];
+            if (!instr) {
+                if (c == '"') instr = true;
+                out.push_back(c);
+            } else {
+                if (c == '"') { instr = false; out.push_back('"'); }
+                else if (c == 0x0A) { out.push_back('\\'); out.push_back('n'); }
+                else if (c == 0x0D) { out.push_back('\\'); out.push_back('r'); }
+                else if (c == 0x09) { out.push_back('\\'); out.push_back('t'); }
+                else if (c == sym_qt) { out.push_back('\\'); out.push_back('"'); }
+                else if (c == sym_bs) { out.push_back('\\'); out.push_back('\\'); }
+                else out.push_back(c);
+            }
+        }
+        cur = off + static_cast<size_t>(tlen);
+    }
+    if (mp != mlen) return false;
+    if (cur < tr_len) out.insert(out.end(), tr + cur, tr + tr_len);
+    return out.size() == orig_sz;
 }
 
 } // namespace prism::precond

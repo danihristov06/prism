@@ -21,6 +21,7 @@ BUILD_DIR = os.path.join(ROOT_DIR, "build")
 LIBBSC_URL = "https://github.com/IlyaGrebnov/libbsc/releases/download/v3.4.0/bsc-3.4.0-src.zip"
 LZMA_URL = "https://github.com/ip7z/7zip/releases/download/26.06/lzma2606.7z"
 ZLIB_API = "https://api.github.com/repos/madler/zlib/releases/latest"
+PREFLATE_URL = "https://github.com/dirksteenpass/preflate/archive/refs/heads/master.zip"
 
 HEADERS = {
     "User-Agent": "prism-build/1.0",
@@ -107,16 +108,24 @@ def fetch_and_extract_deps(skip_fetch: bool) -> dict:
     bsc_dir = os.path.join(DEPS_DIR, "libbsc_src")
     lzma_dir = os.path.join(DEPS_DIR, "lzma_src")
     zlib_dir = os.path.join(DEPS_DIR, "zlib_src")
+    preflate_dir = os.path.join(DEPS_DIR, "preflate")
 
     extract_archive(bsc_zip, bsc_dir)
     extract_archive(lzma_7z, lzma_dir)
     if zlib_arc:
         extract_archive(zlib_arc, zlib_dir)
+    if not (os.path.exists(preflate_dir) and os.listdir(preflate_dir)):
+        pf_zip = os.path.join(DEPS_DIR, "preflate-master.zip")
+        if not skip_fetch:
+            download_file(PREFLATE_URL, pf_zip)
+        if os.path.exists(pf_zip):
+            extract_archive(pf_zip, preflate_dir)
 
     return {
         "bsc_root": os.path.dirname(find_dir_containing(bsc_dir, "libbsc.h")),
         "lzma_c": find_dir_containing(lzma_dir, "Lzma2Enc.c"),
         "zlib_root": find_dir_containing(zlib_dir, "deflate.c"),
+        "preflate_root": find_dir_containing(preflate_dir, "preflate.h"),
     }
 
 
@@ -179,6 +188,7 @@ def main() -> None:
     libz = os.path.join(BUILD_DIR, "libz.a")
     libbsc = os.path.join(BUILD_DIR, "libbsc.a")
     liblzma = os.path.join(BUILD_DIR, "liblzma.a")
+    libpreflate = os.path.join(BUILD_DIR, "libpreflate.a")
 
     print("=== Building static libraries ===")
     zlib_srcs = [
@@ -215,15 +225,32 @@ def main() -> None:
     lzma_flags = [*opt_flags, "-DZ7_LZMA_PROB32", f"-I{paths['lzma_c']}"]
     build_static_lib(ar, "lzma", [(gcc, os.path.join(paths["lzma_c"], s), lzma_flags) for s in lzma_srcs], liblzma)
 
+    pf_stems = [
+        "block_decoder", "block_reencoder", "block_trees", "complevel_estimator",
+        "constants", "decoder", "hash_chain", "info", "parameter_estimator",
+        "parser_config", "predictor_state", "reencoder", "seq_chain",
+        "statistical_codec", "statistical_model", "token", "token_predictor",
+        "tree_predictor",
+    ]
+    pf_sup = [
+        "arithmetic_coder", "array_helper", "bit_helper", "bitstream",
+        "const_division", "filestream", "huffman_decoder", "huffman_encoder",
+        "huffman_helper", "memstream", "outputcachestream", "task_pool",
+    ]
+    pf_flags = ["-std=c++17", *opt_flags, "-include", "cstdint", "-DZ_SOLO", "-DNO_GZIP", f"-I{paths['preflate_root']}"]
+    pf_jobs = [(gpp, os.path.join(paths["preflate_root"], f"preflate_{s}.cpp"), pf_flags) for s in pf_stems]
+    pf_jobs += [(gpp, os.path.join(paths["preflate_root"], "support", f"{s}.cpp"), pf_flags) for s in pf_sup]
+    build_static_lib(ar, "preflate", pf_jobs, libpreflate)
+
     out_name = "prism.exe" if os.name == "nt" else "prism"
     out_bin = os.path.join(ROOT_DIR, out_name)
     print(f"=== Linking {out_bin} ===")
     t0 = time.perf_counter()
     cmd = [
         gpp, "-std=c++17", *opt_flags, "-Wall", "-Wextra", "-fopenmp", "-DZ7_LZMA_PROB32",
-        f"-I{SRC_DIR}", f"-I{paths['bsc_root']}", f"-I{paths['lzma_c']}", f"-I{paths['zlib_root']}",
+        f"-I{SRC_DIR}", f"-I{paths['bsc_root']}", f"-I{paths['lzma_c']}", f"-I{paths['zlib_root']}", f"-I{paths['preflate_root']}",
         os.path.join(SRC_DIR, "prism_main.cpp"),
-        libbsc, liblzma, libz,
+        libbsc, liblzma, libz, libpreflate,
         "-static", "-s", "-o", out_bin,
     ]
     subprocess.run(cmd, check=True)

@@ -605,7 +605,7 @@
 
         <div class="settings-grid">
           <div class="card">
-            <h3>Appearance &amp; Units</h3>
+            <h3>Appearance &amp; Folder Sizes</h3>
             <label class="field-label">Theme</label>
             <select id="set-theme" class="input">
               <option value="dark">Dark</option>
@@ -621,6 +621,23 @@
 
             <div class="toggles" style="margin-top:8px">
               <label><input type="checkbox" id="set-drawer-default" /> Expand bottom Stats &amp; Log drawer on startup</label>
+            </div>
+
+            <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+              <label class="field-label">Folder Size Mode</label>
+              <select id="set-folder-size-mode" class="input">
+                <option value="auto">Auto (Everything + Native Fast)</option>
+                <option value="everything">Everything Only</option>
+                <option value="native">Native Fast Parallel Only</option>
+                <option value="off">Off</option>
+              </select>
+
+              <label class="field-label">Custom Everything Path (Optional)</label>
+              <div class="input-row">
+                <input type="text" id="set-everything-path" class="input" placeholder="Optional: custom Everything path (leave blank for automatic native IPC)" />
+                <button class="btn-secondary" id="btn-set-browse-es">Browse</button>
+              </div>
+              <div class="subtitle status-note" id="everything-status">Checking Everything...</div>
             </div>
           </div>
 
@@ -655,70 +672,59 @@
             <div class="toggles">
               <label><input type="checkbox" id="set-meta" checked /> Embed metadata (--meta) by default</label>
               <label><input type="checkbox" id="set-verify" checked /> Verify SHA-256 after packing by default</label>
+              <label><input type="checkbox" id="set-ptns" checked /> Enable Tensor / Float Bit-Plane codec (PTNS) by default</label>
             </div>
           </div>
 
-          <div class="card">
-            <h3>Explorer Folder Sizes &amp; Everything</h3>
-            <label class="field-label">Folder Size Mode</label>
-            <select id="set-folder-size-mode" class="input">
-              <option value="auto">Auto (Everything + Native Fast)</option>
-              <option value="everything">Everything Only</option>
-              <option value="native">Native Fast Parallel Only</option>
-              <option value="off">Off</option>
-            </select>
-
-            <label class="field-label">Custom Everything Path (Optional)</label>
-            <div class="input-row">
-              <input type="text" id="set-everything-path" class="input" placeholder="Optional: custom Everything path (leave blank for automatic native IPC)" />
-              <button class="btn-secondary" id="btn-set-browse-es">Browse</button>
-            </div>
-            <div class="subtitle status-note" id="everything-status">Checking Everything...</div>
-          </div>
-
-          <div class="card">
+          <div class="card settings-card-wide">
             <h3>Advanced Media Optimization</h3>
             <p class="subtitle status-note" id="media-cap-status">Detecting codecs...</p>
-            <div class="toggles">
-              <label><input type="checkbox" id="set-media-prompt" checked /> Prompt when compressing folders with photos/videos</label>
-            </div>
-            <label class="field-label">Default Image Optimization</label>
-            <select id="set-media-img-mode" class="input">
-              <option value="off">Off (100% Bit-Exact)</option>
-              <option value="jxl">JPEG XL Lossless (.jxl)</option>
-              <option value="webp">WebP Lossless (.webp, PNGs)</option>
-              <option value="hybrid">Hybrid Lossless (JXL + WebP Best)</option>
-              <option value="native">Native Lossless (Keep .jpg / .png)</option>
-            </select>
-            <label class="field-label">Default Video Optimization</label>
-            <select id="set-media-vid-mode" class="input">
-              <option value="off">Off (100% Bit-Exact)</option>
-              <option value="native">Native Lossless (Same Format)</option>
-              <option value="lossless">Best Lossless Re-encode (.mkv)</option>
-              <option value="visual_lossless">Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
-            </select>
-            <label class="field-label">Default Audio Optimization</label>
-            <select id="set-media-aud-mode" class="input">
-              <option value="off">Off (100% Bit-Exact)</option>
-              <option value="native">Native Lossless (Same Format)</option>
-              <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
-            </select>
-            <label class="field-label">Default Extract Image Format</label>
-            <select id="set-ext-restore-img" class="input">
-              <option value="restore">Restore Original Quality &amp; Format (.jpg / .png &mdash; Lossless)</option>
-              <option value="modern">Keep Optimized (.jxl / .webp &mdash; Instant)</option>
-            </select>
-            <label class="field-label">Default Extract Video Format</label>
-            <select id="set-ext-restore-vid" class="input">
-              <option value="modern">Keep Optimized (AV1 / HEVC &mdash; Instant)</option>
-              <option value="restore">Re-encode to H.264 (Legacy)</option>
-            </select>
-            <div id="native-tools-box" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
-              <label class="field-label">Native Lossless Optimizers (Optional)</label>
-              <p class="subtitle status-note" id="native-tools-status">Checking native optimizers...</p>
-              <div class="input-row" style="margin-top:6px;flex-wrap:wrap">
-                <button class="btn-secondary btn-sm" id="btn-inst-ect">Install ECT (PNG + JPEG)</button>
-                <button class="btn-ghost btn-sm hidden" id="btn-uninst-ect">Uninstall ECT</button>
+            <div class="settings-media-grid">
+              <div>
+                <label class="field-label">Default Image Optimization</label>
+                <select id="set-media-img-mode" class="input">
+                  <option value="off">Off (100% Bit-Exact)</option>
+                  <option value="jxl">JPEG XL Lossless (.jxl)</option>
+                  <option value="webp">WebP Lossless (.webp, PNGs)</option>
+                  <option value="hybrid">Hybrid Lossless (JXL + WebP Best)</option>
+                  <option value="native">Native Lossless (Keep .jpg / .png)</option>
+                </select>
+                <label class="field-label">Default Video Optimization</label>
+                <select id="set-media-vid-mode" class="input">
+                  <option value="off">Off (100% Bit-Exact)</option>
+                  <option value="native">Native Lossless (Same Format)</option>
+                  <option value="lossless">Best Lossless Re-encode (.mkv)</option>
+                  <option value="visual_lossless">Visually Lossless (AV1 / HEVC &mdash; Lossy)</option>
+                </select>
+                <label class="field-label">Default Audio Optimization</label>
+                <select id="set-media-aud-mode" class="input">
+                  <option value="off">Off (100% Bit-Exact)</option>
+                  <option value="native">Native Lossless (Same Format)</option>
+                  <option value="lossless">Best Lossless Re-encode (WAV &rarr; FLAC)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Default Extract Image Format</label>
+                <select id="set-ext-restore-img" class="input">
+                  <option value="restore">Restore Original Quality &amp; Format (.jpg / .png &mdash; Lossless)</option>
+                  <option value="modern">Keep Optimized (.jxl / .webp &mdash; Instant)</option>
+                </select>
+                <label class="field-label">Default Extract Video Format</label>
+                <select id="set-ext-restore-vid" class="input">
+                  <option value="modern">Keep Optimized (AV1 / HEVC &mdash; Instant)</option>
+                  <option value="restore">Re-encode to H.264 (Legacy)</option>
+                </select>
+                <div class="toggles" style="margin-top:10px">
+                  <label><input type="checkbox" id="set-media-prompt" checked /> Prompt when compressing folders with photos/videos</label>
+                </div>
+                <div id="native-tools-box" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+                  <label class="field-label">Native Lossless Optimizers (Optional)</label>
+                  <p class="subtitle status-note" id="native-tools-status">Checking native optimizers...</p>
+                  <div class="input-row" style="margin-top:6px;flex-wrap:wrap">
+                    <button class="btn-secondary btn-sm" id="btn-inst-ect">Install ECT (PNG + JPEG)</button>
+                    <button class="btn-ghost btn-sm hidden" id="btn-uninst-ect">Uninstall ECT</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -842,7 +848,6 @@
       </div>
       <div class="modal-actions">
         <button class="btn-ghost" id="ext-cancel">Cancel</button>
-        <button class="btn-secondary" id="ext-here">Extract Here</button>
         <button class="btn-primary" id="ext-go">Extract</button>
       </div>
     </div>

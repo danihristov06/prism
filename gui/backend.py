@@ -83,6 +83,7 @@ _DEFAULT_SETTINGS = {
     "default_level": 5,
     "default_threads": 0,
     "default_output_dir": "",
+    "enable_ptns": True,
     "overwrite_policy": "ask",  # ask | overwrite | skip
     "embed_meta": True,
     "auto_verify": True,
@@ -365,12 +366,31 @@ class PrismStudioAPI:
         return {"has_conflicts": len(conflicts) > 0, "conflicts": conflicts[:50], "total_conflicts": len(conflicts)}
 
     @staticmethod
-    def _resolve_extract_dir(archive_path: str, out_dir: str, create_subfolder: bool = False) -> str:
+    def _resolve_extract_dir(
+        archive_path: str,
+        out_dir: str,
+        create_subfolder: bool = False,
+        entries: Optional[list[str]] = None,
+    ) -> str:
         base = os.path.abspath(out_dir)
+        if entries and len(entries) == 1 and entries[0].endswith("/"):
+            return base
         if create_subfolder:
             stem = Path(archive_path).stem or "extracted"
             return os.path.join(base, stem)
         return base
+
+    @staticmethod
+    def _resolve_strip_prefix(entries: Optional[list[str]], create_subfolder: bool) -> str:
+        if not entries or len(entries) != 1 or not entries[0].endswith("/"):
+            return ""
+        single_dir = entries[0]
+        if create_subfolder:
+            trimmed = single_dir.rstrip("/")
+            if "/" in trimmed:
+                return trimmed.rsplit("/", 1)[0] + "/"
+            return ""
+        return single_dir
 
     def check_extract_conflicts(
         self, archive_path: str, out_dir: str, entries: Optional[list[str]] = None, create_subfolder: bool = False
@@ -382,12 +402,13 @@ class PrismStudioAPI:
             all_entries = self._archive_entries
         else:
             _, all_entries = prism.list_entries(archive_path)
-        wanted = set(entries) if entries else None
+        wanted_files = set(entries) if entries else None
+        wanted_prefixes = [w for w in entries if w.endswith("/")] if entries else []
         conflicts = []
         total = 0
         for e in all_entries:
             p = e["path"]
-            if wanted is not None and p not in wanted:
+            if wanted_files is not None and p not in wanted_files and not any(p.startswith(pref) for pref in wanted_prefixes):
                 continue
             rel = p.lstrip("/\\").replace("/", os.sep)
             target = os.path.join(target_root, rel)
@@ -627,6 +648,46 @@ class PrismStudioAPI:
                 out.append({"path": ap, "name": name, "is_dir": False, "size": sz})
         return out
 
+    def _run_list_entries_cancellable(self, archive_path: str) -> tuple[dict, list[dict]]:
+        exe = prism.find_prism_exe()
+        proc = subprocess.Popen(
+            [exe, "l", archive_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_NO_WINDOW,
+        )
+        self._active_proc = proc
+        try:
+            out, err = proc.communicate()
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
+        if proc.returncode != 0:
+            raise RuntimeError((err or out or f"prism l failed with rc={proc.returncode}").strip())
+        meta: dict = {}
+        entries: list[dict] = []
+        for line in out.splitlines():
+            if line.startswith("META\t"):
+                for kv in line.split("\t")[1:]:
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        try:
+                            meta[k] = int(v)
+                        except ValueError:
+                            meta[k] = v
+            elif line.startswith("ENTRY\t"):
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    entries.append({
+                        "path": parts[1],
+                        "size": int(parts[2]),
+                        "kind": parts[3],
+                    })
+        return meta, entries
+
     # ==================== ARCHIVE EXPLORER ====================
     def open_archive(self, archive_path: str) -> dict:
         if not os.path.exists(archive_path):
@@ -637,7 +698,7 @@ class PrismStudioAPI:
         self.save_settings({"recent_archives": rec[:10]})
 
         meta = prism.read_metadata(self._loaded_archive)
-        _, entries = prism.list_entries(self._loaded_archive)
+        _, entries = self._run_list_entries_cancellable(self._loaded_archive)
         self._archive_meta = meta
         self._archive_entries = entries
         return {"ok": True, "meta": meta, "total_entries": len(entries)}
@@ -1046,6 +1107,7 @@ class PrismStudioAPI:
         orig_policy: str = "keep",
         threads: int = 0,
         audio_mode: str = "off",
+        enable_ptns: bool = True,
     ) -> dict:
         eff_threads = int(threads or self._settings.get("default_threads", 0) or 0)
         if eff_threads <= 0:
@@ -1105,6 +1167,7 @@ class PrismStudioAPI:
                     log_cb=lambda msg: self._emit("log", {"line": msg}),
                     threads=eff_threads,
                     audio_mode=audio_mode,
+                    enable_ptns=enable_ptns,
                 )
                 elapsed = round(time.perf_counter() - t_start, 2)
                 ob = int(res.get("orig_bytes") or arc_sz)
@@ -1133,7 +1196,7 @@ class PrismStudioAPI:
             if self._loaded_archive == os.path.abspath(archive_path) and self._archive_entries:
                 entries = self._archive_entries
             else:
-                _, entries = prism.list_entries(archive_path)
+                _, entries = self._run_list_entries_cancellable(archive_path)
             has_manifest = any(e["path"].endswith(media_opt.MANIFEST_NAME) for e in entries)
             jxl_count = sum(1 for e in entries if e["path"].lower().endswith(".jxl"))
             webp_count = sum(1 for e in entries if e["path"].lower().endswith(".webp"))
@@ -1165,6 +1228,7 @@ class PrismStudioAPI:
         video_mode: str = "off",
         threads: int = 0,
         audio_mode: str = "off",
+        enable_ptns: bool = True,
     ) -> dict:
         if not sources:
             return {"ok": False, "error": "No input files or folders selected"}
@@ -1228,9 +1292,14 @@ class PrismStudioAPI:
 
                 exe = prism.find_prism_exe()
                 ow_flag = "-n" if overwrite_mode == "skip" else "-y"
-                cmd = [exe, "c", src, output_archive, "--level", str(int(level)), ow_flag]
+                eff_threads = int(threads or self._settings.get("default_threads", 0) or 0)
+                if eff_threads <= 0:
+                    eff_threads = max(1, self._cpu_info["logical_threads"] - 1)
+                cmd = [exe, "c", src, output_archive, "--level", str(int(level)), "--threads", str(eff_threads), ow_flag]
                 if embed_meta:
                     cmd.append("--meta")
+                if not enable_ptns:
+                    cmd.append("--no-ptns")
 
                 def after():
                     res = {"output_archive": output_archive, "archive_bytes": os.path.getsize(output_archive)}
@@ -1278,15 +1347,28 @@ class PrismStudioAPI:
     ) -> dict:
         exe = prism.find_prism_exe()
         ow_flag = "-n" if overwrite_mode == "skip" else "-y"
-        target_dir = self._resolve_extract_dir(archive_path, out_dir, create_subfolder)
+        target_dir = self._resolve_extract_dir(archive_path, out_dir, create_subfolder, entries)
+        strip_prefix = self._resolve_strip_prefix(entries, create_subfolder)
         meta: dict = {}
         try:
             meta = prism.read_metadata(archive_path)
         except Exception:
             pass
         orig_bytes = meta.get("orig_bytes", 0)
+        if entries and self._loaded_archive == os.path.abspath(archive_path) and self._archive_entries:
+            wanted_files = set(entries)
+            wanted_prefixes = [w for w in entries if w.endswith("/")]
+            sel_bytes = sum(
+                int(e.get("size", 0))
+                for e in self._archive_entries
+                if e["path"] in wanted_files or any(e["path"].startswith(pref) for pref in wanted_prefixes)
+            )
+            if sel_bytes > 0:
+                orig_bytes = sel_bytes
         if entries:
             cmd = [exe, "xm", archive_path, target_dir, *entries, ow_flag]
+            if strip_prefix:
+                cmd.extend(["--strip-prefix", strip_prefix])
         elif meta and meta.get("is_dir") is False:
             os.makedirs(target_dir, exist_ok=True)
             pmet_src = (meta.get("pmet") or {}).get("source_name") or meta.get("source_name") or ""
@@ -1787,8 +1869,14 @@ class PrismStudioAPI:
 
     # ==================== BENCHMARKS ====================
     def get_benchmark_data(self) -> dict:
-        root = Path(__file__).resolve().parent.parent
-        res_file = root / "prism_benchmark_results.json"
+        candidates = [
+            Path(sys.executable).parent / "prism_benchmark_results.json",
+            Path(__file__).resolve().parent.parent / "prism_benchmark_results.json",
+        ]
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.insert(1, Path(meipass) / "prism_benchmark_results.json")
+        res_file = next((p for p in candidates if p.exists()), candidates[-1])
         if not res_file.exists():
             return {"ok": False, "data": []}
         try:
@@ -1852,7 +1940,14 @@ class PrismStudioAPI:
         self._save_custom_benchmarks([])
         return []
 
-    def _run_custom_benchmark_sync(self, target_path: str, level: int = 5, compare_lzma2: bool = True, verify_sha256: bool = True) -> dict:
+    def _run_custom_benchmark_sync(
+        self,
+        target_path: str,
+        level: int = 5,
+        compare_lzma2: bool = True,
+        verify_sha256: bool = True,
+        enable_ptns: bool = True,
+    ) -> dict:
         ap = os.path.abspath(target_path)
         if not os.path.exists(ap):
             return {"ok": False, "error": f"Target not found: {ap}"}
@@ -1862,17 +1957,102 @@ class PrismStudioAPI:
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="prism_bench_"))
         try:
+            exe = prism.find_prism_exe()
             tmp_prism = str(tmp_dir / "bench.prism")
+            cmd = [exe, "c", ap, tmp_prism, "--level", str(int(level)), "-y", "--meta", "--progress"]
+            if not enable_ptns:
+                cmd.append("--no-ptns")
+
             t0 = time.perf_counter()
-            c_res = prism.compress(ap, tmp_prism, level=int(level), overwrite=True, embed_meta=True, check=False)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=_NO_WINDOW,
+            )
+            self._active_proc = proc
+            last_lines: list[str] = []
+            max_pct = 55 if compare_lzma2 else 80
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    if self._cancel_requested:
+                        proc.terminate()
+                        return {"ok": False, "cancelled": True, "error": "Cancelled"}
+                    line = raw.rstrip("\r\n")
+                    if line.startswith("[PROGRESS] "):
+                        parts = line.split(" ", 4)
+                        if len(parts) >= 3:
+                            try:
+                                p_val = int(parts[1])
+                                p_msg = parts[2]
+                                p_done = int(parts[3]) if len(parts) >= 4 else 0
+                                p_tot = int(parts[4]) if len(parts) >= 5 else orig_bytes
+                            except ValueError:
+                                p_val, p_msg, p_done, p_tot = 0, "Compressing", 0, orig_bytes
+                            el = round(time.perf_counter() - t0, 2)
+                            sp = (p_done / el) if el > 0 else 0.0
+                            eta = ((p_tot - p_done) / sp) if (sp > 0 and p_tot > p_done) else 0.0
+                            self._emit("task_progress", {
+                                "task": "benchmark",
+                                "pct": min(max_pct, max(1, int(p_val * max_pct / 100))),
+                                "msg": f"PRISM {p_msg}...",
+                                "elapsed": el,
+                                "orig_bytes": p_tot or orig_bytes,
+                                "processed_bytes": p_done,
+                                "out_bytes": 0,
+                                "speed_bps": round(sp, 2),
+                                "eta_sec": round(eta, 2),
+                                "level": int(level),
+                            })
+                    elif line:
+                        last_lines.append(line)
+                        if len(last_lines) > 20:
+                            last_lines.pop(0)
+                rc = proc.wait()
+            finally:
+                if self._active_proc is proc:
+                    self._active_proc = None
+
+            if self._cancel_requested:
+                return {"ok": False, "cancelled": True, "error": "Cancelled"}
             enc_sec = max(0.001, time.perf_counter() - t0)
-            if c_res.returncode != 0 or not os.path.isfile(tmp_prism):
-                return {"ok": False, "error": c_res.stderr or c_res.stdout or "PRISM compress failed"}
+            if rc != 0 or not os.path.isfile(tmp_prism):
+                return {"ok": False, "error": "\n".join(last_lines[-6:]) or "PRISM compress failed"}
             prism_bytes = os.path.getsize(tmp_prism)
 
-            vr = prism.verify_bench(tmp_prism, compute_sha256=verify_sha256)
-            dec_sec = max(0.001, (vr.get("dec_ms") or 1.0) / 1000.0)
-            verified = bool(vr.get("ok", False))
+            self._emit("task_progress", {
+                "task": "benchmark",
+                "pct": max_pct + 5,
+                "msg": "Verifying PRISM archive...",
+                "elapsed": round(time.perf_counter() - t0, 2),
+                "orig_bytes": orig_bytes,
+                "processed_bytes": orig_bytes,
+                "out_bytes": prism_bytes,
+                "speed_bps": 0,
+                "eta_sec": 0,
+                "level": int(level),
+            })
+            v_cmd = [exe, "t", tmp_prism] + (["--sha256"] if verify_sha256 else [])
+            t_v0 = time.perf_counter()
+            v_proc = subprocess.Popen(v_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
+            self._active_proc = v_proc
+            try:
+                while v_proc.poll() is None:
+                    if self._cancel_requested:
+                        v_proc.terminate()
+                        return {"ok": False, "cancelled": True, "error": "Cancelled"}
+                    time.sleep(0.1)
+                v_rc = v_proc.returncode
+            finally:
+                if self._active_proc is v_proc:
+                    self._active_proc = None
+            dec_sec = max(0.001, time.perf_counter() - t_v0)
+            verified = (v_rc == 0)
 
             lzma2_bytes = 0
             lzma2_enc_sec = 0.0
@@ -1882,23 +2062,45 @@ class PrismStudioAPI:
                 preset = 9 if level >= 8 else (1 if level <= 2 else 5)
                 t_lz0 = time.perf_counter()
                 comp = lzma.LZMACompressor(format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "preset": preset}])
+                lz_done = 0
+
+                def _feed_lzma(fp):
+                    nonlocal lzma2_bytes, lz_done
+                    while True:
+                        if self._cancel_requested:
+                            return False
+                        chunk = fp.read(1024 * 1024)
+                        if not chunk:
+                            return True
+                        lzma2_bytes += len(comp.compress(chunk))
+                        lz_done += len(chunk)
+                        el_lz = round(time.perf_counter() - t_lz0, 2)
+                        sp_lz = (lz_done / el_lz) if el_lz > 0 else 0.0
+                        eta_lz = ((orig_bytes - lz_done) / sp_lz) if (sp_lz > 0 and orig_bytes > lz_done) else 0.0
+                        self._emit("task_progress", {
+                            "task": "benchmark",
+                            "pct": min(98, 60 + int((lz_done / max(1, orig_bytes)) * 38)),
+                            "msg": "Benchmarking Python LZMA2...",
+                            "elapsed": round(time.perf_counter() - t0, 2),
+                            "orig_bytes": orig_bytes,
+                            "processed_bytes": lz_done,
+                            "out_bytes": lzma2_bytes,
+                            "speed_bps": round(sp_lz, 2),
+                            "eta_sec": round(eta_lz, 2),
+                            "level": int(level),
+                        })
+
                 if os.path.isfile(ap):
                     with open(ap, "rb") as f:
-                        while True:
-                            chunk = f.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            lzma2_bytes += len(comp.compress(chunk))
+                        if not _feed_lzma(f):
+                            return {"ok": False, "cancelled": True, "error": "Cancelled"}
                 else:
                     tar_path = str(tmp_dir / "tmp.tar")
                     with tarfile.open(tar_path, "w") as tf:
                         tf.add(ap, arcname=os.path.basename(ap))
                     with open(tar_path, "rb") as f:
-                        while True:
-                            chunk = f.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            lzma2_bytes += len(comp.compress(chunk))
+                        if not _feed_lzma(f):
+                            return {"ok": False, "cancelled": True, "error": "Cancelled"}
                 lzma2_bytes += len(comp.flush())
                 lzma2_enc_sec = max(0.001, time.perf_counter() - t_lz0)
                 lzma2_ratio = round(lzma2_bytes / orig_bytes * 100.0, 2)
@@ -1930,16 +2132,17 @@ class PrismStudioAPI:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def start_custom_benchmark(self, target_path: str, level: int = 5, compare_lzma2: bool = True, verify_sha256: bool = True) -> dict:
+    def start_custom_benchmark(self, target_path: str, level: int = 5, compare_lzma2: bool = True, verify_sha256: bool = True, enable_ptns: bool = True) -> dict:
         if self._is_busy:
             return {"ok": False, "error": "Another operation is already running"}
         self._is_busy = True
+        self._cancel_requested = False
 
         def worker():
             t0 = time.perf_counter()
             self._emit("task_start", {"task": "benchmark", "orig_bytes": 0, "level": level})
             try:
-                res = self._run_custom_benchmark_sync(target_path, level=level, compare_lzma2=compare_lzma2, verify_sha256=verify_sha256)
+                res = self._run_custom_benchmark_sync(target_path, level=level, compare_lzma2=compare_lzma2, verify_sha256=verify_sha256, enable_ptns=enable_ptns)
                 elapsed = round(time.perf_counter() - t0, 2)
                 self._emit("bench_done", res)
                 self._emit("task_done", {"task": "benchmark", "ok": res.get("ok", False), "elapsed": elapsed, "error": res.get("error", "")})
