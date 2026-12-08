@@ -39,6 +39,34 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _get_peak_ram_mb(handle: int) -> float:
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        from ctypes import wintypes
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        if ctypes.windll.psapi.GetProcessMemoryInfo(int(handle), ctypes.byref(pmc), pmc.cb):
+            return round(pmc.PeakWorkingSetSize / 1048576.0, 1)
+    except Exception:
+        pass
+    return 0.0
+
+
 def _run_prism_affined(args: list[str], core_id: int | None = None) -> tuple[int, str, float]:
     t0 = time.perf_counter()
     proc = subprocess.Popen(
@@ -56,6 +84,7 @@ def _run_prism_affined(args: list[str], core_id: int | None = None) -> tuple[int
         except Exception:
             pass
     out, _ = proc.communicate()
+    _run_prism_affined.last_ram_mb = _get_peak_ram_mb(int(proc._handle))
     return proc.returncode, out or "", (time.perf_counter() - t0) * 1000.0
 
 
@@ -321,7 +350,8 @@ def main():
     print(f"\nCompleted {len(all_res)} tests in {total_ms} ms:")
     for k in sorted(all_res):
         r = all_res[k]
-        print(f"  {k:26s} | ok={r['ok']} | {r['orig_bytes']:8d} -> {r['comp_bytes']:8d} | {r['enc_ms']:7.1f} ms")
+        ram_s = f" | {r['peak_ram_mb']:5.1f} MB RAM" if r.get("peak_ram_mb") else ""
+        print(f"  {k:26s} | ok={r['ok']} | {r['orig_bytes']:8d} -> {r['comp_bytes']:8d} | {r['enc_ms']:7.1f} ms{ram_s}")
 
     if args.save_baseline:
         with open(args.baseline, "w", encoding="utf-8") as f:

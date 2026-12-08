@@ -1236,9 +1236,8 @@ function populateThreadSelect(el, cpuInfo, selectedVal) {
     vals.add(logical);
   }
   const sorted = Array.from(vals).sort((a, b) => a - b);
-  const autoLabel = physical < logical
-    ? `Auto (${logical} threads / ${physical} cores)`
-    : `Auto (${logical} threads)`;
+        const autoThreads = logical >= 4 ? logical - 2 : Math.max(1, logical - 1);
+  const autoLabel = `Auto (${autoThreads} of ${logical} threads)`;
   let html = `<option value="0">${autoLabel}</option>`;
   for (const v of sorted) {
     let tag = "";
@@ -1258,7 +1257,7 @@ async function loadSettings() {
   document.documentElement.setAttribute("data-theme", s.theme || "dark");
   document.getElementById("set-theme").value = s.theme || "dark";
   document.getElementById("set-unit").value = s.size_unit || "MB (1024)";
-  document.getElementById("set-level").value = String(s.default_level || 5);
+  document.getElementById("set-level").value = String(s.default_level || 9);
   const cpu = s.cpu_info || { physical_cores: 1, logical_threads: 1 };
   populateThreadSelect(document.getElementById("set-threads"), cpu, s.default_threads || 0);
   populateThreadSelect(document.getElementById("comp-threads"), cpu, s.default_threads || 0);
@@ -1277,10 +1276,10 @@ async function loadSettings() {
   document.getElementById("set-folder-size-mode").value = s.folder_size_mode || "auto";
   document.getElementById("set-everything-path").value = s.everything_path || "";
   document.getElementById("set-media-prompt").checked = s.media_prompt_on_compress !== false;
-  document.getElementById("set-media-img-mode").value = s.media_image_mode || "off";
-  document.getElementById("set-media-vid-mode").value = s.media_video_mode || "off";
+  document.getElementById("set-media-img-mode").value = s.media_image_mode || "native";
+  document.getElementById("set-media-vid-mode").value = s.media_video_mode || "native";
   const setAudEl = document.getElementById("set-media-aud-mode");
-  if (setAudEl) setAudEl.value = s.media_audio_mode || "off";
+  if (setAudEl) setAudEl.value = s.media_audio_mode || "native";
   document.getElementById("set-ext-restore-img").value = s.extract_restore_images || "restore";
   document.getElementById("set-ext-restore-vid").value = s.extract_restore_videos || "modern";
   const mc = s.media_capabilities || {};
@@ -1302,11 +1301,11 @@ async function loadSettings() {
   document.getElementById("comp-overwrite").value = s.overwrite_policy || "ask";
   document.getElementById("comp-meta").checked = s.embed_meta !== false;
   document.getElementById("comp-verify").checked = s.auto_verify !== false;
-  document.getElementById("comp-level").value = String(s.default_level || 5);
-  document.getElementById("comp-level-val").textContent = String(s.default_level || 5);
+  document.getElementById("comp-level").value = String(s.default_level || 9);
+  document.getElementById("comp-level-val").textContent = String(s.default_level || 9);
   const optLvlEl = document.getElementById("opt-comp-level");
-  if (optLvlEl) optLvlEl.value = String(s.default_level || 5);
-  syncPresetCards(s.default_level || 5);
+  if (optLvlEl) optLvlEl.value = String(s.default_level || 9);
+  syncPresetCards(s.default_level || 9);
   const assocCb = document.getElementById("set-prism-assoc");
   if (assocCb) assocCb.checked = !!s.prism_associated;
   const assocStatus = document.getElementById("prism-assoc-status");
@@ -1500,7 +1499,7 @@ window.addEventListener("pywebviewready", async () => {
     const items = Array.from(state.fsSelected).map((p) => ({ path: p, size_bytes: 0, est_saved_bytes: 0 }));
     if (!items.length) return;
     setStatus("Compressing selected...", 20);
-    await api().compress_cold_items(items, Number(state.settings.default_level || 5), false, false);
+    await api().compress_cold_items(items, Number(state.settings.default_level || 9), false, false);
     setStatus("Done", null);
     refreshFsFolder();
   };
@@ -1509,7 +1508,14 @@ window.addEventListener("pywebviewready", async () => {
     if (!paths.length) return;
     const out = await api().pick_save_archive("bundle.prism");
     if (!out) return;
-    api().start_compress(paths, out, Number(state.settings.default_level || 5), "overwrite", true, true);
+    api().start_compress(
+      paths, out, Number(state.settings.default_level || 9), "overwrite", true, true,
+      (state.settings && state.settings.media_image_mode) || "native",
+      (state.settings && state.settings.media_video_mode) || "native",
+      Number((state.settings && state.settings.default_threads) || 0),
+      (state.settings && state.settings.media_audio_mode) || "native",
+      !state.settings || state.settings.enable_ptns !== false
+    );
   };
   document.getElementById("exp-search").oninput = () => (state.mode === "fs" ? refreshFsFolder() : refreshFolder());
   document.getElementById("btn-exp-verify").onclick = () => api().start_verify(state.archive);
@@ -1555,9 +1561,9 @@ window.addEventListener("pywebviewready", async () => {
     const lvl = Number(document.getElementById("comp-level").value);
     const meta = document.getElementById("comp-meta").checked;
     const verify = document.getElementById("comp-verify").checked;
-    let imgMode = (state.settings && state.settings.media_image_mode) || "off";
-    let vidMode = (state.settings && state.settings.media_video_mode) || "off";
-    let audMode = (state.settings && state.settings.media_audio_mode) || "off";
+    let imgMode = (state.settings && state.settings.media_image_mode) || "native";
+    let vidMode = (state.settings && state.settings.media_video_mode) || "native";
+    let audMode = (state.settings && state.settings.media_audio_mode) || "native";
 
     if (!state.settings || state.settings.media_prompt_on_compress !== false) {
       const scan = await api().scan_media_in_sources(paths);

@@ -703,7 +703,10 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
         return res;
     }
 
-    const size_t HT_BITS = (mode == 3) ? 21 : ((mode == 2) ? 19 : 20);
+    size_t HT_BITS = (mode == 3) ? 21 : ((mode == 2) ? 19 : 20);
+    if (len < (16ULL << 20) && HT_BITS > 18) HT_BITS = 18;
+    else if (len < (64ULL << 20) && HT_BITS > 19) HT_BITS = 19;
+    else if (len < (128ULL << 20) && HT_BITS > 20) HT_BITS = 20;
     const size_t HT_SIZE = 1ULL << HT_BITS;
     const uint64_t HT_MASK = HT_SIZE - 1;
     const uint64_t SAMPLE_MASK = (mode == 1 || mode == 3) ? 0x0FULL : ((mode == 2) ? 0x3FULL : 0x1FULL);
@@ -724,7 +727,7 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
     std::unique_ptr<LrmSlot[], FreeDeleter> ht(
         static_cast<LrmSlot*>(std::calloc(HT_SIZE, sizeof(LrmSlot))));
     if (!ht) throw std::bad_alloc();
-    res.literals.reserve(len / 2);
+    res.literals.reserve(std::min<size_t>(len / 2, 16ULL * 1024 * 1024));
     res.tokens.reserve(len / 64);
 
     size_t anchor = 0;

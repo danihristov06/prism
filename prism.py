@@ -165,12 +165,14 @@ def verify(archive: str, check: bool = True) -> subprocess.CompletedProcess:
     exe = find_prism_exe()
     return subprocess.run([exe, "t", archive], check=check, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
 
-def verify_bench(archive: str, compute_sha256: bool = True) -> dict:
+def verify_bench(archive: str, compute_sha256: bool = True, threads: int = 0) -> dict:
     """Benchmark in-memory decode + integrity verification using `prism t [--sha256]`."""
     exe = find_prism_exe()
     cmd = [exe, "t", str(archive)]
     if compute_sha256:
         cmd.append("--sha256")
+    if int(threads or 0) > 0:
+        cmd.extend(["--threads", str(int(threads))])
     t0 = time.perf_counter()
     res = subprocess.run(cmd, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
     wall_ms = (time.perf_counter() - t0) * 1000.0

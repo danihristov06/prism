@@ -479,7 +479,7 @@ def main():
         s_upd = api.save_settings({"size_unit": "MiB (IEC 1024)", "default_level": 9, "folder_size_mode": "native"})
         assert s_upd["size_unit"] == "MiB (IEC 1024)" and s_upd["default_level"] == 9
         s_rst = api.reset_settings()
-        assert s_rst["size_unit"] == "MB (1024)" and s_rst["default_level"] == 5
+        assert s_rst["size_unit"] == "MB (1024)" and s_rst["default_level"] == 9
 
         # 16. Test cancel_task during compression
         c_arc = os.path.join(tmp, "cancelled.prism")

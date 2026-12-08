@@ -77,10 +77,16 @@ def detect_cpu_info() -> dict:
     return {"physical_cores": physical, "logical_threads": logical}
 
 
+def default_cpu_threads(logical: int) -> int:
+    """Leave 2 threads free on >= 4-thread CPUs (1 on smaller CPUs) for host responsiveness."""
+    l = max(1, int(logical or 1))
+    return max(1, l - 2) if l >= 4 else max(1, l - 1)
+
+
 _DEFAULT_SETTINGS = {
     "theme": "dark",
     "size_unit": "MB (1024)",
-    "default_level": 5,
+    "default_level": 9,
     "default_threads": 0,
     "default_output_dir": "",
     "enable_ptns": True,
@@ -91,9 +97,9 @@ _DEFAULT_SETTINGS = {
     "folder_size_mode": "auto",  # auto | everything | native | off
     "everything_path": "",
     "media_prompt_on_compress": True,
-    "media_image_mode": "hybrid",  # off | jxl | webp | hybrid | native
-    "media_video_mode": "off",  # off | native | lossless | visual_lossless
-    "media_audio_mode": "off",  # off | native | lossless
+    "media_image_mode": "native",  # off | jxl | webp | hybrid | native
+    "media_video_mode": "native",  # off | native | lossless | visual_lossless
+    "media_audio_mode": "native",  # off | native | lossless
     "extract_restore_images": "restore",  # restore | modern
     "extract_restore_videos": "modern",  # modern | restore
     "extract_restore_audio": "restore",  # restore | modern
@@ -226,11 +232,21 @@ class PrismStudioAPI:
         self._temp_view_dir = Path(tempfile.gettempdir()) / f"prism_studio_view_{uuid.uuid4().hex[:8]}"
         self._temp_view_dir.mkdir(parents=True, exist_ok=True)
         self._media_server = _LocalMediaServer()
+        self._emit_lock = threading.Lock()
+        self._emit_cv = threading.Condition(self._emit_lock)
+        self._emit_queue: list[tuple[str, dict]] = []
+        self._emit_latest_progress: Optional[tuple[str, dict]] = None
+        self._emit_stop = False
+        self._emit_thread = threading.Thread(target=self._emit_loop, daemon=True)
+        self._emit_thread.start()
 
     def _attach_window(self, window):
         self._window = window
 
     def _cleanup(self):
+        with self._emit_lock:
+            self._emit_stop = True
+            self._emit_cv.notify_all()
         self._folder_sizer.cancel_active()
         if self._running_proc:
             try:
@@ -240,13 +256,49 @@ class PrismStudioAPI:
         self._media_server.stop()
         shutil.rmtree(self._temp_view_dir, ignore_errors=True)
 
+    def _emit_loop(self):
+        while True:
+            batch: list[tuple[str, dict]] = []
+            prog: Optional[tuple[str, dict]] = None
+            with self._emit_lock:
+                while not self._emit_stop and not self._emit_queue and self._emit_latest_progress is None:
+                    self._emit_cv.wait(timeout=0.5)
+                if self._emit_stop:
+                    break
+                if self._emit_queue:
+                    batch = self._emit_queue
+                    self._emit_queue = []
+                if self._emit_latest_progress is not None:
+                    prog = self._emit_latest_progress
+                    self._emit_latest_progress = None
+            win = self._window
+            if win is None:
+                continue
+            for ev, pl in batch:
+                try:
+                    data_json = json.dumps(pl)
+                    win.evaluate_js(f"window.__prismEvent && window.__prismEvent({json.dumps(ev)}, {data_json});")
+                except Exception:
+                    pass
+            if prog is not None:
+                ev, pl = prog
+                try:
+                    data_json = json.dumps(pl)
+                    win.evaluate_js(f"window.__prismEvent && window.__prismEvent({json.dumps(ev)}, {data_json});")
+                except Exception:
+                    pass
+
     def _emit(self, event: str, payload: dict):
-        if self._window is not None:
-            try:
-                data_json = json.dumps(payload)
-                self._window.evaluate_js(f"window.__prismEvent && window.__prismEvent({json.dumps(event)}, {data_json});")
-            except Exception:
-                pass
+        if self._window is None:
+            return
+        with self._emit_lock:
+            if event == "task_progress":
+                self._emit_latest_progress = (event, payload)
+            else:
+                if len(self._emit_queue) >= 200:
+                    self._emit_queue.pop(0)
+                self._emit_queue.append((event, payload))
+            self._emit_cv.notify()
 
     def _load_settings(self) -> dict:
         defaults = dict(_DEFAULT_SETTINGS)
@@ -1111,7 +1163,7 @@ class PrismStudioAPI:
     ) -> dict:
         eff_threads = int(threads or self._settings.get("default_threads", 0) or 0)
         if eff_threads <= 0:
-            eff_threads = max(1, self._cpu_info["logical_threads"] - 1)
+            eff_threads = default_cpu_threads(self._cpu_info["logical_threads"])
         if not archive_path or not os.path.isfile(archive_path):
             return {"ok": False, "error": f"Archive not found: {archive_path}"}
         if self._is_busy:
@@ -1248,6 +1300,9 @@ class PrismStudioAPI:
                 orig_bytes = self._measure_total_bytes(sources)
                 src = sources[0]
                 t_start = time.perf_counter()
+                eff_threads = int(threads or self._settings.get("default_threads", 0) or 0)
+                if eff_threads <= 0:
+                    eff_threads = default_cpu_threads(self._cpu_info["logical_threads"])
                 has_media_opt = image_mode != "off" or video_mode != "off" or audio_mode != "off"
                 if has_media_opt:
                     self._emit("log", {"line": f"Optimizing media (images={image_mode}, videos={video_mode}, audio={audio_mode})..."})
@@ -1269,7 +1324,7 @@ class PrismStudioAPI:
                     _, m_stat = media_opt.prepare_media_stage(
                         sources, stage_dir, image_mode=image_mode, video_mode=video_mode,
                         stats_cb=on_media_stats, cancel_check=lambda: self._cancel_requested,
-                        audio_mode=audio_mode,
+                        audio_mode=audio_mode, threads=eff_threads,
                     )
                     if self._cancel_requested or m_stat.get("cancelled"):
                         self._emit("task_done", {"task": "compress", "ok": False, "cancelled": True, "elapsed": round(time.perf_counter() - t_start, 2), "error": "Cancelled"})
@@ -1292,9 +1347,6 @@ class PrismStudioAPI:
 
                 exe = prism.find_prism_exe()
                 ow_flag = "-n" if overwrite_mode == "skip" else "-y"
-                eff_threads = int(threads or self._settings.get("default_threads", 0) or 0)
-                if eff_threads <= 0:
-                    eff_threads = max(1, self._cpu_info["logical_threads"] - 1)
                 cmd = [exe, "c", src, output_archive, "--level", str(int(level)), "--threads", str(eff_threads), ow_flag]
                 if embed_meta:
                     cmd.append("--meta")
@@ -1309,7 +1361,7 @@ class PrismStudioAPI:
                             "elapsed": 0, "orig_bytes": orig_bytes, "processed_bytes": orig_bytes,
                             "out_bytes": res["archive_bytes"], "speed_bps": 0, "eta_sec": 0, "level": int(level),
                         })
-                        vr = prism.verify_bench(output_archive, compute_sha256=True)
+                        vr = prism.verify_bench(output_archive, compute_sha256=True, threads=eff_threads)
                         res["verified"] = vr.get("ok", False)
                     return res
 

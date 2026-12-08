@@ -11,7 +11,7 @@ import zipfile
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
 STUDIO_DIR = os.path.join(DIST_DIR, "PRISM-Studio")
-VERSION = "v2.0.0"
+VERSION = "v2.0.1"
 
 
 def _sha256(path: str) -> str:

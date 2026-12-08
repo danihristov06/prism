@@ -776,6 +776,7 @@ def prepare_media_stage(
     copy_non_media: bool = True,
     write_manifest: bool = True,
     audio_mode: str = "off",
+    threads: int = 0,
 ) -> tuple[str, dict]:
     """Stage sources and transcode eligible images/videos, writing manifest if any converted."""
     caps = detect_media_capabilities()
@@ -930,7 +931,9 @@ def prepare_media_stage(
 
     tracker.start()
     try:
-        cpu_workers = max(1, (os.cpu_count() or 4) - 1)
+        procs = os.cpu_count() or 4
+        default_w = max(1, procs - 2) if procs >= 4 else max(1, procs - 1)
+        cpu_workers = max(1, int(threads)) if int(threads or 0) > 0 else default_w
         vid_w = max(1, hw_vid_workers) if (caps.get("hw_accel") and video_mode == "visual_lossless") else 1
         if parallel_hw_video and (img_jobs or (copy_jobs and copy_non_media)) and vid_jobs and caps.get("hw_accel") and video_mode == "visual_lossless":
             with ThreadPoolExecutor(max_workers=3) as coord:
@@ -1095,7 +1098,8 @@ def reencode_standalone(
 
     tracker.start()
     try:
-        cpu_workers = max(1, (os.cpu_count() or 4) - 1)
+        procs = os.cpu_count() or 4
+        cpu_workers = max(1, procs - 2) if procs >= 4 else max(1, procs - 1)
         vid_w = max(1, hw_vid_workers) if (caps.get("hw_accel") and video_mode == "visual_lossless") else 1
         if parallel_hw_video and img_jobs and vid_jobs and caps.get("hw_accel") and video_mode == "visual_lossless":
             with ThreadPoolExecutor(max_workers=2) as coord:
