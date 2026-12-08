@@ -3,6 +3,7 @@
 
 #include <vector>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -47,33 +48,21 @@ inline int g_comp_level = 5;
 inline std::atomic<bool> g_emit_progress{false};
 inline std::atomic<uint64_t> g_prog_total_bytes{0};
 inline std::atomic<uint64_t> g_prog_done_bytes{0};
+inline std::atomic<uint64_t> g_prog_comp_bytes{0};
 inline std::atomic<bool> g_prog_track_payload{false};
 inline thread_local int t_prog_suppress_depth{0};
 inline thread_local int g_tl_pool_depth = 0;
 
 struct SuppressProgress {
-    bool in_parallel;
-    bool prev;
-    SuppressProgress() : in_parallel(omp_in_parallel() != 0 || g_tl_pool_depth > 0), prev(false) {
-        if (in_parallel) {
-            ++t_prog_suppress_depth;
-        } else {
-            prev = g_prog_track_payload.exchange(false, std::memory_order_relaxed);
-        }
-    }
-    ~SuppressProgress() {
-        if (in_parallel) {
-            --t_prog_suppress_depth;
-        } else {
-            g_prog_track_payload.store(prev, std::memory_order_relaxed);
-        }
-    }
+    SuppressProgress() noexcept { ++t_prog_suppress_depth; }
+    ~SuppressProgress() { --t_prog_suppress_depth; }
     SuppressProgress(const SuppressProgress&) = delete;
     SuppressProgress& operator=(const SuppressProgress&) = delete;
 };
 
 inline void reset_payload_progress(uint64_t total_bytes) {
     g_prog_done_bytes.store(0, std::memory_order_relaxed);
+    g_prog_comp_bytes.store(0, std::memory_order_relaxed);
     g_prog_total_bytes.store(total_bytes, std::memory_order_relaxed);
     g_prog_track_payload.store(total_bytes > 0, std::memory_order_relaxed);
 }
@@ -90,29 +79,36 @@ inline void bsc_init_once() {
     });
 }
 
-inline void emit_chunk_progress(size_t chunk_len, double prog_scale = 1.0) {
-    if (chunk_len == 0 ||
+inline void emit_chunk_progress(size_t chunk_len, double prog_scale = 1.0, size_t comp_len = 0) {
+    if ((chunk_len == 0 && comp_len == 0) ||
         prog_scale <= 0.0 ||
         t_prog_suppress_depth > 0 ||
         !g_emit_progress.load(std::memory_order_relaxed) ||
         !g_prog_track_payload.load(std::memory_order_relaxed)) {
         return;
     }
-    size_t reported = (prog_scale == 1.0)
-        ? chunk_len
-        : std::max<size_t>(1, static_cast<size_t>(static_cast<double>(chunk_len) * prog_scale));
+    size_t reported = 0;
+    if (chunk_len > 0) {
+        reported = (prog_scale == 1.0)
+            ? chunk_len
+            : std::max<size_t>(1, static_cast<size_t>(static_cast<double>(chunk_len) * prog_scale));
+    }
     static std::mutex prog_mtx;
     std::lock_guard<std::mutex> lock(prog_mtx);
     {
         uint64_t total = g_prog_total_bytes.load(std::memory_order_relaxed);
         if (total > 0) {
-            uint64_t done = g_prog_done_bytes.fetch_add(static_cast<uint64_t>(reported), std::memory_order_relaxed)
-                            + static_cast<uint64_t>(reported);
+            uint64_t done = (reported > 0)
+                ? (g_prog_done_bytes.fetch_add(static_cast<uint64_t>(reported), std::memory_order_relaxed) + static_cast<uint64_t>(reported))
+                : g_prog_done_bytes.load(std::memory_order_relaxed);
+            uint64_t comp_done = (comp_len > 0)
+                ? (g_prog_comp_bytes.fetch_add(static_cast<uint64_t>(comp_len), std::memory_order_relaxed) + static_cast<uint64_t>(comp_len))
+                : g_prog_comp_bytes.load(std::memory_order_relaxed);
             uint64_t clamped_done = std::min(done, total);
             int global_pct = 20 + static_cast<int>((clamped_done * 75ULL) / total);
             if (global_pct > 95) global_pct = 95;
             std::cout << "[PROGRESS] " << global_pct << " Compressing "
-                      << clamped_done << " " << total << "\n" << std::flush;
+                      << clamped_done << " " << total << " " << comp_done << "\n" << std::flush;
         }
     }
 }
@@ -163,9 +159,15 @@ inline void available_ram_bytes(uint64_t& avail_out, uint64_t& total_out) {
 }
 
 inline uint64_t compute_ram_budget() {
+    if (const char* env_mb = std::getenv("PRISM_RAM_BUDGET_MB")) {
+        unsigned long long mb = std::strtoull(env_mb, nullptr, 10);
+        if (mb >= 128ULL) {
+            return static_cast<uint64_t>(mb) << 20;
+        }
+    }
     uint64_t avail = 0, total = 0;
     available_ram_bytes(avail, total);
-    return std::max<uint64_t>(512ULL << 20, std::min<uint64_t>(avail * 70ULL / 100ULL, total * 75ULL / 100ULL));
+    return std::max<uint64_t>(256ULL << 20, std::min<uint64_t>(avail * 70ULL / 100ULL, total * 75ULL / 100ULL));
 }
 
 inline int global_thread_limit() {
@@ -201,31 +203,55 @@ public:
 
     template <typename Fn>
     void parallel_for(int n, int max_workers, int slots_per_worker, Fn&& fn) {
+        parallel_for(n, max_workers, slots_per_worker, 0ULL, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    void parallel_for(int n, int max_workers, int slots_per_worker, uint64_t est_ram_per_worker, Fn&& fn) {
         if (n <= 0) return;
-        const int slots = std::max(1, slots_per_worker);
-        const int max_w = std::max(1, std::min(n, max_workers));
         const int limit = global_thread_limit();
+        const int slots = std::max(1, std::min(slots_per_worker, limit));
+        const int max_w = std::max(1, std::min(n, max_workers));
+        const bool sup = (t_prog_suppress_depth > 0);
 
         struct DepthGuard {
-            DepthGuard() { ++g_tl_pool_depth; }
-            ~DepthGuard() { --g_tl_pool_depth; }
+            bool sup_prog;
+            DepthGuard(bool s) : sup_prog(s) {
+                ++g_tl_pool_depth;
+                if (sup_prog) ++t_prog_suppress_depth;
+            }
+            ~DepthGuard() {
+                if (sup_prog) --t_prog_suppress_depth;
+                --g_tl_pool_depth;
+            }
         };
 
         if (n == 1 || max_w <= 1 || limit <= 1 || g_tl_pool_depth > 0) {
             {
-                std::lock_guard<std::mutex> lk(mtx_);
+                std::unique_lock<std::mutex> lk(mtx_);
+                if (g_tl_pool_depth == 0 && limit > 1) {
+                    cv_.wait(lk, [&]() {
+                        if (running_slots_ == 0) return true;
+                        uint64_t budget = compute_ram_budget();
+                        return (running_slots_ + slots <= limit) &&
+                               (active_codec_ram_ == 0 || est_ram_per_worker == 0 || active_codec_ram_ + est_ram_per_worker <= budget);
+                    });
+                }
                 running_slots_ += slots;
+                active_codec_ram_ += est_ram_per_worker;
             }
             struct SlotGuard {
                 SharedChunkPool* p;
                 int s;
+                uint64_t ram;
                 ~SlotGuard() {
                     std::lock_guard<std::mutex> lk(p->mtx_);
                     p->running_slots_ -= s;
+                    p->active_codec_ram_ = (p->active_codec_ram_ >= ram) ? (p->active_codec_ram_ - ram) : 0;
                     p->cv_.notify_all();
                 }
-            } sg{this, slots};
-            DepthGuard dg;
+            } sg{this, slots, est_ram_per_worker};
+            DepthGuard dg(false);
             for (int i = 0; i < n; ++i) {
                 fn(i);
             }
@@ -236,25 +262,40 @@ public:
         job.n = n;
         job.max_workers = max_w;
         job.slots_per_worker = slots;
+        job.est_ram_per_worker = est_ram_per_worker;
+        job.suppress_prog = sup;
         job.fn = [&](int idx) { fn(idx); };
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            ensure_workers_locked(limit - 1);
+            ensure_workers_locked(limit);
             jobs_.push_back(&job);
             cv_.notify_all();
         }
 
         std::unique_lock<std::mutex> lk(mtx_);
+        auto caller_can_take = [&]() {
+            if (job.next_idx >= job.n) return true;
+            if (job.active_workers >= job.max_workers) return false;
+            if (running_slots_ == 0) return true;
+            uint64_t budget = compute_ram_budget();
+            return (running_slots_ + slots <= limit) &&
+                   (active_codec_ram_ == 0 || est_ram_per_worker == 0 || active_codec_ram_ + est_ram_per_worker <= budget);
+        };
         while (job.next_idx < job.n) {
+            if (!caller_can_take()) {
+                cv_.wait(lk, caller_can_take);
+                if (job.next_idx >= job.n) break;
+            }
             int idx = job.next_idx++;
             ++job.active_workers;
             running_slots_ += slots;
+            active_codec_ram_ += est_ram_per_worker;
             lk.unlock();
 
             std::exception_ptr local_err;
             try {
-                DepthGuard dg;
+                DepthGuard dg(false);
                 job.fn(idx);
             } catch (...) {
                 local_err = std::current_exception();
@@ -264,6 +305,7 @@ public:
             if (local_err && !job.err) job.err = local_err;
             --job.active_workers;
             running_slots_ -= slots;
+            active_codec_ram_ = (active_codec_ram_ >= est_ram_per_worker) ? (active_codec_ram_ - est_ram_per_worker) : 0;
             ++job.completed;
             if (job.completed == job.n) job.done_cv.notify_one();
             cv_.notify_all();
@@ -293,6 +335,8 @@ private:
         int n = 0;
         int max_workers = 1;
         int slots_per_worker = 1;
+        uint64_t est_ram_per_worker = 0;
+        bool suppress_prog = false;
         int next_idx = 0;
         int active_workers = 0;
         int completed = 0;
@@ -313,12 +357,17 @@ private:
         std::unique_lock<std::mutex> lk(mtx_);
         for (;;) {
             int limit = global_thread_limit();
+            uint64_t budget = compute_ram_budget();
             Job* chosen = nullptr;
+            int jslots = 1;
             for (Job* j : jobs_) {
+                int s = std::min(j->slots_per_worker, limit);
                 if (j->next_idx < j->n &&
                     j->active_workers < j->max_workers &&
-                    running_slots_ + j->slots_per_worker <= limit) {
+                    running_slots_ + s <= limit &&
+                    (active_codec_ram_ == 0 || j->est_ram_per_worker == 0 || active_codec_ram_ + j->est_ram_per_worker <= budget)) {
                     chosen = j;
+                    jslots = s;
                     break;
                 }
             }
@@ -329,15 +378,21 @@ private:
             }
             int idx = chosen->next_idx++;
             ++chosen->active_workers;
-            running_slots_ += chosen->slots_per_worker;
+            running_slots_ += jslots;
+            uint64_t est_ram = chosen->est_ram_per_worker;
+            bool sup = chosen->suppress_prog;
+            active_codec_ram_ += est_ram;
             lk.unlock();
 
             std::exception_ptr local_err;
             try {
                 ++g_tl_pool_depth;
+                if (sup) ++t_prog_suppress_depth;
                 chosen->fn(idx);
+                if (sup) --t_prog_suppress_depth;
                 --g_tl_pool_depth;
             } catch (...) {
+                if (sup) --t_prog_suppress_depth;
                 --g_tl_pool_depth;
                 local_err = std::current_exception();
             }
@@ -345,7 +400,8 @@ private:
             lk.lock();
             if (local_err && !chosen->err) chosen->err = local_err;
             --chosen->active_workers;
-            running_slots_ -= chosen->slots_per_worker;
+            running_slots_ -= jslots;
+            active_codec_ram_ = (active_codec_ram_ >= est_ram) ? (active_codec_ram_ - est_ram) : 0;
             ++chosen->completed;
             if (chosen->completed == chosen->n) chosen->done_cv.notify_one();
             cv_.notify_all();
@@ -358,6 +414,7 @@ private:
     std::vector<Job*> jobs_;
     bool stop_ = false;
     int running_slots_ = 0;
+    uint64_t active_codec_ram_ = 0;
 };
 inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder = 3, int lzp_hash = 15, int lzp_min = 72, int num_chunks_arg = 0, double prog_scale = 1.0) {
     bsc_init_once();
@@ -401,12 +458,19 @@ inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder =
         } else if (g_comp_level >= 5 && !g_fast_mode) {
             if (chunk_t == 1 && len <= 64ULL * 1024 * 1024) {
                 num_chunks = 1;
-            } else {
-                size_t target_block = (chunk_t == 1) ? (48ULL * 1024 * 1024) : (24ULL * 1024 * 1024);
-                num_chunks = std::max(1, (int)((len + target_block - 1) / target_block));
-                if (chunk_t > 1 && len >= 8ULL * 1024 * 1024) {
-                    num_chunks = std::min(chunk_t, std::max(num_chunks, (int)(len / (8ULL * 1024 * 1024))));
+            } else if (chunk_t > 1 && len <= 72ULL * 1024 * 1024 * static_cast<size_t>(chunk_t)) {
+                size_t target_block = 24ULL * 1024 * 1024;
+                num_chunks = std::max(1, static_cast<int>((len + target_block - 1) / target_block));
+                if (num_chunks < chunk_t && len >= 8ULL * 1024 * 1024) {
+                    num_chunks = std::min(chunk_t, std::max(num_chunks, static_cast<int>(len / (8ULL * 1024 * 1024))));
+                } else {
+                    num_chunks = std::min(chunk_t, num_chunks);
                 }
+                if (num_chunks < 1) num_chunks = 1;
+            } else {
+                size_t max_b = (chunk_t == 1) ? (48ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
+                int min_c = std::max(1, static_cast<int>((len + max_b - 1) / max_b));
+                num_chunks = (chunk_t > 1) ? (((min_c + chunk_t - 1) / chunk_t) * chunk_t) : min_c;
             }
         } else if (len <= 8 * 1024 * 1024) {
             num_chunks = std::min(12, std::max(2, (int)((len + 524287) / 524288)));
@@ -434,8 +498,11 @@ inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder =
         cur_off += chunk_sizes[i];
     }
 
-    std::vector<ChunkBuf> comp_chunks(num_chunks);
+    std::vector<ByteVec> comp_chunks(num_chunks);
+    std::vector<size_t> comp_sizes(num_chunks, 0);
+    std::vector<uint8_t> is_raw(num_chunks, 0);
     std::vector<uint32_t> raw_len_vec(num_chunks);
+    const size_t single_hdr_prefix = (num_chunks == 1) ? 24ULL : 0ULL;
 
     size_t max_chunk_len = 0;
     for (int i = 0; i < num_chunks; ++i) {
@@ -450,38 +517,56 @@ inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder =
         ? (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING)
         : LIBBSC_FEATURE_FASTMODE;
 
-    SharedChunkPool::instance().parallel_for(num_chunks, bsc_ram_cap, 1, [&](int i) {
+    SharedChunkPool::instance().parallel_for(num_chunks, bsc_ram_cap, 1, est_bsc, [&](int i) {
         size_t chunk_off = chunk_offsets[i];
         size_t c_len = chunk_sizes[i];
         size_t cap = c_len + LIBBSC_HEADER_SIZE + 64;
 
-        std::unique_ptr<uint8_t[]> out_buf(new uint8_t[cap]);
-        int res = bsc_compress(src + chunk_off, out_buf.get(), (int)c_len, lzp_hash, lzp_min, LIBBSC_BLOCKSORTER_BWT, coder, features);
+        ByteVec out_buf(single_hdr_prefix + cap);
+        int res = bsc_compress(src + chunk_off, out_buf.data() + single_hdr_prefix, (int)c_len, lzp_hash, lzp_min, LIBBSC_BLOCKSORTER_BWT, coder, features);
         if (res > 0) {
             if (static_cast<size_t>(res) < cap * 3 / 4) {
-                std::unique_ptr<uint8_t[]> shrunk(new uint8_t[static_cast<size_t>(res)]);
-                std::memcpy(shrunk.get(), out_buf.get(), static_cast<size_t>(res));
+                ByteVec shrunk(single_hdr_prefix + static_cast<size_t>(res));
+                std::memcpy(shrunk.data() + single_hdr_prefix, out_buf.data() + single_hdr_prefix, static_cast<size_t>(res));
                 out_buf = std::move(shrunk);
-            }
-            comp_chunks[i].ptr = std::move(out_buf);
-            comp_chunks[i].size = (size_t)res;
-        } else {
-            int s_res = bsc_store(src + chunk_off, out_buf.get(), (int)c_len, features);
-            if (s_res > 0) {
-                comp_chunks[i].ptr = std::move(out_buf);
-                comp_chunks[i].size = (size_t)s_res;
             } else {
-                std::memcpy(out_buf.get(), src + chunk_off, c_len);
-                comp_chunks[i].ptr = std::move(out_buf);
-                comp_chunks[i].size = c_len;
+                out_buf.resize(single_hdr_prefix + static_cast<size_t>(res));
+            }
+            comp_chunks[i] = std::move(out_buf);
+            comp_sizes[i] = (size_t)res;
+        } else {
+            int s_res = bsc_store(src + chunk_off, out_buf.data() + single_hdr_prefix, (int)c_len, features);
+            if (s_res > 0) {
+                out_buf.resize(single_hdr_prefix + static_cast<size_t>(s_res));
+                comp_chunks[i] = std::move(out_buf);
+                comp_sizes[i] = (size_t)s_res;
+            } else {
+                ByteVec().swap(out_buf);
+                is_raw[i] = 1;
+                comp_sizes[i] = c_len;
             }
         }
-        emit_chunk_progress(c_len, prog_scale);
+        emit_chunk_progress(c_len, prog_scale, comp_sizes[i]);
     });
+
+    if (num_chunks == 1 && !is_raw[0]) {
+        ByteVec container = std::move(comp_chunks[0]);
+        uint8_t* ptr = container.data();
+        std::memcpy(ptr, "PBSC", 4);
+        uint64_t orig_size = static_cast<uint64_t>(len);
+        std::memcpy(ptr + 4, &orig_size, 8);
+        uint32_t n_u32 = 1U;
+        std::memcpy(ptr + 12, &n_u32, 4);
+        uint32_t r_l = raw_len_vec[0];
+        uint32_t c_l = static_cast<uint32_t>(comp_sizes[0]);
+        std::memcpy(ptr + 16, &r_l, 4);
+        std::memcpy(ptr + 20, &c_l, 4);
+        return container;
+    }
 
     size_t total_header_size = 4 + 8 + 4 + num_chunks * 8;
     size_t total_payload_size = 0;
-    for (int i = 0; i < num_chunks; ++i) total_payload_size += comp_chunks[i].size;
+    for (int i = 0; i < num_chunks; ++i) total_payload_size += comp_sizes[i];
 
     ByteVec container(total_header_size + total_payload_size);
     uint8_t* ptr = container.data();
@@ -493,14 +578,19 @@ inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder =
 
     for (int i = 0; i < num_chunks; ++i) {
         uint32_t r_l = raw_len_vec[i];
-        uint32_t c_l = (uint32_t)comp_chunks[i].size;
+        uint32_t c_l = (uint32_t)comp_sizes[i];
         std::memcpy(ptr, &r_l, 4); ptr += 4;
         std::memcpy(ptr, &c_l, 4); ptr += 4;
     }
 
     for (int i = 0; i < num_chunks; ++i) {
-        std::memcpy(ptr, comp_chunks[i].ptr.get(), comp_chunks[i].size);
-        ptr += comp_chunks[i].size;
+        if (is_raw[i]) {
+            if (comp_sizes[i] > 0) std::memcpy(ptr, src + chunk_offsets[i], comp_sizes[i]);
+        } else {
+            if (comp_sizes[i] > 0) std::memcpy(ptr, comp_chunks[i].data() + single_hdr_prefix, comp_sizes[i]);
+            ByteVec().swap(comp_chunks[i]);
+        }
+        ptr += comp_sizes[i];
     }
 
     return container;
@@ -544,7 +634,7 @@ inline ByteVec bsc_parallel_decompress(const uint8_t* src, size_t len) {
 
     ByteVec out(orig_size);
     int d_threads = decode_thread_limit();
-    int features = (num_chunks > 1 || omp_in_parallel() || d_threads <= 1) ? LIBBSC_FEATURE_FASTMODE : (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING);
+    int features = (num_chunks > 1 || omp_in_parallel() || g_tl_pool_depth > 0 || d_threads <= 1) ? LIBBSC_FEATURE_FASTMODE : (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING);
 
     std::vector<int> order(num_chunks);
     for (int i = 0; i < (int)num_chunks; ++i) order[i] = i;
@@ -552,11 +642,10 @@ inline ByteVec bsc_parallel_decompress(const uint8_t* src, size_t len) {
         std::sort(order.begin(), order.end(), [&](int a, int b) { return comp_lens[a] > comp_lens[b]; });
     }
 
-    bool failed = false;
-    #pragma omp parallel for num_threads(d_threads) schedule(dynamic, 1)
-    for (int oi = 0; oi < (int)num_chunks; ++oi) {
+    std::atomic<bool> failed{false};
+    SharedChunkPool::instance().parallel_for(static_cast<int>(num_chunks), d_threads, 1, 0ULL, [&](int oi) {
         int i = order[oi];
-        if (failed) continue;
+        if (failed.load(std::memory_order_relaxed)) return;
         size_t out_off = raw_offsets[i];
 
         const uint8_t* c_src = payload_ptr + payload_offsets[i];
@@ -568,13 +657,12 @@ inline ByteVec bsc_parallel_decompress(const uint8_t* src, size_t len) {
         } else {
             int res = bsc_decompress(c_src, (int)c_len, out.data() + out_off, (int)r_len, features);
             if (res != LIBBSC_NO_ERROR) {
-                #pragma omp atomic write
-                failed = true;
+                failed.store(true, std::memory_order_relaxed);
             }
         }
-    }
+    });
 
-    if (failed) throw std::runtime_error("BSC parallel decompression failed");
+    if (failed.load(std::memory_order_relaxed)) throw std::runtime_error("BSC parallel decompression failed");
     return out;
 }
 
@@ -655,7 +743,7 @@ inline ByteVec lzma_parallel_compress(const uint8_t* src, size_t len, int dict_m
             comp_chunks[i].ptr = std::move(chunk_out);
             comp_chunks[i].size = c_len;
         }
-        emit_chunk_progress(c_len, prog_scale);
+        emit_chunk_progress(c_len, prog_scale, comp_chunks[i].size);
     }
 
     size_t total_header_size = 4 + 8 + 4 + num_chunks * 8;
@@ -680,6 +768,7 @@ inline ByteVec lzma_parallel_compress(const uint8_t* src, size_t len, int dict_m
     for (int i = 0; i < num_chunks; ++i) {
         std::memcpy(ptr, comp_chunks[i].ptr.get(), comp_chunks[i].size);
         ptr += comp_chunks[i].size;
+        comp_chunks[i].ptr.reset();
     }
 
     return container;
@@ -721,11 +810,11 @@ inline ByteVec lzma_parallel_decompress(const uint8_t* src, size_t len) {
     if (header_size + current_payload_off > len) throw std::runtime_error("Invalid LZMA container payload truncated");
 
     ByteVec out(orig_size);
-    bool failed = false;
+    std::atomic<bool> failed{false};
+    int d_threads = decode_thread_limit();
 
-    #pragma omp parallel for num_threads(decode_thread_limit()) schedule(dynamic, 1)
-    for (int i = 0; i < (int)num_chunks; ++i) {
-        if (failed) continue;
+    SharedChunkPool::instance().parallel_for(static_cast<int>(num_chunks), d_threads, 1, 0ULL, [&](int i) {
+        if (failed.load(std::memory_order_relaxed)) return;
         size_t out_off = raw_offsets[i];
 
         const uint8_t* c_src = payload_ptr + payload_offsets[i];
@@ -736,22 +825,20 @@ inline ByteVec lzma_parallel_decompress(const uint8_t* src, size_t len) {
             std::memcpy(out.data() + out_off, c_src, r_len);
         } else {
             if (c_len < 5) {
-                #pragma omp atomic write
-                failed = true;
-                continue;
+                failed.store(true, std::memory_order_relaxed);
+                return;
             }
             SizeT dest_len = r_len;
             SizeT src_len_lz = c_len - 5;
             ELzmaStatus status;
             SRes res = LzmaDecode(out.data() + out_off, &dest_len, c_src + 5, &src_len_lz, c_src, 5, LZMA_FINISH_ANY, &status, &g_Alloc);
             if (res != SZ_OK || dest_len != r_len) {
-                #pragma omp atomic write
-                failed = true;
+                failed.store(true, std::memory_order_relaxed);
             }
         }
-    }
+    });
 
-    if (failed) throw std::runtime_error("LZMA parallel decompression failed");
+    if (failed.load(std::memory_order_relaxed)) throw std::runtime_error("LZMA parallel decompression failed");
     return out;
 }
 
@@ -829,12 +916,19 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
     } else if (num_chunks <= 0 && g_comp_level >= 5 && !g_fast_mode) {
         if (chunk_t == 1 && len <= 64ULL * 1024 * 1024) {
             num_chunks = 1;
-        } else {
-            size_t tc = (chunk_t == 1) ? (32ULL * 1024 * 1024) : (16ULL * 1024 * 1024);
-            num_chunks = std::max(1, (int)((len + tc - 1) / tc));
-            if (chunk_t > 1 && len >= 16ULL * 1024 * 1024) {
-                num_chunks = std::min(chunk_t, std::max(num_chunks, (int)(len / (8ULL * 1024 * 1024))));
+        } else if (chunk_t > 1 && len <= 72ULL * 1024 * 1024 * static_cast<size_t>(chunk_t)) {
+            size_t tc = 16ULL * 1024 * 1024;
+            num_chunks = std::max(1, static_cast<int>((len + tc - 1) / tc));
+            if (num_chunks < chunk_t && len >= 16ULL * 1024 * 1024) {
+                num_chunks = std::min(chunk_t, std::max(num_chunks, static_cast<int>(len / (8ULL * 1024 * 1024))));
+            } else {
+                num_chunks = std::min(chunk_t, num_chunks);
             }
+            if (num_chunks < 1) num_chunks = 1;
+        } else {
+            size_t max_b = (chunk_t == 1) ? (32ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
+            int min_c = std::max(1, static_cast<int>((len + max_b - 1) / max_b));
+            num_chunks = (chunk_t > 1) ? (((min_c + chunk_t - 1) / chunk_t) * chunk_t) : min_c;
         }
     }
     if (num_chunks <= 0) {
@@ -877,16 +971,16 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
     outer_threads = want_outer;
     inner_threads = want_inner;
 
-    std::vector<ChunkBuf> comp_chunks(num_chunks);
+    std::vector<ByteVec> comp_chunks(num_chunks);
+    std::vector<size_t> comp_sizes(num_chunks, 0);
     std::vector<uint8_t> prop_bytes(num_chunks, 0xFF);
-    std::atomic<bool> enc_failed{false};
+    const size_t single_hdr_prefix = (num_chunks == 1) ? 25ULL : 0ULL;
 
-    SharedChunkPool::instance().parallel_for(num_chunks, outer_threads, inner_threads, [&](int oi) {
+    SharedChunkPool::instance().parallel_for(num_chunks, outer_threads, inner_threads, est_worker, [&](int oi) {
         int i = (oi == 0) ? (num_chunks - 1) : (oi - 1);
         size_t chunk_off = chunk_offsets[i];
         size_t c_len = chunk_sizes[i];
-        size_t out_cap = c_len + (c_len >> 10) + 4096;
-        std::unique_ptr<uint8_t[]> chunk_out;
+        ByteVec chunk_out;
         size_t out_sz = 0;
         bool ok = false;
         uint8_t prop_byte = 0xFF;
@@ -995,35 +1089,49 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
 
         if (use_bsc_chunk) {
             bsc_init_once();
-            chunk_out.reset(new uint8_t[out_cap]);
+            size_t cap = c_len + LIBBSC_HEADER_SIZE + 64;
+            chunk_out.resize(single_hdr_prefix + cap);
             int coder = (g_comp_level >= 9) ? LIBBSC_CODER_QLFC_ADAPTIVE : LIBBSC_CODER_QLFC_STATIC;
             int lzp_h = (g_comp_level >= 9) ? 17 : 16;
             int lzp_m = (g_comp_level >= 9) ? 32 : 48;
-            int bres = bsc_compress(src + chunk_off, chunk_out.get(), static_cast<int>(c_len), lzp_h, lzp_m, LIBBSC_BLOCKSORTER_BWT, coder, LIBBSC_FEATURE_FASTMODE);
+            int bres = bsc_compress(src + chunk_off, chunk_out.data() + single_hdr_prefix, static_cast<int>(c_len), lzp_h, lzp_m, LIBBSC_BLOCKSORTER_BWT, coder, LIBBSC_FEATURE_FASTMODE);
             if (bres > 0 && static_cast<size_t>(bres) < c_len) {
                 out_sz = static_cast<size_t>(bres);
+                chunk_out.resize(single_hdr_prefix + out_sz);
                 prop_byte = 0xFE;
                 ok = true;
+            } else {
+                ByteVec().swap(chunk_out);
             }
         }
 
         struct Lzma2ProgressCb {
             ICompressProgress vt;
             uint64_t last_in;
+            uint64_t last_out;
+            uint64_t reported_comp;
+            uint64_t min_step;
             double scale;
-            static SRes OnProgress(const ICompressProgress* p, UInt64 inSize, UInt64 /*outSize*/) {
+            static SRes OnProgress(const ICompressProgress* p, UInt64 inSize, UInt64 outSize) {
                 Lzma2ProgressCb* self = reinterpret_cast<Lzma2ProgressCb*>(const_cast<ICompressProgress*>(p));
                 if (inSize > self->last_in) {
                     uint64_t delta = inSize - self->last_in;
-                    if (delta >= 2ULL * 1024 * 1024) {
+                    if (delta >= self->min_step) {
                         self->last_in = inSize;
-                        emit_chunk_progress(static_cast<size_t>(delta), self->scale);
+                        uint64_t out_delta = 0;
+                        if (outSize != static_cast<UInt64>(-1) && outSize > self->last_out) {
+                            out_delta = outSize - self->last_out;
+                            self->last_out = outSize;
+                            self->reported_comp += out_delta;
+                        }
+                        emit_chunk_progress(static_cast<size_t>(delta), self->scale, static_cast<size_t>(out_delta));
                     }
                 }
                 return SZ_OK;
             }
         };
-        Lzma2ProgressCb lz_prog{{&Lzma2ProgressCb::OnProgress}, 0, prog_scale};
+        uint64_t prog_step = std::max<uint64_t>(2ULL * 1024 * 1024, static_cast<uint64_t>(c_len) / 20ULL);
+        Lzma2ProgressCb lz_prog{{&Lzma2ProgressCb::OnProgress}, 0, 0, 0, prog_step, prog_scale};
 
         struct VecSeqOutStream {
             ISeqOutStream vt;
@@ -1047,15 +1155,15 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
             if (enc) {
                 CLzma2EncProps props;
                 Lzma2EncProps_Init(&props);
-                props.lzmaProps.level = incomp_chunk ? 1 : level;
+                props.lzmaProps.level = level;
                 props.lzmaProps.lc = best_lc;
                 props.lzmaProps.lp = best_lp;
                 props.lzmaProps.pb = best_pb;
-                props.lzmaProps.dictSize = incomp_chunk ? (1024U * 1024U) : std::min<uint32_t>((uint32_t)dict_mb * 1024U * 1024U, std::max<uint32_t>(65536U, (uint32_t)c_len));
-                props.lzmaProps.fb = incomp_chunk ? 16 : fb;
-                props.lzmaProps.btMode = incomp_chunk ? 0 : 1;
+                props.lzmaProps.dictSize = std::min<uint32_t>((uint32_t)dict_mb * 1024U * 1024U, std::max<uint32_t>(65536U, (uint32_t)c_len));
+                props.lzmaProps.fb = fb;
+                props.lzmaProps.btMode = 1;
                 props.lzmaProps.numHashBytes = 4;
-                props.lzmaProps.mc = incomp_chunk ? 8 : mc;
+                props.lzmaProps.mc = mc;
                 props.lzmaProps.writeEndMark = 0;
                 props.lzmaProps.numThreads = inner_threads;
                 props.blockSize = LZMA2_ENC_PROPS_BLOCK_SIZE_SOLID;
@@ -1064,13 +1172,13 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                 if (Lzma2Enc_SetProps(enc, &props) == SZ_OK) {
                     Lzma2Enc_SetDataSize(enc, (UInt64)c_len);
                     prop_byte = Lzma2Enc_WriteProperties(enc);
-                    VecSeqOutStream vstream{{&VecSeqOutStream::Write}, {}, c_len, false};
-                    vstream.buf.reserve(std::min<size_t>(c_len / 8 + 4096, 4ULL * 1024 * 1024));
+                    VecSeqOutStream vstream{{&VecSeqOutStream::Write}, {}, single_hdr_prefix + c_len, false};
+                    vstream.buf.reserve(single_hdr_prefix + std::min<size_t>(c_len / 8 + 4096, 4ULL * 1024 * 1024));
+                    if (single_hdr_prefix > 0) vstream.buf.resize(single_hdr_prefix, 0);
                     SRes res = Lzma2Enc_Encode2(enc, &vstream.vt, NULL, NULL, NULL, src + chunk_off, c_len, &lz_prog.vt);
-                    if (res == SZ_OK && !vstream.overflowed && vstream.buf.size() < c_len) {
-                        out_sz = vstream.buf.size();
-                        chunk_out.reset(new uint8_t[out_sz]);
-                        if (out_sz > 0) std::memcpy(chunk_out.get(), vstream.buf.data(), out_sz);
+                    if (res == SZ_OK && !vstream.overflowed && vstream.buf.size() < single_hdr_prefix + c_len) {
+                        out_sz = vstream.buf.size() - single_hdr_prefix;
+                        chunk_out = std::move(vstream.buf);
                         ok = true;
                     }
                 }
@@ -1078,28 +1186,39 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
             }
         }
         if (ok) {
-            if (use_bsc_chunk && out_sz < out_cap * 3 / 4) {
-                std::unique_ptr<uint8_t[]> shrunk(new uint8_t[out_sz]);
-                std::memcpy(shrunk.get(), chunk_out.get(), out_sz);
-                chunk_out = std::move(shrunk);
-            }
-            comp_chunks[i].size = out_sz;
+            comp_sizes[i] = out_sz;
             prop_bytes[i] = prop_byte;
+            comp_chunks[i] = std::move(chunk_out);
         } else {
-            chunk_out.reset(new uint8_t[c_len]);
-            std::memcpy(chunk_out.get(), src + chunk_off, c_len);
-            comp_chunks[i].size = c_len;
+            comp_sizes[i] = c_len;
             prop_bytes[i] = 0xFF;
+            ByteVec().swap(comp_chunks[i]);
         }
-        comp_chunks[i].ptr = std::move(chunk_out);
-        if (c_len > lz_prog.last_in) {
-            emit_chunk_progress(static_cast<size_t>(c_len - lz_prog.last_in), prog_scale);
-        }
+        size_t rem_in = (c_len > lz_prog.last_in) ? (c_len - static_cast<size_t>(lz_prog.last_in)) : 0;
+        size_t final_c = comp_sizes[i];
+        size_t rem_comp = (final_c > lz_prog.reported_comp) ? (final_c - static_cast<size_t>(lz_prog.reported_comp)) : 0;
+        emit_chunk_progress(rem_in, prog_scale, rem_comp);
     });
+
+    if (num_chunks == 1 && prop_bytes[0] != 0xFF) {
+        ByteVec container = std::move(comp_chunks[0]);
+        uint8_t* ptr = container.data();
+        std::memcpy(ptr, "PLZ2", 4);
+        uint64_t orig_size = static_cast<uint64_t>(len);
+        std::memcpy(ptr + 4, &orig_size, 8);
+        uint32_t n_u32 = 1U;
+        std::memcpy(ptr + 12, &n_u32, 4);
+        uint32_t r_l = static_cast<uint32_t>(chunk_sizes[0]);
+        uint32_t c_l = static_cast<uint32_t>(comp_sizes[0]);
+        std::memcpy(ptr + 16, &r_l, 4);
+        std::memcpy(ptr + 20, &c_l, 4);
+        ptr[24] = prop_bytes[0];
+        return container;
+    }
 
     size_t total_header_size = 16 + (size_t)num_chunks * 9;
     size_t total_payload_size = 0;
-    for (int i = 0; i < num_chunks; ++i) total_payload_size += comp_chunks[i].size;
+    for (int i = 0; i < num_chunks; ++i) total_payload_size += comp_sizes[i];
 
     ByteVec container(total_header_size + total_payload_size);
     uint8_t* ptr = container.data();
@@ -1110,14 +1229,19 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
     std::memcpy(ptr, &n_u32, 4); ptr += 4;
     for (int i = 0; i < num_chunks; ++i) {
         uint32_t r_l = (uint32_t)chunk_sizes[i];
-        uint32_t c_l = (uint32_t)comp_chunks[i].size;
+        uint32_t c_l = (uint32_t)comp_sizes[i];
         std::memcpy(ptr, &r_l, 4); ptr += 4;
         std::memcpy(ptr, &c_l, 4); ptr += 4;
         *ptr++ = prop_bytes[i];
     }
     for (int i = 0; i < num_chunks; ++i) {
-        std::memcpy(ptr, comp_chunks[i].ptr.get(), comp_chunks[i].size);
-        ptr += comp_chunks[i].size;
+        if (prop_bytes[i] == 0xFF) {
+            if (comp_sizes[i] > 0) std::memcpy(ptr, src + chunk_offsets[i], comp_sizes[i]);
+        } else {
+            if (comp_sizes[i] > 0) std::memcpy(ptr, comp_chunks[i].data() + single_hdr_prefix, comp_sizes[i]);
+            ByteVec().swap(comp_chunks[i]);
+        }
+        ptr += comp_sizes[i];
     }
     return container;
 }
@@ -1144,13 +1268,16 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
         cur_off += chunk_sizes[i];
     }
 
-    std::vector<ChunkBuf> comp_chunks(num_chunks);
+    std::vector<ByteVec> comp_chunks(num_chunks);
+    std::vector<size_t> comp_sizes(num_chunks, 0);
     std::vector<uint8_t> prop_bytes(num_chunks, 0xFF);
+    const size_t single_hdr_prefix = (num_chunks == 1) ? 25ULL : 0ULL;
+    const uint64_t est_media_worker = (ultra ? (8ULL << 20) : (4ULL << 20)) * 8ULL + (16ULL << 20);
 
-    SharedChunkPool::instance().parallel_for(num_chunks, std::min(num_chunks, global_thread_limit()), 1, [&](int i) {
+    SharedChunkPool::instance().parallel_for(num_chunks, std::min(num_chunks, global_thread_limit()), 1, est_media_worker, [&](int i) {
         size_t chunk_off = chunk_offsets[i];
         size_t c_len = chunk_sizes[i];
-        std::unique_ptr<uint8_t[]> chunk_out;
+        ByteVec chunk_out;
         size_t out_sz = 0;
         bool ok = false;
         uint8_t prop_byte = 0xFF;
@@ -1158,20 +1285,30 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
         struct Lzma2MediaProgCb {
             ICompressProgress vt;
             uint64_t last_in;
+            uint64_t last_out;
+            uint64_t reported_comp;
+            uint64_t min_step;
             double scale;
-            static SRes OnProgress(const ICompressProgress* p, UInt64 inSize, UInt64 /*outSize*/) {
+            static SRes OnProgress(const ICompressProgress* p, UInt64 inSize, UInt64 outSize) {
                 Lzma2MediaProgCb* self = reinterpret_cast<Lzma2MediaProgCb*>(const_cast<ICompressProgress*>(p));
                 if (inSize > self->last_in) {
                     uint64_t delta = inSize - self->last_in;
-                    if (delta >= 2ULL * 1024 * 1024) {
+                    if (delta >= self->min_step) {
                         self->last_in = inSize;
-                        emit_chunk_progress(static_cast<size_t>(delta), self->scale);
+                        uint64_t out_delta = 0;
+                        if (outSize != static_cast<UInt64>(-1) && outSize > self->last_out) {
+                            out_delta = outSize - self->last_out;
+                            self->last_out = outSize;
+                            self->reported_comp += out_delta;
+                        }
+                        emit_chunk_progress(static_cast<size_t>(delta), self->scale, static_cast<size_t>(out_delta));
                     }
                 }
                 return SZ_OK;
             }
         };
-        Lzma2MediaProgCb lz_prog{{&Lzma2MediaProgCb::OnProgress}, 0, prog_scale};
+        uint64_t mprog_step = std::max<uint64_t>(2ULL * 1024 * 1024, static_cast<uint64_t>(c_len) / 20ULL);
+        Lzma2MediaProgCb lz_prog{{&Lzma2MediaProgCb::OnProgress}, 0, 0, 0, mprog_step, prog_scale};
 
         bool incomp_media = false;
         if (c_len >= 2ULL * 1024 * 1024) {
@@ -1242,36 +1379,52 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
             if (Lzma2Enc_SetProps(enc, &props) == SZ_OK) {
                 Lzma2Enc_SetDataSize(enc, static_cast<UInt64>(c_len));
                 prop_byte = Lzma2Enc_WriteProperties(enc);
-                MediaVecOut vstream{{&MediaVecOut::Write}, {}, c_len, false};
-                vstream.buf.reserve(std::min<size_t>(c_len / 8 + 4096, 2ULL * 1024 * 1024));
+                MediaVecOut vstream{{&MediaVecOut::Write}, {}, single_hdr_prefix + c_len, false};
+                vstream.buf.reserve(single_hdr_prefix + std::min<size_t>(c_len / 8 + 4096, 2ULL * 1024 * 1024));
+                if (single_hdr_prefix > 0) vstream.buf.resize(single_hdr_prefix, 0);
                 SRes res = Lzma2Enc_Encode2(enc, &vstream.vt, NULL, NULL, NULL, src + chunk_off, c_len, &lz_prog.vt);
-                if (res == SZ_OK && !vstream.overflowed && vstream.buf.size() < c_len) {
-                    out_sz = vstream.buf.size();
-                    chunk_out.reset(new uint8_t[out_sz]);
-                    if (out_sz > 0) std::memcpy(chunk_out.get(), vstream.buf.data(), out_sz);
+                if (res == SZ_OK && !vstream.overflowed && vstream.buf.size() < single_hdr_prefix + c_len) {
+                    out_sz = vstream.buf.size() - single_hdr_prefix;
+                    chunk_out = std::move(vstream.buf);
                     ok = true;
                 }
             }
             Lzma2Enc_Destroy(enc);
         }
         if (ok) {
-            comp_chunks[i].size = out_sz;
+            comp_sizes[i] = out_sz;
             prop_bytes[i] = prop_byte;
+            comp_chunks[i] = std::move(chunk_out);
         } else {
-            chunk_out.reset(new uint8_t[c_len]);
-            std::memcpy(chunk_out.get(), src + chunk_off, c_len);
-            comp_chunks[i].size = c_len;
+            comp_sizes[i] = c_len;
             prop_bytes[i] = 0xFF;
+            ByteVec().swap(comp_chunks[i]);
         }
-        comp_chunks[i].ptr = std::move(chunk_out);
-        if (c_len > lz_prog.last_in) {
-            emit_chunk_progress(static_cast<size_t>(c_len - lz_prog.last_in), prog_scale);
-        }
+        size_t rem_in = (c_len > lz_prog.last_in) ? (c_len - static_cast<size_t>(lz_prog.last_in)) : 0;
+        size_t final_c = comp_sizes[i];
+        size_t rem_comp = (final_c > lz_prog.reported_comp) ? (final_c - static_cast<size_t>(lz_prog.reported_comp)) : 0;
+        emit_chunk_progress(rem_in, prog_scale, rem_comp);
     });
+
+    if (num_chunks == 1 && prop_bytes[0] != 0xFF) {
+        ByteVec container = std::move(comp_chunks[0]);
+        uint8_t* ptr = container.data();
+        std::memcpy(ptr, "PLZ2", 4);
+        uint64_t orig_size = static_cast<uint64_t>(len);
+        std::memcpy(ptr + 4, &orig_size, 8);
+        uint32_t n_u32 = 1U;
+        std::memcpy(ptr + 12, &n_u32, 4);
+        uint32_t r_l = static_cast<uint32_t>(chunk_sizes[0]);
+        uint32_t c_l = static_cast<uint32_t>(comp_sizes[0]);
+        std::memcpy(ptr + 16, &r_l, 4);
+        std::memcpy(ptr + 20, &c_l, 4);
+        ptr[24] = prop_bytes[0];
+        return container;
+    }
 
     size_t total_header_size = 16 + static_cast<size_t>(num_chunks) * 9;
     size_t total_payload_size = 0;
-    for (int i = 0; i < num_chunks; ++i) total_payload_size += comp_chunks[i].size;
+    for (int i = 0; i < num_chunks; ++i) total_payload_size += comp_sizes[i];
 
     ByteVec container(total_header_size + total_payload_size);
     uint8_t* ptr = container.data();
@@ -1282,14 +1435,19 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
     std::memcpy(ptr, &n_u32, 4); ptr += 4;
     for (int i = 0; i < num_chunks; ++i) {
         uint32_t r_l = static_cast<uint32_t>(chunk_sizes[i]);
-        uint32_t c_l = static_cast<uint32_t>(comp_chunks[i].size);
+        uint32_t c_l = static_cast<uint32_t>(comp_sizes[i]);
         std::memcpy(ptr, &r_l, 4); ptr += 4;
         std::memcpy(ptr, &c_l, 4); ptr += 4;
         *ptr++ = prop_bytes[i];
     }
     for (int i = 0; i < num_chunks; ++i) {
-        std::memcpy(ptr, comp_chunks[i].ptr.get(), comp_chunks[i].size);
-        ptr += comp_chunks[i].size;
+        if (prop_bytes[i] == 0xFF) {
+            if (comp_sizes[i] > 0) std::memcpy(ptr, src + chunk_offsets[i], comp_sizes[i]);
+        } else {
+            if (comp_sizes[i] > 0) std::memcpy(ptr, comp_chunks[i].data() + single_hdr_prefix, comp_sizes[i]);
+            ByteVec().swap(comp_chunks[i]);
+        }
+        ptr += comp_sizes[i];
     }
     return container;
 }
@@ -1333,20 +1491,19 @@ inline ByteVec lzma2_parallel_decompress(const uint8_t* src, size_t len) {
     ByteVec out(orig_size);
     std::atomic<bool> failed{false};
     int d_threads = decode_thread_limit();
-    #pragma omp parallel for num_threads(d_threads) schedule(dynamic, 1)
-    for (int oi = 0; oi < (int)num_chunks; ++oi) {
+    SharedChunkPool::instance().parallel_for(static_cast<int>(num_chunks), d_threads, 1, 0ULL, [&](int oi) {
         int i = order[oi];
-        if (failed.load(std::memory_order_relaxed)) continue;
+        if (failed.load(std::memory_order_relaxed)) return;
         uint8_t* dst = out.data() + raw_offsets[i];
         const uint8_t* c_src = payload_ptr + payload_offsets[i];
         size_t c_len = comp_lens[i];
         size_t r_len = raw_lens[i];
         if (props[i] == 0xFF) {
-            if (c_len != r_len) { failed = true; continue; }
+            if (c_len != r_len) { failed = true; return; }
             std::memcpy(dst, c_src, r_len);
         } else if (props[i] == 0xFE) {
             bsc_init_once();
-            int bfeat = (num_chunks == 1 && !omp_in_parallel() && d_threads > 1)
+            int bfeat = (num_chunks == 1 && !omp_in_parallel() && g_tl_pool_depth == 0 && d_threads > 1)
                 ? (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING)
                 : LIBBSC_FEATURE_FASTMODE;
             if (bsc_decompress(c_src, static_cast<int>(c_len), dst, static_cast<int>(r_len), bfeat) != LIBBSC_NO_ERROR) {
@@ -1359,7 +1516,7 @@ inline ByteVec lzma2_parallel_decompress(const uint8_t* src, size_t len) {
             SRes res = Lzma2Decode(dst, &dest_len, c_src, &src_len_lz, props[i], LZMA_FINISH_END, &status, &g_Alloc);
             if (res != SZ_OK || dest_len != r_len) failed = true;
         }
-    }
+    });
     if (failed) throw std::runtime_error("LZMA2 parallel decompression failed");
     return out;
 }
@@ -1483,7 +1640,7 @@ inline ByteVec ppmd_parallel_compress(const uint8_t* src, size_t len, int order 
             comp_chunks[i].size = c_len;
         }
         comp_chunks[i].ptr = std::move(out_buf);
-        emit_chunk_progress(c_len, prog_scale);
+        emit_chunk_progress(c_len, prog_scale, comp_chunks[i].size);
     }
 
     size_t hdr_sz = 21 + static_cast<size_t>(num_chunks) * 8;
@@ -1507,6 +1664,7 @@ inline ByteVec ppmd_parallel_compress(const uint8_t* src, size_t len, int order 
     for (int i = 0; i < num_chunks; ++i) {
         std::memcpy(ptr, comp_chunks[i].ptr.get(), comp_chunks[i].size);
         ptr += comp_chunks[i].size;
+        comp_chunks[i].ptr.reset();
     }
     return container;
 }
@@ -1544,9 +1702,9 @@ inline ByteVec ppmd_parallel_decompress(const uint8_t* src, size_t len) {
 
     ByteVec out(orig_size);
     std::atomic<bool> failed{false};
-    #pragma omp parallel for num_threads(decode_thread_limit()) schedule(dynamic, 1)
-    for (int i = 0; i < static_cast<int>(num_chunks); ++i) {
-        if (failed.load(std::memory_order_relaxed)) continue;
+    int d_threads = decode_thread_limit();
+    SharedChunkPool::instance().parallel_for(static_cast<int>(num_chunks), d_threads, 1, 0ULL, [&](int i) {
+        if (failed.load(std::memory_order_relaxed)) return;
         uint8_t* dst = out.data() + raw_offs[i];
         const uint8_t* c_src = pay_ptr + pay_offs[i];
         size_t c_len = comp_lens[i];
@@ -1558,7 +1716,7 @@ inline ByteVec ppmd_parallel_decompress(const uint8_t* src, size_t len) {
             Ppmd7_Construct(&ppmd);
             if (!Ppmd7_Alloc(&ppmd, mem_bytes, &g_Alloc)) {
                 failed = true;
-                continue;
+                return;
             }
             Ppmd7_Init(&ppmd, static_cast<unsigned>(order));
             PpmdMemIn min_s;
@@ -1570,7 +1728,7 @@ inline ByteVec ppmd_parallel_decompress(const uint8_t* src, size_t len) {
             if (!Ppmd7z_RangeDec_Init(&ppmd.rc.dec)) {
                 Ppmd7_Free(&ppmd, &g_Alloc);
                 failed = true;
-                continue;
+                return;
             }
             for (size_t j = 0; j < r_len; ++j) {
                 int sym = Ppmd7z_DecodeSymbol(&ppmd);
@@ -1582,7 +1740,7 @@ inline ByteVec ppmd_parallel_decompress(const uint8_t* src, size_t len) {
             }
             Ppmd7_Free(&ppmd, &g_Alloc);
         }
-    }
+    });
     if (failed) throw std::runtime_error("PPMD parallel decompression failed");
     return out;
 }
@@ -2105,36 +2263,40 @@ inline ByteVec exec_x86_compress(const uint8_t* src, size_t len, int dict_mb = 4
     enc.src = src;
     enc.srcLim = src + len;
 
-    size_t buf_main_size = len + 64;
-    size_t buf_call_size = len + 64;
-    size_t buf_jump_size = len + 64;
-    size_t buf_rc_size   = len / 2 + 1024;
+    ByteVec buf_main(len + 64);
+    ByteVec buf_call(len / 4 + 4096);
+    ByteVec buf_jump(len / 4 + 4096);
+    ByteVec buf_rc(len / 8 + 4096);
 
-    std::unique_ptr<Byte[]> buf_main(new Byte[buf_main_size]);
-    std::unique_ptr<Byte[]> buf_call(new Byte[buf_call_size]);
-    std::unique_ptr<Byte[]> buf_jump(new Byte[buf_jump_size]);
-    std::unique_ptr<Byte[]> buf_rc(new Byte[buf_rc_size]);
-
-    enc.bufs[BCJ2_STREAM_MAIN] = buf_main.get();
-    enc.lims[BCJ2_STREAM_MAIN] = buf_main.get() + buf_main_size;
-    enc.bufs[BCJ2_STREAM_CALL] = buf_call.get();
-    enc.lims[BCJ2_STREAM_CALL] = buf_call.get() + buf_call_size;
-    enc.bufs[BCJ2_STREAM_JUMP] = buf_jump.get();
-    enc.lims[BCJ2_STREAM_JUMP] = buf_jump.get() + buf_jump_size;
-    enc.bufs[BCJ2_STREAM_RC]   = buf_rc.get();
-    enc.lims[BCJ2_STREAM_RC]   = buf_rc.get() + buf_rc_size;
+    ByteVec* bufs[4] = { &buf_main, &buf_call, &buf_jump, &buf_rc };
+    for (int s = 0; s < 4; ++s) {
+        enc.bufs[s] = bufs[s]->data();
+        enc.lims[s] = bufs[s]->data() + bufs[s]->size();
+    }
 
     enc.finishMode = BCJ2_ENC_FINISH_MODE_END_STREAM;
-    Bcj2Enc_Encode(&enc);
+    for (;;) {
+        Bcj2Enc_Encode(&enc);
+        if (enc.state < 4) {
+            int s = static_cast<int>(enc.state);
+            size_t used = static_cast<size_t>(enc.bufs[s] - bufs[s]->data());
+            size_t new_cap = std::max(bufs[s]->size() * 2ULL, used + 65536ULL);
+            bufs[s]->resize(new_cap);
+            enc.bufs[s] = bufs[s]->data() + used;
+            enc.lims[s] = bufs[s]->data() + new_cap;
+            continue;
+        }
+        break;
+    }
     if (enc.state != BCJ2_ENC_STATE_FINISHED) {
         return lzma_parallel_compress(src, len, dict_mb, fb, mc, 0, 3, 0, 2, 5, prog_scale);
     }
     if (release_src) ByteVec().swap(*release_src);
 
-    size_t out_main_len = (size_t)(enc.bufs[BCJ2_STREAM_MAIN] - buf_main.get());
-    size_t out_call_len = (size_t)(enc.bufs[BCJ2_STREAM_CALL] - buf_call.get());
-    size_t out_jump_len = (size_t)(enc.bufs[BCJ2_STREAM_JUMP] - buf_jump.get());
-    size_t out_rc_len   = (size_t)(enc.bufs[BCJ2_STREAM_RC]   - buf_rc.get());
+    size_t out_main_len = (size_t)(enc.bufs[BCJ2_STREAM_MAIN] - buf_main.data());
+    size_t out_call_len = (size_t)(enc.bufs[BCJ2_STREAM_CALL] - buf_call.data());
+    size_t out_jump_len = (size_t)(enc.bufs[BCJ2_STREAM_JUMP] - buf_jump.data());
+    size_t out_rc_len   = (size_t)(enc.bufs[BCJ2_STREAM_RC]   - buf_rc.data());
 
     double main_scale = (out_main_len > 0)
         ? (prog_scale * static_cast<double>(len) / static_cast<double>(out_main_len))
@@ -2146,36 +2308,36 @@ inline ByteVec exec_x86_compress(const uint8_t* src, size_t len, int dict_mb = 4
         std::thread aux_thr([&]() {
             try {
                 SuppressProgress sp;
-                c_call = bsc_parallel_compress(buf_call.get(), out_call_len, 3, 0, 0, 1);
-                buf_call.reset();
-                c_jump = bsc_parallel_compress(buf_jump.get(), out_jump_len, 3, 0, 0, 1);
-                buf_jump.reset();
-                c_rc   = bsc_parallel_compress(buf_rc.get(), out_rc_len, 3, 0, 0, 1);
-                buf_rc.reset();
+                c_call = bsc_parallel_compress(buf_call.data(), out_call_len, 3, 0, 0, 1);
+                ByteVec().swap(buf_call);
+                c_jump = bsc_parallel_compress(buf_jump.data(), out_jump_len, 3, 0, 0, 1);
+                ByteVec().swap(buf_jump);
+                c_rc   = bsc_parallel_compress(buf_rc.data(), out_rc_len, 3, 0, 0, 1);
+                ByteVec().swap(buf_rc);
             } catch (...) {
                 aux_err = std::current_exception();
             }
         });
         c_main = g_fast_mode
-            ? lzma_parallel_compress(buf_main.get(), out_main_len, 8, 64, 16, (out_main_len > 2 * 1024 * 1024 ? 4 : 2), 3, 0, 2, 5, main_scale)
-            : lrm_lzma2_compress(buf_main.get(), out_main_len, 48, 64, 24, 3, 0, 2, 6, main_scale);
-        buf_main.reset();
+            ? lzma_parallel_compress(buf_main.data(), out_main_len, 8, 64, 16, (out_main_len > 2 * 1024 * 1024 ? 4 : 2), 3, 0, 2, 5, main_scale)
+            : lrm_lzma2_compress(buf_main.data(), out_main_len, 48, 64, 24, 3, 0, 2, 6, main_scale, &buf_main);
+        ByteVec().swap(buf_main);
         aux_thr.join();
         if (aux_err) std::rethrow_exception(aux_err);
     } else {
         {
             SuppressProgress sp;
-            c_call = bsc_parallel_compress(buf_call.get(), out_call_len, 3, 0, 0, 1);
-            buf_call.reset();
-            c_jump = bsc_parallel_compress(buf_jump.get(), out_jump_len, 3, 0, 0, 1);
-            buf_jump.reset();
-            c_rc   = bsc_parallel_compress(buf_rc.get(), out_rc_len, 3, 0, 0, 1);
-            buf_rc.reset();
+            c_call = bsc_parallel_compress(buf_call.data(), out_call_len, 3, 0, 0, 1);
+            ByteVec().swap(buf_call);
+            c_jump = bsc_parallel_compress(buf_jump.data(), out_jump_len, 3, 0, 0, 1);
+            ByteVec().swap(buf_jump);
+            c_rc   = bsc_parallel_compress(buf_rc.data(), out_rc_len, 3, 0, 0, 1);
+            ByteVec().swap(buf_rc);
         }
         c_main = g_fast_mode
-            ? lzma_parallel_compress(buf_main.get(), out_main_len, 8, 64, 16, (out_main_len > 2 * 1024 * 1024 ? 4 : 2), 3, 0, 2, 5, main_scale)
-            : lrm_lzma2_compress(buf_main.get(), out_main_len, 48, 64, 24, 3, 0, 2, 6, main_scale);
-        buf_main.reset();
+            ? lzma_parallel_compress(buf_main.data(), out_main_len, 8, 64, 16, (out_main_len > 2 * 1024 * 1024 ? 4 : 2), 3, 0, 2, 5, main_scale)
+            : lrm_lzma2_compress(buf_main.data(), out_main_len, 48, 64, 24, 3, 0, 2, 6, main_scale, &buf_main);
+        ByteVec().swap(buf_main);
     }
 
     size_t header_size = 4 + 8 + 16;
@@ -2191,9 +2353,13 @@ inline ByteVec exec_x86_compress(const uint8_t* src, size_t len, int dict_mb = 4
     std::memcpy(ptr, szs, 16); ptr += 16;
 
     std::memcpy(ptr, c_main.data(), c_main.size()); ptr += c_main.size();
+    ByteVec().swap(c_main);
     std::memcpy(ptr, c_call.data(), c_call.size()); ptr += c_call.size();
+    ByteVec().swap(c_call);
     std::memcpy(ptr, c_jump.data(), c_jump.size()); ptr += c_jump.size();
+    ByteVec().swap(c_jump);
     std::memcpy(ptr, c_rc.data(), c_rc.size()); ptr += c_rc.size();
+    ByteVec().swap(c_rc);
 
     return container;
 }

@@ -274,13 +274,14 @@ class PrismStudioAPI:
             win = self._window
             if win is None:
                 continue
+            has_done = any(ev == "task_done" for ev, _ in batch)
             for ev, pl in batch:
                 try:
                     data_json = json.dumps(pl)
                     win.evaluate_js(f"window.__prismEvent && window.__prismEvent({json.dumps(ev)}, {data_json});")
                 except Exception:
                     pass
-            if prog is not None:
+            if prog is not None and not has_done:
                 ev, pl = prog
                 try:
                     data_json = json.dumps(pl)
@@ -295,6 +296,8 @@ class PrismStudioAPI:
             if event == "task_progress":
                 self._emit_latest_progress = (event, payload)
             else:
+                if event == "task_done":
+                    self._emit_latest_progress = None
                 if len(self._emit_queue) >= 200:
                     self._emit_queue.pop(0)
                 self._emit_queue.append((event, payload))
@@ -833,14 +836,14 @@ class PrismStudioAPI:
                     total += res[0]
         return total
 
-    def _run_prism_async(self, task_name: str, cmd: list[str], on_done=None, orig_bytes: int = 0, output_path: str = "", level: int = 5):
+    def _run_prism_async(self, task_name: str, cmd: list[str], on_done=None, orig_bytes: int = 0, output_path: str = "", level: int = 5, archive_bytes: int = 0):
         if self._is_busy:
             return {"ok": False, "error": "Another operation is already running"}
         self._is_busy = True
         self._cancel_requested = False
         threading.Thread(
             target=self._run_prism_proc,
-            args=(task_name, cmd, on_done, orig_bytes, output_path, level),
+            args=(task_name, cmd, on_done, orig_bytes, output_path, level, True, None, 0, 1.0, archive_bytes),
             daemon=True,
         ).start()
         return {"ok": True}
@@ -857,9 +860,14 @@ class PrismStudioAPI:
         start_time: Optional[float] = None,
         pct_offset: int = 0,
         pct_scale: float = 1.0,
+        archive_bytes: int = 0,
     ):
         t0 = start_time if start_time is not None else time.perf_counter()
-        state = {"pct": 5, "msg": task_name, "done_bytes": 0, "total_bytes": orig_bytes, "has_real_bytes": False}
+        state = {
+            "pct": 5, "msg": task_name, "phase": "",
+            "done_bytes": 0, "total_bytes": orig_bytes, "comp_bytes": 0,
+            "has_real_bytes": False, "phase_t0": t0,
+        }
         speed_samples: list[tuple[float, int]] = []
         stop_hb = threading.Event()
 
@@ -882,15 +890,22 @@ class PrismStudioAPI:
                 if dt_w >= 0.25 and processed >= old_b:
                     speed_bps = (processed - old_b) / dt_w
             if speed_bps <= 0.0 and processed > 0:
-                speed_bps = processed / elapsed
+                phase_el = max(0.01, now - state["phase_t0"])
+                speed_bps = processed / phase_el
 
             eta_sec = ((total - processed) / speed_bps) if (speed_bps > 0 and total > processed) else 0.0
-            out_bytes = 0
+            disk_out_bytes = 0
             if output_path and os.path.isfile(output_path):
                 try:
-                    out_bytes = os.path.getsize(output_path)
+                    disk_out_bytes = os.path.getsize(output_path)
                 except OSError:
                     pass
+            out_bytes = max(disk_out_bytes, int(state.get("comp_bytes") or 0))
+            if task_name == "extract" and out_bytes == 0 and processed > 0:
+                out_bytes = processed
+                ratio_pct = round(max(0.01, archive_bytes / total * 100.0), 2) if (archive_bytes > 0 and total > 0) else 100.0
+            else:
+                ratio_pct = round(max(0.01, out_bytes / processed * 100.0), 2) if (processed > 0 and out_bytes > 0) else 0.0
             self._emit("task_progress", {
                 "task": task_name,
                 "pct": pct,
@@ -899,6 +914,7 @@ class PrismStudioAPI:
                 "orig_bytes": total,
                 "processed_bytes": processed,
                 "out_bytes": out_bytes,
+                "ratio_pct": ratio_pct,
                 "speed_bps": speed_bps,
                 "eta_sec": round(eta_sec, 1),
                 "level": level,
@@ -915,26 +931,39 @@ class PrismStudioAPI:
             hb.start()
             self._running_proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW
+                text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=_NO_WINDOW
             )
             lines = []
             for line in self._running_proc.stdout:
                 s = line.strip()
                 if s.startswith("[PROGRESS]"):
-                    m = re.match(r"\[PROGRESS\]\s+(\d+)\s+(.*?)(?:\s+(\d+)\s+(\d+))?$", s)
+                    m = re.match(r"\[PROGRESS\]\s+(\d+)\s+([^\d\s]+(?:\s+[^\d\s]+)*)(?:\s+(\d+)\s+(\d+)(?:\s+(\d+))?)?$", s)
+                    if not m:
+                        m = re.match(r"\[PROGRESS\]\s+(\d+)\s+(.*?)(?:\s+(\d+)\s+(\d+)(?:\s+(\d+))?)?$", s)
                     if m:
+                        new_msg = (m.group(2) or task_name).strip()
                         state["pct"] = int(m.group(1))
-                        state["msg"] = (m.group(2) or task_name).strip()
+                        state["msg"] = new_msg
+                        if new_msg != state["phase"]:
+                            prev_phase = state["phase"]
+                            state["phase"] = new_msg
+                            state["phase_t0"] = time.perf_counter()
+                            speed_samples.clear()
+                            if new_msg in ("Preconditioning", "Compressing") and prev_phase in ("", "Scanning/Packing", "Packing", "Preconditioning"):
+                                state["done_bytes"] = 0
+                                state["has_real_bytes"] = False
                         if m.group(3) is not None and m.group(4) is not None:
                             now_s = time.perf_counter()
                             done_b = int(m.group(3))
                             tot_b = int(m.group(4))
+                            if m.group(5) is not None:
+                                state["comp_bytes"] = int(m.group(5))
                             state["done_bytes"] = done_b
                             if tot_b > 0:
                                 state["total_bytes"] = tot_b
                             state["has_real_bytes"] = True
                             speed_samples.append((now_s, done_b))
-                            while len(speed_samples) > 2 and (now_s - speed_samples[0][0]) > 3.0:
+                            while len(speed_samples) > 2 and (now_s - speed_samples[0][0]) > 4.0:
                                 speed_samples.pop(0)
                         emit_progress()
                 elif s:
@@ -946,8 +975,8 @@ class PrismStudioAPI:
             elapsed = max(0.01, round(time.perf_counter() - t0, 2))
             ok = (rc == 0) and not self._cancel_requested
             extra = on_done() if (ok and on_done) else {}
-            out_bytes = extra.get("archive_bytes", 0)
-            ratio_pct = (out_bytes / orig_bytes * 100.0) if (orig_bytes > 0 and out_bytes > 0) else 0.0
+            out_bytes = extra.get("out_bytes", extra.get("archive_bytes", 0))
+            ratio_pct = extra.get("ratio_pct") if extra.get("ratio_pct") is not None else ((out_bytes / orig_bytes * 100.0) if (orig_bytes > 0 and out_bytes > 0) else 0.0)
             savings_pct = (100.0 - ratio_pct) if ratio_pct > 0 else 0.0
             avg_speed_bps = (orig_bytes / elapsed) if (orig_bytes > 0 and elapsed > 0) else 0.0
             self._emit("task_done", {
@@ -1304,6 +1333,7 @@ class PrismStudioAPI:
                 if eff_threads <= 0:
                     eff_threads = default_cpu_threads(self._cpu_info["logical_threads"])
                 has_media_opt = image_mode != "off" or video_mode != "off" or audio_mode != "off"
+                actual_media_staged = False
                 if has_media_opt:
                     self._emit("log", {"line": f"Optimizing media (images={image_mode}, videos={video_mode}, audio={audio_mode})..."})
                     stage_dir = str(self._temp_view_dir / f"media_stage_{uuid.uuid4().hex[:6]}")
@@ -1321,10 +1351,10 @@ class PrismStudioAPI:
                             "eta_sec": st.get("eta_sec", 0),
                             "level": int(level),
                         })
-                    _, m_stat = media_opt.prepare_media_stage(
+                    staged_src, m_stat = media_opt.prepare_media_stage(
                         sources, stage_dir, image_mode=image_mode, video_mode=video_mode,
                         stats_cb=on_media_stats, cancel_check=lambda: self._cancel_requested,
-                        audio_mode=audio_mode, threads=eff_threads,
+                        audio_mode=audio_mode, threads=eff_threads, allow_skip_stage=True,
                     )
                     if self._cancel_requested or m_stat.get("cancelled"):
                         self._emit("task_done", {"task": "compress", "ok": False, "cancelled": True, "elapsed": round(time.perf_counter() - t_start, 2), "error": "Cancelled"})
@@ -1332,17 +1362,29 @@ class PrismStudioAPI:
                     if m_stat.get("converted_count", 0) > 0:
                         saved_mb = (m_stat["orig_bytes"] - m_stat["new_bytes"]) / 1048576.0
                         self._emit("log", {"line": f"Optimized {m_stat['converted_count']} media file(s), saved {saved_mb:.2f} MB before packing"})
-                    src = stage_dir
+                    if m_stat.get("skipped_stage"):
+                        src = staged_src
+                        if stage_dir and os.path.isdir(stage_dir):
+                            shutil.rmtree(stage_dir, ignore_errors=True)
+                        stage_dir = None
+                    else:
+                        src = staged_src
+                        actual_media_staged = True
                 elif len(sources) > 1:
                     stage = self._temp_view_dir / f"pack_{uuid.uuid4().hex[:6]}"
                     stage.mkdir(parents=True, exist_ok=True)
                     stage_dir = str(stage)
+                    def _stage_copy_file(sp: str, dp: str):
+                        try:
+                            os.link(sp, dp)
+                        except OSError:
+                            shutil.copy2(sp, dp)
                     for s in sources:
                         dst = stage / os.path.basename(s)
                         if os.path.isdir(s):
-                            shutil.copytree(s, dst)
+                            shutil.copytree(s, dst, copy_function=_stage_copy_file)
                         else:
-                            shutil.copy2(s, dst)
+                            _stage_copy_file(s, str(dst))
                     src = stage_dir
 
                 exe = prism.find_prism_exe()
@@ -1359,7 +1401,8 @@ class PrismStudioAPI:
                         self._emit("task_progress", {
                             "task": "compress", "pct": 98, "msg": "Verifying SHA-256...",
                             "elapsed": 0, "orig_bytes": orig_bytes, "processed_bytes": orig_bytes,
-                            "out_bytes": res["archive_bytes"], "speed_bps": 0, "eta_sec": 0, "level": int(level),
+                            "out_bytes": res["archive_bytes"], "ratio_pct": round(res["archive_bytes"] / orig_bytes * 100.0, 2) if orig_bytes > 0 else 0.0,
+                            "speed_bps": 0, "eta_sec": 0, "level": int(level),
                         })
                         vr = prism.verify_bench(output_archive, compute_sha256=True, threads=eff_threads)
                         res["verified"] = vr.get("ok", False)
@@ -1374,8 +1417,8 @@ class PrismStudioAPI:
                     level=int(level),
                     emit_start=False,
                     start_time=t_start,
-                    pct_offset=50 if has_media_opt else 0,
-                    pct_scale=0.48 if has_media_opt else 1.0,
+                    pct_offset=50 if actual_media_staged else 0,
+                    pct_scale=0.48 if actual_media_staged else 1.0,
                 )
             except Exception as e:
                 self._emit("task_done", {"task": "compress", "ok": False, "error": str(e), "elapsed": 0})
@@ -1429,6 +1472,13 @@ class PrismStudioAPI:
         else:
             cmd = [exe, "d", archive_path, target_dir, ow_flag]
 
+        arc_bytes = int(meta.get("archive_bytes") or 0)
+        if arc_bytes <= 0 and os.path.isfile(archive_path):
+            try:
+                arc_bytes = os.path.getsize(archive_path)
+            except OSError:
+                arc_bytes = 0
+
         def after_extract():
             mpath = os.path.join(target_dir, media_opt.MANIFEST_NAME)
             if os.path.isfile(mpath) or restore_images or restore_videos:
@@ -1454,9 +1504,10 @@ class PrismStudioAPI:
                 )
                 if r_res.get("restored", 0) > 0:
                     self._emit("log", {"line": f"Restored {r_res['restored']} media file(s) to original format"})
-            return {"out_dir": target_dir}
+            ext_ratio = round(max(0.01, arc_bytes / orig_bytes * 100.0), 2) if (arc_bytes > 0 and orig_bytes > 0) else 100.0
+            return {"out_dir": target_dir, "out_bytes": orig_bytes, "ratio_pct": ext_ratio}
 
-        return self._run_prism_async("extract", cmd, on_done=after_extract, orig_bytes=orig_bytes)
+        return self._run_prism_async("extract", cmd, on_done=after_extract, orig_bytes=orig_bytes, archive_bytes=arc_bytes)
 
     def start_media_reencode(
         self,
@@ -2029,34 +2080,57 @@ class PrismStudioAPI:
             self._active_proc = proc
             last_lines: list[str] = []
             max_pct = 55 if compare_lzma2 else 80
+            bm_state = {"done": 0, "tot": orig_bytes, "comp": 0, "phase": "", "phase_t0": t0}
             try:
                 assert proc.stdout is not None
                 for raw in proc.stdout:
                     if self._cancel_requested:
                         proc.terminate()
                         return {"ok": False, "cancelled": True, "error": "Cancelled"}
-                    line = raw.rstrip("\r\n")
-                    if line.startswith("[PROGRESS] "):
-                        parts = line.split(" ", 4)
-                        if len(parts) >= 3:
-                            try:
-                                p_val = int(parts[1])
-                                p_msg = parts[2]
-                                p_done = int(parts[3]) if len(parts) >= 4 else 0
-                                p_tot = int(parts[4]) if len(parts) >= 5 else orig_bytes
-                            except ValueError:
-                                p_val, p_msg, p_done, p_tot = 0, "Compressing", 0, orig_bytes
-                            el = round(time.perf_counter() - t0, 2)
-                            sp = (p_done / el) if el > 0 else 0.0
+                    line = raw.strip()
+                    if line.startswith("[PROGRESS]"):
+                        m = re.match(r"\[PROGRESS\]\s+(\d+)\s+([^\d\s]+(?:\s+[^\d\s]+)*)(?:\s+(\d+)\s+(\d+)(?:\s+(\d+))?)?$", line)
+                        if not m:
+                            m = re.match(r"\[PROGRESS\]\s+(\d+)\s+(.*?)(?:\s+(\d+)\s+(\d+)(?:\s+(\d+))?)?$", line)
+                        if m:
+                            p_val = int(m.group(1))
+                            p_msg = (m.group(2) or "Compressing").strip()
+                            now_b = time.perf_counter()
+                            if p_msg != bm_state["phase"]:
+                                prev_ph = bm_state["phase"]
+                                bm_state["phase"] = p_msg
+                                bm_state["phase_t0"] = now_b
+                                if p_msg in ("Preconditioning", "Compressing") and prev_ph in ("", "Scanning/Packing", "Packing", "Preconditioning"):
+                                    bm_state["done"] = 0
+                            if m.group(3) is not None and m.group(4) is not None:
+                                bm_state["done"] = int(m.group(3))
+                                if int(m.group(4)) > 0:
+                                    bm_state["tot"] = int(m.group(4))
+                                if m.group(5) is not None:
+                                    bm_state["comp"] = int(m.group(5))
+                            el = max(0.01, now_b - t0)
+                            ph_el = max(0.01, now_b - bm_state["phase_t0"])
+                            p_done = bm_state["done"]
+                            p_tot = bm_state["tot"] or orig_bytes
+                            sp = (p_done / ph_el) if p_done > 0 else 0.0
                             eta = ((p_tot - p_done) / sp) if (sp > 0 and p_tot > p_done) else 0.0
+                            disk_out = 0
+                            if os.path.isfile(tmp_prism):
+                                try:
+                                    disk_out = os.path.getsize(tmp_prism)
+                                except OSError:
+                                    pass
+                            p_out = max(disk_out, bm_state["comp"])
+                            p_rat = round(max(0.01, p_out / p_done * 100.0), 2) if (p_done > 0 and p_out > 0) else 0.0
                             self._emit("task_progress", {
                                 "task": "benchmark",
                                 "pct": min(max_pct, max(1, int(p_val * max_pct / 100))),
                                 "msg": f"PRISM {p_msg}...",
-                                "elapsed": el,
-                                "orig_bytes": p_tot or orig_bytes,
+                                "elapsed": round(el, 2),
+                                "orig_bytes": p_tot,
                                 "processed_bytes": p_done,
-                                "out_bytes": 0,
+                                "out_bytes": p_out,
+                                "ratio_pct": p_rat,
                                 "speed_bps": round(sp, 2),
                                 "eta_sec": round(eta, 2),
                                 "level": int(level),
@@ -2085,7 +2159,8 @@ class PrismStudioAPI:
                 "orig_bytes": orig_bytes,
                 "processed_bytes": orig_bytes,
                 "out_bytes": prism_bytes,
-                "speed_bps": 0,
+                "ratio_pct": round(max(0.01, prism_bytes / orig_bytes * 100.0), 2) if (orig_bytes > 0 and prism_bytes > 0) else 0.0,
+                "speed_bps": round(orig_bytes / enc_sec, 2) if enc_sec > 0 else 0,
                 "eta_sec": 0,
                 "level": int(level),
             })
@@ -2137,6 +2212,7 @@ class PrismStudioAPI:
                             "orig_bytes": orig_bytes,
                             "processed_bytes": lz_done,
                             "out_bytes": lzma2_bytes,
+                            "ratio_pct": round(max(0.01, lzma2_bytes / lz_done * 100.0), 2) if (lz_done > 0 and lzma2_bytes > 0) else 0.0,
                             "speed_bps": round(sp_lz, 2),
                             "eta_sec": round(eta_lz, 2),
                             "level": int(level),
@@ -2197,7 +2273,16 @@ class PrismStudioAPI:
                 res = self._run_custom_benchmark_sync(target_path, level=level, compare_lzma2=compare_lzma2, verify_sha256=verify_sha256, enable_ptns=enable_ptns)
                 elapsed = round(time.perf_counter() - t0, 2)
                 self._emit("bench_done", res)
-                self._emit("task_done", {"task": "benchmark", "ok": res.get("ok", False), "elapsed": elapsed, "error": res.get("error", "")})
+                rec = res.get("record") or {}
+                b_orig = int(rec.get("orig_bytes") or 0)
+                b_out = int(rec.get("prism_bytes") or 0)
+                b_rat = float(rec.get("prism_ratio") or 0.0)
+                b_spd = float(rec.get("prism_enc_mibs") or 0.0) * 1048576.0
+                self._emit("task_done", {
+                    "task": "benchmark", "ok": res.get("ok", False), "elapsed": elapsed,
+                    "orig_bytes": b_orig, "out_bytes": b_out, "ratio_pct": b_rat, "avg_speed_bps": b_spd,
+                    "error": res.get("error", ""),
+                })
             except Exception as e:
                 self._emit("task_done", {"task": "benchmark", "ok": False, "elapsed": round(time.perf_counter() - t0, 2), "error": str(e)})
             finally:

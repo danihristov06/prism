@@ -501,7 +501,11 @@ def _run_prism_with_progress(
         cmd.extend(["--threads", str(int(threads))])
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     t0 = time.perf_counter()
-    st = {"pct": 5, "msg": f"Compressing {os.path.basename(src_path)}...", "done_bytes": 0, "total_bytes": orig_bytes, "has_real": False}
+    st = {
+        "pct": 5, "msg": f"Compressing {os.path.basename(src_path)}...", "phase": "",
+        "done_bytes": 0, "total_bytes": orig_bytes, "comp_bytes": 0,
+        "has_real": False, "phase_t0": t0,
+    }
     samples: list[tuple[float, int]] = []
     stop_hb = threading.Event()
 
@@ -516,9 +520,17 @@ def _run_prism_with_progress(
         if len(samples) >= 2 and (now - samples[0][0]) >= 0.25 and proc >= samples[0][1]:
             sp = (proc - samples[0][1]) / (now - samples[0][0])
         if sp <= 0.0 and proc > 0:
-            sp = proc / elapsed
+            phase_el = max(0.01, now - st["phase_t0"])
+            sp = proc / phase_el
         eta = ((tot - proc) / sp) if (sp > 0 and tot > proc) else 0.0
-        out_b = os.path.getsize(out_arc) if os.path.isfile(out_arc) else 0
+        disk_out = 0
+        if out_arc and os.path.isfile(out_arc):
+            try:
+                disk_out = os.path.getsize(out_arc)
+            except OSError:
+                pass
+        out_b = max(disk_out, int(st.get("comp_bytes") or 0))
+        ratio_pct = round(max(0.01, out_b / proc * 100.0), 2) if (proc > 0 and out_b > 0) else 0.0
         stats_cb({
             "pct": min(99, max(0, pct_offset + int(st["pct"] * pct_scale))),
             "msg": st["msg"],
@@ -526,6 +538,7 @@ def _run_prism_with_progress(
             "orig_bytes": tot,
             "processed_bytes": proc,
             "out_bytes": out_b,
+            "ratio_pct": ratio_pct,
             "speed_bps": sp,
             "eta_sec": round(eta, 1),
         })
@@ -536,7 +549,7 @@ def _run_prism_with_progress(
                 break
             _emit()
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=no_win)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=no_win)
     threading.Thread(target=_hb, daemon=True).start()
     lines = []
     try:
@@ -547,20 +560,33 @@ def _run_prism_with_progress(
                 raise RuntimeError("Cancelled")
             s = line.strip()
             if s.startswith("[PROGRESS]"):
-                m = re.match(r"\[PROGRESS\]\s+(\d+)\s+(.*?)(?:\s+(\d+)\s+(\d+))?$", s)
+                m = re.match(r"\[PROGRESS\]\s+(\d+)\s+([^\d\s]+(?:\s+[^\d\s]+)*)(?:\s+(\d+)\s+(\d+)(?:\s+(\d+))?)?$", s)
+                if not m:
+                    m = re.match(r"\[PROGRESS\]\s+(\d+)\s+(.*?)(?:\s+(\d+)\s+(\d+)(?:\s+(\d+))?)?$", s)
                 if m:
+                    new_msg = (m.group(2) or st["msg"]).strip()
                     st["pct"] = int(m.group(1))
-                    st["msg"] = (m.group(2) or st["msg"]).strip()
+                    st["msg"] = new_msg
+                    if new_msg != st["phase"]:
+                        prev_phase = st["phase"]
+                        st["phase"] = new_msg
+                        st["phase_t0"] = time.perf_counter()
+                        samples.clear()
+                        if new_msg in ("Preconditioning", "Compressing") and prev_phase in ("", "Scanning/Packing", "Packing", "Preconditioning"):
+                            st["done_bytes"] = 0
+                            st["has_real"] = False
                     if m.group(3) is not None and m.group(4) is not None:
                         now_s = time.perf_counter()
                         done_b = int(m.group(3))
                         tot_b = int(m.group(4))
+                        if m.group(5) is not None:
+                            st["comp_bytes"] = int(m.group(5))
                         st["done_bytes"] = done_b
                         if tot_b > 0:
                             st["total_bytes"] = tot_b
                         st["has_real"] = True
                         samples.append((now_s, done_b))
-                        while len(samples) > 2 and (now_s - samples[0][0]) > 3.0:
+                        while len(samples) > 2 and (now_s - samples[0][0]) > 4.0:
                             samples.pop(0)
                     _emit()
             elif s:
@@ -637,12 +663,17 @@ def compress_and_reclaim_item(
                 def _on_m(mst: dict):
                     if stats_cb:
                         stats_cb({**mst, "pct": int(mst.get("pct", 0) * 0.45)})
-                _, m_stat = media_opt.prepare_media_stage([src_path], m_stage, image_mode=image_mode, video_mode=video_mode, stats_cb=_on_m if stats_cb else None, cancel_check=cancel_check)
+                staged_src, m_stat = media_opt.prepare_media_stage([src_path], m_stage, image_mode=image_mode, video_mode=video_mode, stats_cb=_on_m if stats_cb else None, cancel_check=cancel_check, allow_skip_stage=True)
                 if (cancel_check and cancel_check()) or m_stat.get("cancelled"):
                     raise RuntimeError("Cancelled")
-                _run_prism_with_progress(m_stage, work_arc, level=level, orig_bytes=orig_bytes, stats_cb=stats_cb, cancel_check=cancel_check, pct_offset=45, pct_scale=0.50)
+                skipped = bool(m_stat.get("skipped_stage"))
+                _run_prism_with_progress(
+                    staged_src, work_arc, level=level, orig_bytes=orig_bytes, stats_cb=stats_cb,
+                    cancel_check=cancel_check, pct_offset=0 if skipped else 45, pct_scale=0.95 if skipped else 0.50,
+                )
             finally:
-                shutil.rmtree(m_stage, ignore_errors=True)
+                if os.path.isdir(m_stage):
+                    shutil.rmtree(m_stage, ignore_errors=True)
         else:
             _run_prism_with_progress(src_path, work_arc, level=level, orig_bytes=orig_bytes, stats_cb=stats_cb, cancel_check=cancel_check, pct_offset=0, pct_scale=0.95)
 
@@ -734,31 +765,41 @@ def compress_together_and_reclaim(
 
     stage = tempfile.mkdtemp(prefix="prism_bundle_")
     try:
+        from gui import media_opt
         has_media = image_mode != "off" or video_mode != "off"
+        bundle_src = stage
+        skipped_stage = False
         if has_media:
-            from gui import media_opt
             if log_cb:
                 log_cb(f"Optimizing media before bundling (images={image_mode}, videos={video_mode})...")
             def _on_m(mst: dict):
                 if stats_cb:
                     stats_cb({**mst, "pct": int(mst.get("pct", 0) * 0.45)})
-            _, m_stat = media_opt.prepare_media_stage(valid, stage, image_mode=image_mode, video_mode=video_mode, stats_cb=_on_m if stats_cb else None, cancel_check=cancel_check)
+            bundle_src, m_stat = media_opt.prepare_media_stage(valid, stage, image_mode=image_mode, video_mode=video_mode, stats_cb=_on_m if stats_cb else None, cancel_check=cancel_check, allow_skip_stage=True)
             if (cancel_check and cancel_check()) or m_stat.get("cancelled"):
                 raise RuntimeError("Cancelled")
+            skipped_stage = bool(m_stat.get("skipped_stage"))
         else:
             for p in valid:
                 dst = os.path.join(stage, os.path.basename(p))
                 if os.path.isdir(p):
-                    shutil.copytree(p, dst)
+                    for dp, _, fns in os.walk(p):
+                        rel = os.path.relpath(dp, p)
+                        tgt_dir = dst if rel == "." else os.path.join(dst, rel)
+                        os.makedirs(tgt_dir, exist_ok=True)
+                        for fn in fns:
+                            media_opt._link_or_copy(os.path.join(dp, fn), os.path.join(tgt_dir, fn))
                 else:
-                    shutil.copy2(p, dst)
+                    media_opt._link_or_copy(p, dst)
+        use_media_scale = has_media and not skipped_stage
         _run_prism_with_progress(
-            stage, output_archive, level=level, orig_bytes=total_orig,
+            bundle_src, output_archive, level=level, orig_bytes=total_orig,
             stats_cb=stats_cb, cancel_check=cancel_check,
-            pct_offset=45 if has_media else 0, pct_scale=0.50 if has_media else 0.95,
+            pct_offset=45 if use_media_scale else 0, pct_scale=0.50 if use_media_scale else 0.95,
         )
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        if os.path.isdir(stage):
+            shutil.rmtree(stage, ignore_errors=True)
 
     try:
         comp_bytes = os.path.getsize(output_archive)

@@ -1,6 +1,6 @@
 # PRISM
 
-[![Release](https://img.shields.io/badge/release-v2.0.1-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v2.0.1)
+[![Release](https://img.shields.io/badge/release-v2.0.2-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v2.0.2)
 [![License](https://img.shields.io/badge/license-Apache--2.0-58a6ff?style=flat-square)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue?style=flat-square)](#building-from-source)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey?style=flat-square)](#prebuilt-release)
@@ -131,7 +131,7 @@ prism xm <input.prism> <out_dir> <entry1> [entry2 ...] [-y|-n]
 
 PRISM Studio is a `pywebview` desktop app with Dark/Light themes, Step/Total ETA progress, archive browsing, direct-open, PC Storage Optimizer, Direct-Use Vault, Smart Media Optimization, and `.prism` file association. It defaults to Ultra (`--level 9`), lossless same-format (`native`) media optimization, and `logical_cores - 2` threads.
 
-- **Standalone Windows x64**: Download `prism-studio-v2.0.1-windows-x64.zip` from Releases and run `PRISM-Studio.exe` (no Python required).
+- **Standalone Windows x64**: Download `prism-studio-v2.0.2-windows-x64.zip` from Releases and run `PRISM-Studio.exe` (no Python required).
 - **From Source**:
 
 ```bash
@@ -176,24 +176,33 @@ pip install pywebview pillow pyinstaller
 python build_studio.py
 ```
 
-Outputs `dist/PRISM-Studio/PRISM-Studio.exe` along with `dist/prism-studio-v2.0.1-windows-x64.zip` and `dist/prism-cli-v2.0.1-windows-x64.zip`.
+Outputs `dist/PRISM-Studio/PRISM-Studio.exe` along with `dist/prism-studio-v2.0.2-windows-x64.zip` and `dist/prism-cli-v2.0.2-windows-x64.zip`.
 
 ---
 
 ## Prebuilt Release
 
-Windows x64 builds (`prism-studio-v2.0.1-windows-x64.zip`, `prism-cli-v2.0.1-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
+Windows x64 builds (`prism-studio-v2.0.2-windows-x64.zip`, `prism-cli-v2.0.2-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
 
 ---
 
 ## Changelog
 
-### v2.0.1
+### v2.0.2
+
+- **Lower RAM & fewer copies**: Deferred preconditioner allocations, zero-copy segmented bucket writes, BSC single-chunk fast path, and stricter `SharedChunkPool` RAM/slot gating (`-11%` to `-45%` lower peak RAM across real-world test folders, up to `-15%` faster Normal encode).
+- **Single-pass disk reads & slow-disk / low-RAM tuning**: Eliminated redundant small-file reads (`1.00x` read bytes across all 10 test cases), added adaptive multi-part splitting for `<= 16 GB` RAM machines, NTFS file preallocation, directory-sorted parallel extraction, and RAM-gated async prefetch/write-out overlap.
+- **Fixed live speed, processed bytes, ETA, and ratio**: Restored 5-field `[PROGRESS]` output across single-part, multi-part, GUI Compress/Extract, Benchmark, and Storage Optimizer, plus skipped unnecessary media staging when no media files need conversion.
+
+<details>
+<summary>v2.0.1 Changelog</summary>
 
 - **Strict `--threads` cap & `SharedChunkPool`**: Enforced `--threads` across all codecs and added a shared work-stealing chunk pool so idle threads pick up work across concurrent buckets. Default thread count is now `logical_cores - 2` on 4+ thread CPUs.
 - **Lower RAM & commit usage**: Added live RAM-budget clamping, streaming LZMA2 output buffers, and early buffer frees (`-15%` to `-48%` peak commit on real-world folders).
 - **Large directory & 64-bit bucket support**: Added 64-bit bucket lengths and automatic multi-part streaming for large directories (e.g. 14+ GB games on 16 GB RAM machines).
 - **PRISM Studio fixes & defaults**: Fixed UI stalls when the window was unselected/minimized by moving `evaluate_js` updates to a background queue, and set defaults to Ultra (`--level 9`), `native` lossless media modes, and `logical_cores - 2` threads.
+
+</details>
 
 <details>
 <summary>v2.0.0 Changelog</summary>

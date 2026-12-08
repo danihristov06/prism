@@ -301,7 +301,7 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
     }
 
     struct UniqueChunkInfo {
-        size_t payload_off;
+        const uint8_t* ptr;
         uint32_t len;
         uint32_t id;
         uint64_t hash;
@@ -321,9 +321,9 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
     std::vector<int32_t> buckets(ht_size, -1);
 
     res.unique_payload.clear();
-    res.unique_payload.reserve(len);
     res.chunk_table.resize(num_chunks * 4);
     uint32_t next_unique_id = 0;
+    size_t unique_bytes = 0;
 
     for (size_t i = 0; i < num_chunks; ++i) {
         uint32_t clen = chunk_lengths[i];
@@ -337,7 +337,7 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
         for (int32_t idx = buckets[b]; idx != -1; idx = unique_registry[idx].next) {
             const auto& uinfo = unique_registry[idx];
             if (uinfo.hash == h && uinfo.len == clen &&
-                std::memcmp(cptr, res.unique_payload.data() + uinfo.payload_off, clen) == 0) {
+                std::memcmp(cptr, uinfo.ptr, clen) == 0) {
                 duplicated = true;
                 dup_id = uinfo.id;
                 break;
@@ -350,11 +350,9 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
             res.num_refs++;
         } else {
             uint32_t new_id = next_unique_id++;
-            size_t payload_off = res.unique_payload.size();
-            res.unique_payload.insert(res.unique_payload.end(), cptr, cptr + clen);
-
             int32_t reg_idx = static_cast<int32_t>(unique_registry.size());
-            unique_registry.push_back(UniqueChunkInfo{payload_off, clen, new_id, h, buckets[b]});
+            unique_registry.push_back(UniqueChunkInfo{cptr, clen, new_id, h, buckets[b]});
+            unique_bytes += clen;
             buckets[b] = reg_idx;
 
             uint32_t tag = clen;
@@ -363,8 +361,22 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
         }
     }
 
-    size_t compressed_est = res.unique_payload.size() + res.chunk_table.size();
-    res.applied = (compressed_est < len * 92 / 100);
+    size_t compressed_est = unique_bytes + res.chunk_table.size();
+    if (compressed_est >= len * 92 / 100) {
+        ByteVec().swap(res.chunk_table);
+        res.applied = false;
+        return res;
+    }
+    std::vector<int32_t>().swap(buckets);
+    res.unique_payload.resize(unique_bytes);
+    size_t up_off = 0;
+    for (const auto& uinfo : unique_registry) {
+        if (uinfo.len > 0) {
+            std::memcpy(res.unique_payload.data() + up_off, uinfo.ptr, uinfo.len);
+            up_off += uinfo.len;
+        }
+    }
+    res.applied = true;
     return res;
 }
 
@@ -408,7 +420,7 @@ inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
     }
 
     struct UniqueChunkInfo {
-        size_t payload_off;
+        const uint8_t* ptr;
         uint32_t len;
         uint32_t id;
         uint64_t hash;
@@ -426,9 +438,9 @@ inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
     std::vector<int32_t> buckets(ht_size, -1);
 
     res.unique_payload.clear();
-    res.unique_payload.reserve(len);
     res.chunk_table.resize(num_chunks * 4);
     uint32_t next_unique_id = 0;
+    size_t unique_bytes = 0;
 
     for (size_t i = 0; i < num_chunks; ++i) {
         uint32_t clen = chunk_lengths[i];
@@ -441,7 +453,7 @@ inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
         for (int32_t idx = buckets[b]; idx != -1; idx = unique_registry[idx].next) {
             const auto& uinfo = unique_registry[idx];
             if (uinfo.hash == h && uinfo.len == clen &&
-                std::memcmp(cptr, res.unique_payload.data() + uinfo.payload_off, clen) == 0) {
+                std::memcmp(cptr, uinfo.ptr, clen) == 0) {
                 duplicated = true;
                 dup_id = uinfo.id;
                 break;
@@ -454,10 +466,9 @@ inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
             res.num_refs++;
         } else {
             uint32_t new_id = next_unique_id++;
-            size_t payload_off = res.unique_payload.size();
-            res.unique_payload.insert(res.unique_payload.end(), cptr, cptr + clen);
             int32_t reg_idx = static_cast<int32_t>(unique_registry.size());
-            unique_registry.push_back(UniqueChunkInfo{payload_off, clen, new_id, h, buckets[b]});
+            unique_registry.push_back(UniqueChunkInfo{cptr, clen, new_id, h, buckets[b]});
+            unique_bytes += clen;
             buckets[b] = reg_idx;
             uint32_t tag = clen;
             std::memcpy(res.chunk_table.data() + i * 4, &tag, 4);
@@ -465,8 +476,22 @@ inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
         }
     }
 
-    size_t compressed_est = res.unique_payload.size() + res.chunk_table.size();
-    res.applied = (compressed_est + 65536 < len);
+    size_t compressed_est = unique_bytes + res.chunk_table.size();
+    if (compressed_est + 65536 >= len) {
+        ByteVec().swap(res.chunk_table);
+        res.applied = false;
+        return res;
+    }
+    std::vector<int32_t>().swap(buckets);
+    res.unique_payload.resize(unique_bytes);
+    size_t up_off = 0;
+    for (const auto& uinfo : unique_registry) {
+        if (uinfo.len > 0) {
+            std::memcpy(res.unique_payload.data() + up_off, uinfo.ptr, uinfo.len);
+            up_off += uinfo.len;
+        }
+    }
+    res.applied = true;
     return res;
 }
 
@@ -594,6 +619,11 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
         return t;
     }();
 
+    struct LitSpan {
+        size_t off;
+        size_t len;
+    };
+
     if (mode == 4) {
         const size_t HT_BITS = 20;
         const size_t HT_SIZE = 1ULL << HT_BITS;
@@ -609,7 +639,9 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
             uint64_t p[2] = {~0ULL, ~0ULL};
         };
         std::vector<LrmSlot64> ht(HT_SIZE);
-        res.literals.reserve(len / 2);
+        std::vector<LitSpan> lit_spans;
+        lit_spans.reserve(1024);
+        size_t total_lit_bytes = 0;
         res.tokens.reserve(len / 128);
 
         size_t anchor = 0;
@@ -682,7 +714,8 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
                     write_leb128(res.tokens, static_cast<uint64_t>(dist));
                     write_leb128(res.tokens, static_cast<uint64_t>(best_mlen));
                     if (lit_len > 0) {
-                        res.literals.insert(res.literals.end(), data + anchor, data + best_m_start);
+                        lit_spans.push_back(LitSpan{anchor, lit_len});
+                        total_lit_bytes += lit_len;
                     }
                     anchor = best_m_end;
                     pos = best_m_end;
@@ -697,9 +730,23 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
             ++pos;
         }
         if (anchor < len) {
-            res.literals.insert(res.literals.end(), data + anchor, data + len);
+            size_t tail_len = len - anchor;
+            lit_spans.push_back(LitSpan{anchor, tail_len});
+            total_lit_bytes += tail_len;
         }
-        res.applied = (res.literals.size() + res.tokens.size() < (len * 98) / 100);
+        if (total_lit_bytes + res.tokens.size() >= (len * 98) / 100) {
+            ByteVec().swap(res.tokens);
+            res.applied = false;
+            return res;
+        }
+        std::vector<LrmSlot64>().swap(ht);
+        res.literals.resize(total_lit_bytes);
+        size_t dst_off = 0;
+        for (const auto& sp : lit_spans) {
+            std::memcpy(res.literals.data() + dst_off, data + sp.off, sp.len);
+            dst_off += sp.len;
+        }
+        res.applied = true;
         return res;
     }
 
@@ -727,7 +774,9 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
     std::unique_ptr<LrmSlot[], FreeDeleter> ht(
         static_cast<LrmSlot*>(std::calloc(HT_SIZE, sizeof(LrmSlot))));
     if (!ht) throw std::bad_alloc();
-    res.literals.reserve(std::min<size_t>(len / 2, 16ULL * 1024 * 1024));
+    std::vector<LitSpan> lit_spans;
+    lit_spans.reserve(1024);
+    size_t total_lit_bytes = 0;
     res.tokens.reserve(len / 64);
 
     size_t anchor = 0;
@@ -832,7 +881,8 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
                 write_leb128(res.tokens, static_cast<uint64_t>(dist));
                 write_leb128(res.tokens, static_cast<uint64_t>(best_mlen));
                 if (lit_len > 0) {
-                    res.literals.insert(res.literals.end(), data + anchor, data + best_m_start);
+                    lit_spans.push_back(LitSpan{anchor, lit_len});
+                    total_lit_bytes += lit_len;
                 }
                 anchor = best_m_end;
                 pos = best_m_end;
@@ -848,10 +898,25 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
     }
 
     if (anchor < len) {
-        res.literals.insert(res.literals.end(), data + anchor, data + len);
+        size_t tail_len = len - anchor;
+        lit_spans.push_back(LitSpan{anchor, tail_len});
+        total_lit_bytes += tail_len;
     }
 
-    res.applied = (res.literals.size() + res.tokens.size() < (len * 96) / 100);
+    if (total_lit_bytes + res.tokens.size() >= (len * 96) / 100) {
+        ByteVec().swap(res.tokens);
+        res.applied = false;
+        return res;
+    }
+
+    ht.reset();
+    res.literals.resize(total_lit_bytes);
+    size_t dst_off = 0;
+    for (const auto& sp : lit_spans) {
+        std::memcpy(res.literals.data() + dst_off, data + sp.off, sp.len);
+        dst_off += sp.len;
+    }
+    res.applied = true;
     return res;
 }
 
@@ -2788,13 +2853,18 @@ inline bool bmp_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec) {
 inline MediaFilterResult media_multi_encode(const uint8_t* data, size_t len) {
     MediaFilterResult res;
     if (!data || len < 16384) return res;
-    res.data.reserve(len + 1024);
-    res.data.insert(res.data.end(), {'P', 'M', 'E', 'D'});
-    uint8_t len_buf[8];
-    write_le64(len_buf, static_cast<uint64_t>(len));
-    res.data.insert(res.data.end(), len_buf, len_buf + 8);
+
+    auto ensure_header = [&]() {
+        if (!res.data.empty()) return;
+        res.data.reserve(len + 1024);
+        res.data.insert(res.data.end(), {'P', 'M', 'E', 'D'});
+        uint8_t len_buf[8];
+        write_le64(len_buf, static_cast<uint64_t>(len));
+        res.data.insert(res.data.end(), len_buf, len_buf + 8);
+    };
 
     auto emit_rec = [&](uint8_t kind, const uint8_t* ptr, size_t rlen) {
+        ensure_header();
         res.data.push_back(kind);
         uint32_t rl32 = static_cast<uint32_t>(rlen);
         const uint8_t* p = reinterpret_cast<const uint8_t*>(&rl32);
@@ -2887,13 +2957,20 @@ struct B64PrecondResult {
     ByteVec patch_meta;
 };
 
+inline constexpr std::array<int8_t, 256> make_b64_lut() {
+    std::array<int8_t, 256> t{};
+    for (int i = 0; i < 256; ++i) t[i] = -1;
+    for (int c = 'A'; c <= 'Z'; ++c) t[c] = static_cast<int8_t>(c - 'A');
+    for (int c = 'a'; c <= 'z'; ++c) t[c] = static_cast<int8_t>(c - 'a' + 26);
+    for (int c = '0'; c <= '9'; ++c) t[c] = static_cast<int8_t>(c - '0' + 52);
+    t['+'] = 62;
+    t['/'] = 63;
+    return t;
+}
+
 inline int b64_char_val(uint8_t c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
+    static constexpr std::array<int8_t, 256> kB64LUT = make_b64_lut();
+    return kB64LUT[c];
 }
 
 inline bool b64_decode_canonical_span(const uint8_t* src, size_t n, ByteVec& out) {
@@ -2959,72 +3036,82 @@ inline B64PrecondResult b64_precond_encode(const uint8_t* data, size_t len) {
     res.orig_size = len;
     if (!data || len < 65536) return res;
 
-    struct Patch { uint64_t tr_off; uint32_t dec_len; };
-    std::vector<Patch> patches;
-    res.transformed.reserve(len);
-
-    size_t pos = 0, raw_start = 0;
+    struct B64Span {
+        size_t src_off;
+        size_t src_len;
+        ByteVec dec;
+    };
+    std::vector<B64Span> spans;
     size_t raw_saved = 0;
     ByteVec dec;
-    while (pos < len) {
-        if (b64_char_val(data[pos]) >= 0) {
-            size_t run = pos;
-            while (run < len && b64_char_val(data[run]) >= 0) ++run;
-            if (run < len && data[run] == '=') {
-                ++run;
-                if (run < len && data[run] == '=') ++run;
-            }
-            size_t rlen = run - pos;
-            bool left_ok = (pos == 0 || (b64_char_val(data[pos - 1]) < 0 && data[pos - 1] != '='));
-            bool right_ok = (run == len || b64_char_val(data[run]) < 0);
-            if (left_ok && right_ok && rlen >= 512 && (rlen & 3u) == 0 &&
-                b64_decode_canonical_span(data + pos, rlen, dec)) {
-                bool varied = false;
-                uint8_t first = dec[0];
-                for (size_t k = 1; k < std::min<size_t>(dec.size(), 64); ++k) {
-                    if (dec[k] != first) { varied = true; break; }
-                }
-                if (varied) {
-                    if (pos > raw_start) {
-                        res.transformed.insert(res.transformed.end(), data + raw_start, data + pos);
-                    }
-                    uint64_t tr_off = static_cast<uint64_t>(res.transformed.size());
-                    patches.push_back(Patch{tr_off, static_cast<uint32_t>(dec.size())});
-                    res.transformed.insert(res.transformed.end(), dec.begin(), dec.end());
-                    raw_saved += (rlen - dec.size());
-                    raw_start = run;
-                    pos = run;
-                    continue;
-                }
-            }
-            pos = run;
-        } else {
-            ++pos;
+
+    size_t min_pos = 0;
+    size_t probe = 255;
+    while (probe < len) {
+        if (b64_char_val(data[probe]) < 0) {
+            if (data[probe] != '=') min_pos = probe + 1;
+            probe += 256;
+            continue;
         }
+        size_t pos = probe;
+        while (pos > min_pos && b64_char_val(data[pos - 1]) >= 0) --pos;
+        size_t run = probe + 1;
+        while (run < len && b64_char_val(data[run]) >= 0) ++run;
+        if (run < len && data[run] == '=') {
+            ++run;
+            if (run < len && data[run] == '=') ++run;
+        }
+        size_t rlen = run - pos;
+        bool left_ok = (pos == 0 || (b64_char_val(data[pos - 1]) < 0 && data[pos - 1] != '='));
+        bool right_ok = (run == len || b64_char_val(data[run]) < 0);
+        if (left_ok && right_ok && rlen >= 512 && (rlen & 3u) == 0 &&
+            b64_decode_canonical_span(data + pos, rlen, dec)) {
+            bool varied = false;
+            uint8_t first = dec[0];
+            for (size_t k = 1; k < std::min<size_t>(dec.size(), 64); ++k) {
+                if (dec[k] != first) { varied = true; break; }
+            }
+            if (varied) {
+                raw_saved += (rlen - dec.size());
+                spans.push_back(B64Span{pos, rlen, std::move(dec)});
+                dec = ByteVec();
+            }
+        }
+        min_pos = run;
+        probe = run + 255;
     }
 
-    if (patches.empty() || raw_saved < 65536) {
-        res.transformed.clear();
+    if (spans.empty() || raw_saved < 65536) {
         return res;
-    }
-    if (len > raw_start) {
-        res.transformed.insert(res.transformed.end(), data + raw_start, data + len);
     }
 
     // Encode patch_meta as [4B num_patches][LEB128 delta_off, LEB128 dec_len]...
-    uint32_t np = static_cast<uint32_t>(patches.size());
+    uint32_t np = static_cast<uint32_t>(spans.size());
     res.patch_meta.resize(4);
     std::memcpy(res.patch_meta.data(), &np, 4);
-    uint64_t prev_end = 0;
-    for (const auto& p : patches) {
-        write_leb128(res.patch_meta, p.tr_off - prev_end);
-        write_leb128(res.patch_meta, p.dec_len);
-        prev_end = p.tr_off + p.dec_len;
+    size_t raw_cursor = 0;
+    for (const auto& sp : spans) {
+        write_leb128(res.patch_meta, static_cast<uint64_t>(sp.src_off - raw_cursor));
+        write_leb128(res.patch_meta, static_cast<uint64_t>(sp.dec.size()));
+        raw_cursor = sp.src_off + sp.src_len;
     }
     if (res.patch_meta.size() * 2 >= raw_saved) {
-        res.transformed.clear();
-        res.patch_meta.clear();
+        ByteVec().swap(res.patch_meta);
         return res;
+    }
+
+    res.transformed.reserve(len - raw_saved);
+    size_t raw_start = 0;
+    for (auto& sp : spans) {
+        if (sp.src_off > raw_start) {
+            res.transformed.insert(res.transformed.end(), data + raw_start, data + sp.src_off);
+        }
+        res.transformed.insert(res.transformed.end(), sp.dec.begin(), sp.dec.end());
+        raw_start = sp.src_off + sp.src_len;
+        ByteVec().swap(sp.dec);
+    }
+    if (len > raw_start) {
+        res.transformed.insert(res.transformed.end(), data + raw_start, data + len);
     }
     res.applied = true;
     return res;
@@ -3235,20 +3322,22 @@ inline JsnStreamResult jsn_stream_encode(const uint8_t* d, size_t n) {
     res.orig_size = n;
     if (!d || n < 4096) return res;
 
-    struct JsnSpan {
-        uint64_t tr_off;
-        uint32_t orig_len;
+    struct JsnFound {
+        size_t src_start;
+        size_t src_end;
         uint32_t tr_len;
         uint8_t sym_qt;
         uint8_t sym_bs;
     };
-    std::vector<JsnSpan> spans;
-    res.transformed.reserve(n);
-    size_t pos = 0, raw_start = 0;
+    std::vector<JsnFound> found;
+    size_t pos = 0;
     size_t total_saved = 0;
 
     while (pos + 4096 <= n) {
-        if (d[pos] == '{' && pos + 2 < n &&
+        const void* hit = std::memchr(d + pos, '{', (n - 4096) - pos + 1);
+        if (!hit) break;
+        pos = static_cast<size_t>(static_cast<const uint8_t*>(hit) - d);
+        if (pos + 2 < n &&
             (d[pos + 1] == '"' || d[pos + 1] == '\n' || d[pos + 1] == '\r' || d[pos + 1] == ' ')) {
             size_t limit = std::min(n, pos + 32ULL * 1024 * 1024);
             int depth = 0;
@@ -3291,35 +3380,10 @@ inline JsnStreamResult jsn_stream_encode(const uint8_t* d, size_t n) {
                     }
                 }
                 if (sym_qt && sym_bs) {
-                    if (pos > raw_start) {
-                        res.transformed.insert(res.transformed.end(), d + raw_start, d + pos);
-                    }
-                    size_t tr_start = res.transformed.size();
-                    bool instr2 = false;
-                    for (size_t i = pos; i < end_pos; ) {
-                        uint8_t c = d[i];
-                        if (!instr2) {
-                            if (c == '"') instr2 = true;
-                            res.transformed.push_back(c);
-                            ++i;
-                        } else {
-                            if (c == '"') { instr2 = false; res.transformed.push_back(c); ++i; }
-                            else if (c == '\\' && i + 1 < end_pos) {
-                                uint8_t nx = d[i + 1];
-                                if (nx == 'n') { res.transformed.push_back(0x0A); i += 2; }
-                                else if (nx == 'r') { res.transformed.push_back(0x0D); i += 2; }
-                                else if (nx == 't') { res.transformed.push_back(0x09); i += 2; }
-                                else if (nx == '"') { res.transformed.push_back(sym_qt); i += 2; }
-                                else if (nx == '\\') { res.transformed.push_back(sym_bs); i += 2; }
-                                else { res.transformed.push_back(c); res.transformed.push_back(nx); i += 2; }
-                            } else { res.transformed.push_back(c); ++i; }
-                        }
-                    }
                     uint32_t olen = static_cast<uint32_t>(end_pos - pos);
-                    uint32_t tlen = static_cast<uint32_t>(res.transformed.size() - tr_start);
-                    spans.push_back(JsnSpan{static_cast<uint64_t>(tr_start), olen, tlen, sym_qt, sym_bs});
+                    uint32_t tlen = olen - static_cast<uint32_t>(hits);
+                    found.push_back(JsnFound{pos, end_pos, tlen, sym_qt, sym_bs});
                     total_saved += (olen - tlen);
-                    raw_start = end_pos;
                     pos = end_pos;
                     continue;
                 }
@@ -3329,31 +3393,60 @@ inline JsnStreamResult jsn_stream_encode(const uint8_t* d, size_t n) {
         ++pos;
     }
 
-    if (spans.empty() || total_saved < 16384) {
-        res.transformed.clear();
+    if (found.empty() || total_saved < 16384) {
         return res;
+    }
+
+    uint32_t ns = static_cast<uint32_t>(found.size());
+    res.patch_meta.resize(4);
+    std::memcpy(res.patch_meta.data(), &ns, 4);
+    size_t raw_cursor = 0;
+    for (const auto& s : found) {
+        uint64_t gap = static_cast<uint64_t>(s.src_start - raw_cursor);
+        write_leb128(res.patch_meta, gap);
+        write_leb128(res.patch_meta, s.tr_len);
+        write_leb128(res.patch_meta, static_cast<uint64_t>(s.src_end - s.src_start));
+        res.patch_meta.push_back(s.sym_qt);
+        res.patch_meta.push_back(s.sym_bs);
+        raw_cursor = s.src_end;
+    }
+    if (res.patch_meta.size() * 2 >= total_saved) {
+        ByteVec().swap(res.patch_meta);
+        return res;
+    }
+
+    res.transformed.reserve(n - total_saved);
+    size_t raw_start = 0;
+    for (const auto& s : found) {
+        if (s.src_start > raw_start) {
+            res.transformed.insert(res.transformed.end(), d + raw_start, d + s.src_start);
+        }
+        bool instr2 = false;
+        for (size_t i = s.src_start; i < s.src_end; ) {
+            uint8_t c = d[i];
+            if (!instr2) {
+                if (c == '"') instr2 = true;
+                res.transformed.push_back(c);
+                ++i;
+            } else {
+                if (c == '"') { instr2 = false; res.transformed.push_back(c); ++i; }
+                else if (c == '\\' && i + 1 < s.src_end) {
+                    uint8_t nx = d[i + 1];
+                    if (nx == 'n') { res.transformed.push_back(0x0A); i += 2; }
+                    else if (nx == 'r') { res.transformed.push_back(0x0D); i += 2; }
+                    else if (nx == 't') { res.transformed.push_back(0x09); i += 2; }
+                    else if (nx == '"') { res.transformed.push_back(s.sym_qt); i += 2; }
+                    else if (nx == '\\') { res.transformed.push_back(s.sym_bs); i += 2; }
+                    else { res.transformed.push_back(c); res.transformed.push_back(nx); i += 2; }
+                } else { res.transformed.push_back(c); ++i; }
+            }
+        }
+        raw_start = s.src_end;
     }
     if (n > raw_start) {
         res.transformed.insert(res.transformed.end(), d + raw_start, d + n);
     }
 
-    uint32_t ns = static_cast<uint32_t>(spans.size());
-    res.patch_meta.resize(4);
-    std::memcpy(res.patch_meta.data(), &ns, 4);
-    uint64_t prev_end = 0;
-    for (const auto& s : spans) {
-        write_leb128(res.patch_meta, s.tr_off - prev_end);
-        write_leb128(res.patch_meta, s.tr_len);
-        write_leb128(res.patch_meta, s.orig_len);
-        res.patch_meta.push_back(s.sym_qt);
-        res.patch_meta.push_back(s.sym_bs);
-        prev_end = s.tr_off + s.tr_len;
-    }
-    if (res.patch_meta.size() * 2 >= total_saved) {
-        res.transformed.clear();
-        res.patch_meta.clear();
-        return res;
-    }
     res.applied = true;
     return res;
 }

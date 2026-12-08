@@ -763,6 +763,20 @@ def _convert_audio(
     return None
 
 
+def _link_or_copy(sp: str, dst: str) -> None:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.exists(dst):
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+    try:
+        os.link(sp, dst)
+        return
+    except OSError:
+        shutil.copy2(sp, dst)
+
+
 def prepare_media_stage(
     sources: list[str],
     stage_dir: str,
@@ -777,10 +791,10 @@ def prepare_media_stage(
     write_manifest: bool = True,
     audio_mode: str = "off",
     threads: int = 0,
+    allow_skip_stage: bool = False,
 ) -> tuple[str, dict]:
     """Stage sources and transcode eligible images/videos, writing manifest if any converted."""
     caps = detect_media_capabilities()
-    os.makedirs(stage_dir, exist_ok=True)
     files_to_stage: list[tuple[str, str]] = []
     for s in sources:
         base_name = os.path.basename(os.path.abspath(s))
@@ -824,8 +838,7 @@ def prepare_media_stage(
         if cancel_check and cancel_check():
             return
         dst = os.path.join(stage_dir, rp)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(sp, dst)
+        _link_or_copy(sp, dst)
 
     def _run_copy_batch() -> bool:
         if not copy_jobs:
@@ -843,6 +856,22 @@ def prepare_media_stage(
             pool.shutdown(wait=True)
 
     total_media = len(img_jobs) + len(vid_jobs) + len(aud_jobs)
+    if (
+        allow_skip_stage
+        and total_media == 0
+        and len(sources) == 1
+        and (os.path.isdir(sources[0]) or os.path.isfile(sources[0]))
+        and copy_non_media
+    ):
+        return sources[0], {
+            "converted_count": 0,
+            "skipped_count": 0,
+            "orig_bytes": 0,
+            "new_bytes": 0,
+            "total_media_bytes": 0,
+            "skipped_stage": True,
+        }
+    os.makedirs(stage_dir, exist_ok=True)
     total_media_bytes = (
         sum(os.path.getsize(sp) for sp, _ in img_jobs)
         + sum(os.path.getsize(sp) for sp, _ in vid_jobs)
@@ -855,27 +884,21 @@ def prepare_media_stage(
         orig_sz = os.path.getsize(sp)
         rec = _convert_image(sp, stage_dir, rp, image_mode, caps, cancel_check)
         if not rec and not (cancel_check and cancel_check()):
-            dst = os.path.join(stage_dir, rp)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(sp, dst)
+            _link_or_copy(sp, os.path.join(stage_dir, rp))
         return rec, orig_sz
 
     def _vid_worker(sp: str, rp: str) -> tuple[Optional[dict], int]:
         orig_sz = os.path.getsize(sp)
         rec = _convert_video(sp, stage_dir, rp, video_mode, caps, cancel_check)
         if not rec and not (cancel_check and cancel_check()):
-            dst = os.path.join(stage_dir, rp)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(sp, dst)
+            _link_or_copy(sp, os.path.join(stage_dir, rp))
         return rec, orig_sz
 
     def _aud_worker(sp: str, rp: str) -> tuple[Optional[dict], int]:
         orig_sz = os.path.getsize(sp)
         rec = _convert_audio(sp, stage_dir, rp, audio_mode, caps, cancel_check)
         if not rec and not (cancel_check and cancel_check()):
-            dst = os.path.join(stage_dir, rp)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(sp, dst)
+            _link_or_copy(sp, os.path.join(stage_dir, rp))
         return rec, orig_sz
 
     def _run_aud_batch(workers: int) -> bool:

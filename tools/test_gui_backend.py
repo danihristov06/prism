@@ -679,6 +679,140 @@ def main():
         finally:
             api._emit = orig_emit4
 
+    # 22) Live speed / processed / ETA / ratio progress parsing (compress, extract, scanner) + media stage bypass
+    with tempfile.TemporaryDirectory(prefix="prism_prog_test_") as tmp_p:
+        import gui.media_opt as mo
+        import gui.scanner as gs
+        src_p = os.path.join(tmp_p, "src_folder")
+        os.makedirs(src_p, exist_ok=True)
+        payload_path = os.path.join(src_p, "big_mix.bin")
+        with open(payload_path, "wb") as lf:
+            # Mix compressible JSON/text with pseudo-random bytes so Compressing emits realistic out_bytes & ratio_pct
+            lf.write(os.urandom(3 * 1024 * 1024) + (b'{"key":"prism_telemetry_record","val":1234567890}\n' * 60000))
+        with open(os.path.join(src_p, "extra.json"), "wb") as ef:
+            ef.write(b'{"prism":"telemetry_extra","seq":[1,2,3,4,5]}\n' * 20000)
+        arc_p = os.path.join(tmp_p, "telemetry.prism")
+
+        prog_events = []
+        done_ev = threading.Event()
+        orig_emit5 = api._emit
+        def _cap_prog(ev, pl):
+            prog_events.append((ev, dict(pl)))
+            if ev == "task_done" and pl.get("task") == "compress":
+                done_ev.set()
+        api._emit = _cap_prog
+        try:
+            st_c = api.start_compress(
+                [src_p], arc_p, level=5, auto_verify=False,
+                image_mode="native", video_mode="native", audio_mode="native",
+            )
+            assert st_c["ok"] is True
+            assert done_ev.wait(timeout=30), "start_compress telemetry test timed out"
+        finally:
+            api._emit = orig_emit5
+
+        tp = [pl for ev, pl in prog_events if ev == "task_progress" and pl.get("processed_bytes", 0) > 0]
+        assert tp, f"Expected task_progress with processed_bytes > 0, got {[pl for ev, pl in prog_events if ev == 'task_progress']}"
+        assert any(pl.get("speed_bps", 0) > 0 for pl in tp), f"Expected speed_bps > 0 in {tp}"
+        comp_tp = [pl for pl in tp if "Compressing" in pl.get("msg", "") and pl.get("out_bytes", 0) > 0]
+        assert comp_tp and any(pl.get("ratio_pct", 0) > 0 for pl in comp_tp), f"Expected live out_bytes & ratio_pct during Compressing, got {tp}"
+
+        # Test api.start_extract live progress telemetry
+        ext_p = os.path.join(tmp_p, "ext_out")
+        ext_events = []
+        done_ext = threading.Event()
+        orig_emit6 = api._emit
+        def _cap_ext(ev, pl):
+            ext_events.append((ev, dict(pl)))
+            if ev == "task_done" and pl.get("task") == "extract":
+                done_ext.set()
+        api._emit = _cap_ext
+        try:
+            st_e = api.start_extract(arc_p, ext_p, overwrite_mode="overwrite")
+            assert st_e["ok"] is True
+            assert done_ext.wait(timeout=30), "start_extract telemetry test timed out"
+        finally:
+            api._emit = orig_emit6
+
+        ext_done = [pl for ev, pl in ext_events if ev == "task_done" and pl.get("task") == "extract"]
+        assert ext_done and ext_done[-1]["ok"] is True, f"start_extract failed: {ext_done}"
+        ext_tp = [pl for ev, pl in ext_events if ev == "task_progress" and pl.get("processed_bytes", 0) > 0]
+        assert ext_tp, f"Expected extract task_progress with processed_bytes > 0, got {[pl for ev, pl in ext_events if ev == 'task_progress']}"
+        assert any(pl.get("speed_bps", 0) > 0 for pl in ext_tp), f"Expected extract speed_bps > 0 in {ext_tp}"
+        assert any(pl.get("out_bytes", 0) > 0 and pl.get("ratio_pct", 0) > 0 for pl in ext_tp), f"Expected extract out_bytes & ratio_pct > 0 in {ext_tp}"
+
+        # Test scanner._run_prism_with_progress live progress telemetry
+        scan_arc = os.path.join(tmp_p, "scanner_telemetry.prism")
+        scan_stats = []
+        gs._run_prism_with_progress(src_p, scan_arc, level=5, orig_bytes=0, stats_cb=lambda d: scan_stats.append(dict(d)))
+        assert os.path.isfile(scan_arc)
+        scan_tp = [pl for pl in scan_stats if pl.get("processed_bytes", 0) > 0]
+        assert scan_tp, f"Expected scanner telemetry processed_bytes > 0, got {scan_stats}"
+        assert any(pl.get("speed_bps", 0) > 0 for pl in scan_tp), f"Expected scanner speed_bps > 0 in {scan_tp}"
+        assert any(pl.get("out_bytes", 0) > 0 and pl.get("ratio_pct", 0) > 0 for pl in scan_tp), f"Expected scanner out_bytes & ratio_pct > 0 in {scan_tp}"
+
+        # Also test prepare_media_stage allow_skip_stage=True vs allow_skip_stage=False & hardlink fallback
+        stage_bypass = os.path.join(tmp_p, "stage_bypass")
+        out_src, st_bypass = mo.prepare_media_stage([src_p], stage_bypass, image_mode="native", video_mode="native", audio_mode="native", allow_skip_stage=True)
+        assert out_src == src_p and st_bypass.get("skipped_stage") is True and not os.path.exists(stage_bypass)
+
+        stage_keep = os.path.join(tmp_p, "stage_keep")
+        out_keep, st_keep = mo.prepare_media_stage([src_p], stage_keep, image_mode="native", video_mode="native", audio_mode="native", allow_skip_stage=False)
+        assert out_keep == stage_keep and not st_keep.get("skipped_stage")
+        assert os.path.isfile(os.path.join(stage_keep, "big_mix.bin"))
+
+        # Mixed folder: non-media file should be hardlinked into stage_dir on same NTFS volume
+        from PIL import Image
+        Image.new("RGBA", (64, 64), (10, 20, 30, 255)).save(os.path.join(src_p, "img.png"))
+        stage_mix = os.path.join(tmp_p, "stage_mix")
+        out_mix, _ = mo.prepare_media_stage([src_p], stage_mix, image_mode="native", video_mode="off", audio_mode="off", allow_skip_stage=True)
+        staged_log = os.path.join(out_mix, "big_mix.bin")
+        assert os.path.isfile(staged_log) and os.path.getsize(staged_log) == os.path.getsize(payload_path)
+        try:
+            probe_hl = os.path.join(tmp_p, "hl_probe.bin")
+            os.link(payload_path, probe_hl)
+            assert os.path.samefile(payload_path, staged_log)
+        except OSError:
+            pass  # Sandbox / cross-FS fallback to shutil.copy2
+
+        # Test benchmark progress telemetry (5-field [PROGRESS] parsing) and _emit_loop task_done ordering
+        bench_events = []
+        done_bm = threading.Event()
+        orig_emit7 = api._emit
+        def _cap_bm(ev, pl):
+            bench_events.append((ev, dict(pl)))
+            if ev == "task_done" and pl.get("task") == "benchmark":
+                done_bm.set()
+        api._emit = _cap_bm
+        try:
+            st_bm = api.start_custom_benchmark(src_p, level=5, compare_lzma2=False, verify_sha256=False)
+            assert st_bm["ok"] is True
+            assert done_bm.wait(timeout=30), "start_custom_benchmark telemetry test timed out"
+        finally:
+            api._emit = orig_emit7
+        bm_tp = [pl for ev, pl in bench_events if ev == "task_progress" and pl.get("processed_bytes", 0) > 0]
+        assert bm_tp, f"Expected benchmark task_progress with processed_bytes > 0, got {bench_events}"
+        assert any(pl.get("speed_bps", 0) > 0 and pl.get("out_bytes", 0) > 0 and pl.get("ratio_pct", 0) > 0 for pl in bm_tp), f"Expected benchmark speed/out/ratio > 0 in {bm_tp}"
+
+        # _emit_loop must never deliver stale task_progress after task_done
+        js_calls = []
+        class _MockWin:
+            def evaluate_js(self, code):
+                js_calls.append(code)
+        old_win = api._window
+        api._window = _MockWin()
+        try:
+            with api._emit_lock:
+                api._emit_queue.clear()
+                api._emit_latest_progress = None
+                api._emit_latest_progress = ("task_progress", {"task": "compress", "pct": 95})
+                api._emit_queue.append(("task_done", {"task": "compress", "ok": True}))
+                api._emit_cv.notify()
+            time.sleep(0.15)
+        finally:
+            api._window = old_win
+        assert any('"task_done"' in c for c in js_calls) and not any('"task_progress"' in c for c in js_calls), f"Stale task_progress leaked past task_done: {js_calls}"
+
     api._cleanup()
     print("All PRISM Studio backend, scanner, and vault tests PASSED!")
 
