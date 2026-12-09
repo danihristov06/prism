@@ -341,6 +341,182 @@ mod tests {
         assert!(not_unknown(&call("get_startup_action", vec![])));
     }
 
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("prism_deep_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn wav_bytes(n: usize) -> Vec<u8> {
+        let data = n as u32;
+        let mut v = b"RIFF".to_vec();
+        v.extend((36 + data).to_le_bytes());
+        v.extend(b"WAVEfmt ");
+        v.extend(16u32.to_le_bytes());
+        v.extend(1u16.to_le_bytes());
+        v.extend(1u16.to_le_bytes());
+        v.extend(8000u32.to_le_bytes());
+        v.extend(16000u32.to_le_bytes());
+        v.extend(2u16.to_le_bytes());
+        v.extend(16u16.to_le_bytes());
+        v.extend(b"data");
+        v.extend(data.to_le_bytes());
+        v.extend((0..n).map(|i| (i % 251) as u8));
+        v
+    }
+
+    fn ensure_prism_cwd() -> bool {
+        if prism_cli::find_prism_exe().is_some() {
+            return true;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        if root.join("prism.exe").is_file() {
+            let _ = std::env::set_current_dir(&root);
+            return prism_cli::find_prism_exe().is_some();
+        }
+        false
+    }
+
+    fn run_task(method: &str, args: Vec<Value>) -> Option<(Vec<(String, Value)>, Value)> {
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(vec![]));
+        let ev2 = events.clone();
+        let em: EventEmitter = Arc::new(move |n: &str, d: Value| {
+            ev2.lock().unwrap().push((n.to_string(), d));
+        });
+        let ts = Arc::new(Mutex::new(TaskState::default()));
+        let r = dispatch_api(method, args, &ts, &em);
+        assert!(r.get("ok").map_or(true, |o| o != &json!(false)), "{} failed to start: {}", method, r);
+        for _ in 0..1200 {
+            {
+                let e = events.lock().unwrap();
+                if let Some((_, d)) = e.iter().find(|(n, _)| n == "task_done") {
+                    return Some((e.clone(), d.clone()));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        None
+    }
+
+    #[test]
+    fn speed_never_spikes_during_compress() {
+        if !ensure_prism_cwd() { eprintln!("prism.exe not found; skip"); return; }
+        let dir = tmpdir("speed");
+        let src = dir.join("big.bin");
+        std::fs::write(&src, (0..4_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect::<Vec<u8>>()).unwrap();
+        let out = dir.join("big.prism");
+        let (evs, done) = run_task("start_compress", vec![json!([src.to_string_lossy()]), json!(out.to_string_lossy())]).expect("timeout");
+        assert_eq!(done["ok"], json!(true), "{}", done);
+        let mut n = 0;
+        for (name, d) in &evs {
+            if name == "task_progress" {
+                n += 1;
+                let sp = d["speed_bps"].as_f64().unwrap_or(0.0);
+                // 1 TB/s is far beyond any real disk; millions of MB/s would be >> this.
+                assert!(sp.is_finite() && sp < 1e12, "speed spike {} in {}", sp, d);
+                assert!(d["pct"].as_i64().unwrap_or(0) <= 99);
+            }
+        }
+        assert!(n >= 0);
+        if let Some(a) = done.get("avg_speed_bps").and_then(|v| v.as_f64()) {
+            assert!(a < 1e12, "avg speed {}", a);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_media_counts_real_files() {
+        let dir = tmpdir("scan");
+        let png = {
+            let mut v = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            v.extend(vec![0u8; 120]);
+            v
+        };
+        let jpg = {
+            let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0];
+            v.extend(vec![0u8; 200]);
+            v.extend([0xFF, 0xD9]);
+            v
+        };
+        let wav = wav_bytes(1000);
+        let mp4 = {
+            let mut v = vec![0, 0, 0, 0x18];
+            v.extend(b"ftypisom");
+            v.extend(vec![0u8; 300]);
+            v
+        };
+        std::fs::write(dir.join("a.png"), &png).unwrap();
+        std::fs::write(dir.join("b.jpg"), &jpg).unwrap();
+        std::fs::write(dir.join("c.wav"), &wav).unwrap();
+        std::fs::write(dir.join("d.mp4"), &mp4).unwrap();
+        let r = call("scan_media_in_sources", vec![json!([dir.to_string_lossy()])]);
+        assert_eq!(r["has_images"], json!(true), "{}", r);
+        assert_eq!(r["has_videos"], json!(true), "{}", r);
+        assert_eq!(r["has_audio"], json!(true), "{}", r);
+        assert_eq!(r["png_count"], json!(1));
+        assert_eq!(r["jpg_count"], json!(1));
+        assert_eq!(r["audio_count"], json!(1));
+        assert_eq!(r["video_count"], json!(1));
+        assert_eq!(r["png_bytes"], json!(png.len()));
+        assert_eq!(r["jpg_bytes"], json!(jpg.len()));
+        assert_eq!(r["audio_bytes"], json!(wav.len()));
+        assert_eq!(r["video_bytes"], json!(mp4.len()));
+        assert_eq!(r["total_bytes"].as_u64().unwrap(), (png.len() + jpg.len() + wav.len() + mp4.len()) as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_expose_every_key_app_js_reads() {
+        let s = call("get_settings", vec![]);
+        for k in [
+            "media_prompt_on_compress", "media_image_mode", "media_video_mode", "media_audio_mode",
+            "extract_restore_images", "extract_restore_videos", "enable_ptns", "default_level",
+            "default_threads", "cpu_info", "cpu_threads", "prism_associated", "shell_registered",
+            "media_capabilities",
+        ] {
+            assert!(s.get(k).map_or(false, |v| !v.is_null()), "missing settings key {}: {}", k, s);
+        }
+        assert!(s["media_prompt_on_compress"].is_boolean());
+        assert!(s["media_capabilities"]["native_tools"].is_object(), "{}", s["media_capabilities"]);
+        assert!(s["cpu_info"]["logical_threads"].as_u64().unwrap_or(0) > 1, "{}", s["cpu_info"]);
+        assert!(s["prism_associated"].is_boolean());
+    }
+
+    #[test]
+    fn full_roundtrip_with_media_staging() {
+        if !ensure_prism_cwd() { eprintln!("prism.exe not found; skip"); return; }
+        let dir = tmpdir("rt");
+        let srcd = dir.join("src");
+        std::fs::create_dir_all(&srcd).unwrap();
+        let txt = "hello prism roundtrip ".repeat(2000);
+        let wav = wav_bytes(20000);
+        std::fs::write(srcd.join("a.txt"), &txt).unwrap();
+        std::fs::write(srcd.join("s.wav"), &wav).unwrap();
+        let out = dir.join("rt.prism");
+        let (_, done) = run_task("start_compress", vec![
+            json!([srcd.to_string_lossy()]), json!(out.to_string_lossy()),
+            json!(5), json!("overwrite"), json!(true), json!(true),
+            json!("native"), json!("native"), json!(0), json!("native"), json!(true),
+        ]).expect("compress timeout");
+        assert_eq!(done["ok"], json!(true), "{}", done);
+        assert!(out.is_file());
+        let o = call("open_archive", vec![json!(out.to_string_lossy())]);
+        assert!(o.get("error").is_none() || o["ok"] != json!(false), "{}", o);
+        let l = call("list_folder", vec![json!("")]);
+        let ls = l.to_string();
+        assert!(ls.contains("src") || ls.contains("a.txt"), "{}", ls);
+        let (_, v) = run_task("start_verify", vec![json!(out.to_string_lossy())]).expect("verify timeout");
+        assert_eq!(v["ok"], json!(true), "{}", v);
+        let xd = dir.join("x");
+        let (_, x) = run_task("start_extract", vec![json!(out.to_string_lossy()), json!(xd.to_string_lossy())]).expect("extract timeout");
+        assert_eq!(x["ok"], json!(true), "{}", x);
+        let found = walkdir::WalkDir::new(&xd).into_iter().flatten()
+            .find(|e| e.file_name() == "a.txt").expect("a.txt extracted");
+        assert_eq!(std::fs::read_to_string(found.path()).unwrap(), txt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn compress_verify_extract_open_list() {
         let prism = std::env::var("PRISM_EXE").ok().map(std::path::PathBuf::from);

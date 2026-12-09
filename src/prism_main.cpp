@@ -3495,10 +3495,18 @@ void cmd_compress(const fs::path& input_path, const fs::path& output_path) {
             }
 
             std::atomic<uint64_t> global_packed{0};
+            if (!out_stdout) {
+                pidx_entries.reserve(mp_files.size());
+                for (const auto& fk : mp_files) {
+                    pidx_entries.push_back(PidxEntry{fk.rel_str, fk.fsize, 0});
+                }
+                build_pidx = true;
+            } else {
+                build_pidx = false;
+            }
             auto demux_res = pack_files_slice_to_tar_demux(
                 mp_files, 0, mp_files.size(), real_orig_size, !out_stdout, total_data_bytes, global_packed, 0);
             std::vector<DirectFileKey>().swap(mp_files);
-            build_pidx = false;
             if (!out_stdout) {
                 std::cout << "[PROGRESS] 20 Preconditioning\n" << std::flush;
                 std::cout << "[PROGRESS] 20 Compressing\n" << std::flush;
@@ -4726,6 +4734,62 @@ inline bool try_print_pidx_entries(FILE* fp, uint64_t file_sz, uint64_t comp_siz
     return true;
 }
 
+inline bool try_list_demux_meta_only(FILE* fp, long long base_off, uint64_t comp_sz, uint32_t flags, const std::string& prefix) {
+    if (!(flags & (1u << 6)) || !(flags & (1u << 1)) || (flags & (1u << 0))) return false;
+    if (comp_sz < 8) return false;
+    if (_fseeki64(fp, base_off + 28LL, SEEK_SET) != 0) return false;
+    uint32_t meta_sz = 0;
+    if (std::fread(&meta_sz, 1, 4, fp) != 4) return false;
+    if (meta_sz == 0 || 4ULL + meta_sz > comp_sz || meta_sz > (128ULL << 20)) return false;
+    ByteVec meta_comp(meta_sz);
+    if (std::fread(meta_comp.data(), 1, meta_sz, fp) != meta_sz) return false;
+    ByteVec meta_stream = (meta_sz >= 4 && std::memcmp(meta_comp.data(), "PBSC", 4) == 0)
+        ? codecs::bsc_parallel_decompress(meta_comp.data(), meta_sz)
+        : codecs::lzma_auto_decompress(meta_comp.data(), meta_sz);
+    ByteVec().swap(meta_comp);
+
+    std::vector<std::pair<std::string, uint64_t>> out_entries;
+    size_t pos = 0;
+    bool first_pdir = true;
+    while (pos < meta_stream.size()) {
+        uint8_t op = meta_stream[pos++];
+        if (op == precond::OP_RAW_CHUNK) {
+            if (pos + 4 > meta_stream.size()) return false;
+            uint32_t hlen = 0;
+            std::memcpy(&hlen, meta_stream.data() + pos, 4);
+            pos += 4;
+            if (pos + hlen > meta_stream.size()) return false;
+            if (first_pdir && hlen == 8 && std::memcmp(meta_stream.data() + pos, "PDIR", 4) == 0) {
+                first_pdir = false;
+            } else if (hlen >= 10) {
+                uint16_t plen = 0;
+                std::memcpy(&plen, meta_stream.data() + pos, 2);
+                if (static_cast<uint32_t>(2 + plen + 8) == hlen) {
+                    std::string rpath(reinterpret_cast<const char*>(meta_stream.data() + pos + 2), plen);
+                    uint64_t fsz = 0;
+                    std::memcpy(&fsz, meta_stream.data() + pos + 2 + plen, 8);
+                    if ((rpath == "__prism_dedup_links__.tsv" || rpath == "__prism_split_manifest__.tsv") && prefix.empty()) {
+                        return false;
+                    }
+                    if (!(rpath.rfind("__prism_split__/", 0) == 0 && prefix.empty())) {
+                        out_entries.emplace_back(std::move(rpath), fsz);
+                    }
+                }
+            }
+            pos += hlen;
+        } else if (op == precond::OP_BUCKET_ENTRY) {
+            if (pos + 5 > meta_stream.size()) return false;
+            pos += 5;
+        } else {
+            return false;
+        }
+    }
+    for (const auto& e : out_entries) {
+        std::cout << "ENTRY\t" << prefix << e.first << "\t" << e.second << "\tFILE\n";
+    }
+    return true;
+}
+
 void cmd_list(const fs::path& input_prism) {
     std::string pstr = input_prism.string();
     FILE* fp = prism_fopen(input_prism, "rb");
@@ -4760,6 +4824,11 @@ void cmd_list(const fs::path& input_prism) {
     bool is_dir = (flags & (1 << 6));
     std::cout << "META\torig_size=" << orig_size << "\tcomp_size=" << comp_size << "\tis_dir=" << (is_dir ? 1 : 0) << "\tflags=" << flags << "\n";
 
+    if (try_print_pidx_entries(fp, file_sz, comp_size)) {
+        std::fclose(fp);
+        return;
+    }
+
     if (flags & FLAG_MULTI_PART) {
         for_each_multipart_entry(fp, comp_size, [&](uint32_t, uint32_t, const std::string& prefix, long long part_off, uint64_t part_len) {
             if (part_len < 28) return;
@@ -4769,6 +4838,7 @@ void cmd_list(const fs::path& input_prism) {
             uint32_t p_flags = 0; std::memcpy(&p_flags, phdr + 8, 4);
             uint64_t p_orig = 0; std::memcpy(&p_orig, phdr + 12, 8);
             uint64_t p_comp = 0; std::memcpy(&p_comp, phdr + 20, 8);
+            if (try_list_demux_meta_only(fp, part_off, p_comp, p_flags, prefix)) return;
             ByteVec part_buf(static_cast<size_t>(part_len));
             _fseeki64(fp, part_off, SEEK_SET);
             if (std::fread(part_buf.data(), 1, static_cast<size_t>(part_len), fp) != static_cast<size_t>(part_len)) return;
@@ -4828,9 +4898,11 @@ void cmd_list(const fs::path& input_prism) {
         return;
     }
 
-    bool pidx_ok = try_print_pidx_entries(fp, file_sz, comp_size);
+    if (try_list_demux_meta_only(fp, 0, comp_size, flags, "")) {
+        std::fclose(fp);
+        return;
+    }
     std::fclose(fp);
-    if (pidx_ok) return;
 
     uint32_t decomp_flags = 0;
     uint64_t decomp_orig = 0;

@@ -145,7 +145,7 @@ fn build_settings(mut s: Map<String, Value>) -> Value {
     );
     s.insert(
         "media_capabilities".into(),
-        json!({ "image": {}, "video": {}, "audio": {}, "tools": [] }),
+        crate::media_repack::detect_media_capabilities(),
     );
     Value::Object(s)
 }

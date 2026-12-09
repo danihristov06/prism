@@ -61,6 +61,8 @@ pub fn start_cold_scan(emit: EventEmitter, args: Vec<Value>) -> Value {
         let min_bytes = (min_size_mb * 1024.0 * 1024.0) as u64;
         let mut items = Vec::new();
         let mut scanned: u64 = 0;
+        let mut scanned_bytes: u64 = 0;
+        let t_start = std::time::Instant::now();
 
         for root in &roots {
             for entry in WalkDir::new(root).max_depth(6).into_iter().flatten() {
@@ -68,6 +70,7 @@ pub fn start_cold_scan(emit: EventEmitter, args: Vec<Value>) -> Value {
                     scanned += 1;
                     if let Ok(meta) = entry.metadata() {
                         let sz = meta.len();
+                        scanned_bytes += sz;
                         if sz >= min_bytes {
                             let mtime = meta
                                 .modified()
@@ -92,7 +95,10 @@ pub fn start_cold_scan(emit: EventEmitter, args: Vec<Value>) -> Value {
                     if scanned % 500 == 0 {
                         emit(
                             "scan_progress",
-                            json!({ "scanned": scanned, "found": items.len() }),
+                            json!({ "scanned": scanned, "found": items.len(), "scanned_files": scanned,
+                                "files_per_sec": scanned as f64 / t_start.elapsed().as_secs_f64().max(0.01),
+                                "scanned_bytes": scanned_bytes, "current_dir": entry.path().parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                                "pct": 0, "phase": "scan", "probed": 0, "total_to_probe": 0 }),
                         );
                     }
                 }
@@ -107,7 +113,7 @@ pub fn start_cold_scan(emit: EventEmitter, args: Vec<Value>) -> Value {
         items.truncate(500);
         emit(
             "scan_done",
-            json!({ "ok": true, "candidates": items, "items": items }),
+            json!({ "ok": true, "total_candidates": items.len(), "candidates": items, "items": items }),
         );
     });
     json!({ "ok": true })
@@ -140,6 +146,7 @@ pub fn compress_cold_items(emit: EventEmitter, args: Vec<Value>) -> Value {
         return json!({ "ok": false, "error": "prism.exe not found", "results": [] });
     };
 
+    let t_all = std::time::Instant::now();
     let lvl_str = level.to_string();
     let mut results = Vec::new();
     for (idx, item) in items.iter().enumerate() {
@@ -158,7 +165,7 @@ pub fn compress_cold_items(emit: EventEmitter, args: Vec<Value>) -> Value {
             "archive": out
         }));
     }
-    emit("task_done", json!({ "ok": true, "task": "compress_cold_items" }));
+    emit("task_done", json!({ "ok": true, "task": "compress_cold_items", "elapsed": t_all.elapsed().as_secs_f64() }));
     json!({ "ok": true, "results": results })
 }
 
@@ -205,9 +212,11 @@ pub fn compress_cold_together(emit: EventEmitter, args: Vec<Value>) -> Value {
     cmd_args.push("-l".to_string());
     cmd_args.push(lvl_str);
 
+    let t_all = std::time::Instant::now();
     let out = new_command_no_window(&prism_exe).args(&cmd_args).output();
     let ok = matches!(out, Ok(ref o) if o.status.success());
-    emit("task_done", json!({ "ok": ok, "task": "compress_cold_together" }));
+    emit("task_done", json!({ "ok": ok, "task": "compress_cold_together", "elapsed": t_all.elapsed().as_secs_f64(),
+        "error": if ok { "" } else { "Compression failed" } }));
     if ok {
         json!({ "ok": true, "archive": out_path })
     } else {

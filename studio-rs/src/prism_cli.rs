@@ -162,15 +162,25 @@ fn emit_progress(c: &TaskCtx, p: &mut Prog) {
         p.samples.remove(0);
     }
     let mut speed = 0.0;
-    if p.samples.len() >= 2 {
-        let (ot, ob) = p.samples[0];
-        let dt = now.duration_since(ot).as_secs_f64();
-        if dt >= 0.25 && processed >= ob {
-            speed = (processed - ob) as f64 / dt;
+    if p.samples.len() >= 2 && p.pct < 100 {
+        // newest sample at least 0.35s old
+        if let Some(&(ot, ob)) = p.samples.iter().rev().find(|s| now.duration_since(s.0).as_secs_f64() >= 0.35) {
+            let dt = now.duration_since(ot).as_secs_f64();
+            if dt >= 0.35 && processed >= ob {
+                speed = (processed - ob) as f64 / dt;
+            }
         }
     }
-    if speed <= 0.0 && processed > 0 {
-        speed = processed as f64 / now.duration_since(p.phase_t0).as_secs_f64().max(0.01);
+    let overall = if processed > 0 {
+        processed as f64 / now.duration_since(p.phase_t0).as_secs_f64().max(0.35)
+    } else {
+        0.0
+    };
+    if speed <= 0.0 {
+        speed = overall;
+    }
+    if overall > 0.0 && speed > overall * 50.0 {
+        speed = overall;
     }
     let eta = if speed > 0.0 && total > processed { (total - processed) as f64 / speed } else { 0.0 };
     let disk_out = if c.output_path.is_empty() {
@@ -366,7 +376,7 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
                         }
                         p.has_real = true;
                         p.samples.push((Instant::now(), d));
-                        while p.samples.len() > 2 && p.samples[0].0.elapsed().as_secs_f64() > 4.0 {
+                        while p.samples.len() > 2 && p.samples[0].0.elapsed().as_secs_f64() > 6.0 {
                             p.samples.remove(0);
                         }
                     }
@@ -494,6 +504,11 @@ pub fn start_compress(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Ve
     let auto_verify = arg_bool(&args, 5, true);
     let threads_arg = arg_i64(&args, 8, 0).max(0) as u64;
     let enable_ptns = arg_bool(&args, 10, true);
+    let mode_arg = |i: usize| {
+        let s = arg_str(&args, i);
+        if s.is_empty() { "off".to_string() } else { s }
+    };
+    let (img_mode, vid_mode, aud_mode) = (mode_arg(6), mode_arg(7), mode_arg(9));
 
     if sources.is_empty() {
         return json!({ "ok": false, "error": "No input files or folders selected" });
@@ -509,7 +524,11 @@ pub fn start_compress(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Ve
     let orig_bytes: u64 = sources.iter().map(|s| path_size(Path::new(s))).sum();
 
     let mut cleanup = None;
-    let src = if sources.len() > 1 {
+    let staged = crate::media_repack::prepare_media_stage(&sources, &img_mode, &vid_mode, &aud_mode, &emit);
+    let src = if let Some((stage_dir, _)) = staged {
+        cleanup = Some(stage_dir.clone());
+        stage_dir.to_string_lossy().to_string()
+    } else if sources.len() > 1 {
         let stage = std::env::temp_dir().join("prism_studio").join(format!("pack_{}", unique_tag()));
         let _ = std::fs::create_dir_all(&stage);
         for s in &sources {
@@ -673,7 +692,12 @@ pub fn start_extract(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Vec
         vec!["d".into(), archive.clone(), target_s.clone(), ow.into()]
     };
 
+    let restore_img = if arg_bool(&args, 5, false) { "restore" } else { "keep" };
+    let restore_vid = if arg_bool(&args, 6, false) { "restore" } else { "keep" };
+    let emit_r = emit.clone();
+    let restore_dir = target_dir.clone();
     let on_done: DoneHook = Box::new(move || {
+        crate::media_repack::restore_extracted_media(&restore_dir, restore_img, restore_vid, &emit_r);
         let ratio = if arc_bytes > 0 && orig_bytes > 0 { r2((arc_bytes as f64 / orig_bytes as f64 * 100.0).max(0.01)) } else { 100.0 };
         let mut m = Map::new();
         m.insert("out_dir".into(), json!(target_s));
