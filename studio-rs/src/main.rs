@@ -82,13 +82,13 @@ fn dispatch_api(
         "fs_create_folder" => fs_api::fs_create_folder(args),
         "fs_open_in_explorer" => fs_api::fs_open_in_explorer(args),
         "fs_open_os" => fs_api::fs_open_os(args),
-        "fs_folder_sizes" => fs_api::fs_folder_sizes(args),
+        "fs_folder_sizes" => fs_api::fs_folder_sizes(emit.clone(), args),
         "get_quick_folders" => fs_api::get_quick_folders(),
         "inspect_paths" => fs_api::inspect_paths(args),
-        "list_folder" => fs_api::list_folder(args),
+        "list_folder" => prism_cli::list_folder(args),
         "check_conflicts" => fs_api::check_conflicts(args),
         "check_extract_conflicts" => fs_api::check_extract_conflicts(args),
-        "pick_files" => fs_api::pick_files(),
+        "pick_files" => fs_api::pick_files(args),
         "pick_folder" => fs_api::pick_folder(),
         "pick_save_archive" => fs_api::pick_save_archive(args),
 
@@ -121,7 +121,7 @@ fn dispatch_api(
         "copy_to_clipboard" => settings_win::copy_to_clipboard(args),
         "register_shell" => settings_win::register_shell(),
         "unregister_shell" => settings_win::unregister_shell(),
-        "set_prism_association" => settings_win::set_prism_association(),
+        "set_prism_association" => settings_win::set_prism_association(args),
         "get_benchmark_data" => settings_win::get_benchmark_data(),
         "get_custom_benchmarks" => settings_win::get_custom_benchmarks(),
         "start_custom_benchmark" => settings_win::start_custom_benchmark(emit.clone(), args),
@@ -154,9 +154,9 @@ const INIT_BRIDGE_JS: &str = r#"
       }
     })
   };
-  window.addEventListener('DOMContentLoaded', () => {
-    window.dispatchEvent(new Event('pywebviewready'));
-  });
+  const fire = () => window.dispatchEvent(new Event('pywebviewready'));
+  if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', fire);
+  else fire();
 })();
 "#;
 
@@ -213,9 +213,20 @@ fn main() {
                 let em = ipc_emit.clone();
                 let px = ipc_proxy.clone();
                 std::thread::spawn(move || {
-                    let res = dispatch_api(&parsed.method, parsed.args, &ts, &em);
-                    let res_json = serde_json::to_string(&res).unwrap_or_else(|_| "null".to_string());
-                    let js = format!("window.__prismIpcResolve({}, true, {});", parsed.id, res_json);
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dispatch_api(&parsed.method, parsed.args, &ts, &em)
+                    }));
+                    let js = match r {
+                        Ok(res) => {
+                            let res_json = serde_json::to_string(&res).unwrap_or_else(|_| "null".to_string());
+                            format!("window.__prismIpcResolve({}, true, {});", parsed.id, res_json)
+                        }
+                        Err(_) => format!(
+                            "window.__prismIpcResolve({}, false, \"internal error in {}\");",
+                            parsed.id,
+                            parsed.method.replace(['"', '\\'], "")
+                        ),
+                    };
                     let _ = px.send_event(UserEvent::EvalJs(js));
                 });
             }
@@ -237,4 +248,130 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env() -> (Arc<Mutex<TaskState>>, EventEmitter) {
+        let em: EventEmitter = Arc::new(|_: &str, _: Value| {});
+        (Arc::new(Mutex::new(TaskState::default())), em)
+    }
+
+    fn call(m: &str, args: Vec<Value>) -> Value {
+        let (ts, em) = env();
+        dispatch_api(m, args, &ts, &em)
+    }
+
+    fn not_unknown(v: &Value) -> bool {
+        !v.get("error").and_then(|e| e.as_str()).map_or(false, |e| e.starts_with("Unknown method"))
+    }
+
+    #[test]
+    fn unknown_method_reports_error() {
+        let v = call("nope_nope", vec![]);
+        assert_eq!(v["ok"], json!(false));
+        assert!(!not_unknown(&v));
+    }
+
+    #[test]
+    fn all_52_methods_are_wired() {
+        // Safe, side-effect-free-ish methods only; interactive/destructive ones are checked by source scan.
+        let src = include_str!("main.rs");
+        let methods = [
+            "cancel_task","start_compress","start_extract","start_verify","open_archive","open_entry_direct",
+            "fs_list","fs_resolve_path","fs_create_folder","fs_open_in_explorer","fs_open_os","fs_folder_sizes",
+            "get_quick_folders","inspect_paths","list_folder","check_conflicts","check_extract_conflicts",
+            "pick_files","pick_folder","pick_save_archive","get_disk_status","start_cold_scan",
+            "compress_cold_items","compress_cold_together","vault_list","vault_add","vault_open",
+            "vault_restore","vault_remove","scan_media_in_sources","inspect_archive_media","get_media_preview",
+            "start_media_reencode","start_media_restore","reencode_optimizer_items","install_native_media_tool",
+            "uninstall_native_media_tool","inspect_repack_archive","start_repack_archive","get_settings",
+            "save_settings","reset_settings","get_startup_action","copy_to_clipboard","register_shell",
+            "unregister_shell","set_prism_association","get_benchmark_data","get_custom_benchmarks",
+            "start_custom_benchmark","delete_custom_benchmark","clear_custom_benchmarks",
+        ];
+        assert_eq!(methods.len(), 52);
+        for m in methods {
+            assert!(src.contains(&format!("\"{}\" =>", m)), "method {} not wired", m);
+        }
+    }
+
+    #[test]
+    fn settings_cpu_threads_and_association_shape() {
+        let s = call("get_settings", vec![]);
+        assert!(s["cpu_threads"].as_u64().unwrap_or(0) > 1, "cpu_threads: {}", s);
+        assert!(s["prism_associated"].is_boolean());
+        assert!(s["shell_registered"].is_boolean());
+    }
+
+    #[test]
+    fn association_toggle_roundtrip() {
+        let orig = settings_win::is_prism_associated();
+        call("set_prism_association", vec![json!(!orig)]);
+        assert_eq!(settings_win::is_prism_associated(), !orig);
+        call("set_prism_association", vec![json!(orig)]);
+        assert_eq!(settings_win::is_prism_associated(), orig);
+    }
+
+    #[test]
+    fn fs_list_resolve_create() {
+        let dir = std::env::temp_dir().join(format!("prism_bridge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().to_string();
+        let r = call("fs_create_folder", vec![json!(d), json!("newdir")]);
+        assert!(not_unknown(&r), "{}", r);
+        assert!(dir.join("newdir").is_dir(), "create result: {}", r);
+        let l = call("fs_list", vec![json!(d)]);
+        assert!(l.to_string().contains("newdir"), "{}", l);
+        let rp = call("fs_resolve_path", vec![json!(d)]);
+        assert!(not_unknown(&rp));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_disk_benchmarks_and_lists() {
+        assert!(call("vault_list", vec![]).is_array());
+        assert!(not_unknown(&call("get_disk_status", vec![])));
+        assert!(not_unknown(&call("get_benchmark_data", vec![])));
+        assert!(call("get_custom_benchmarks", vec![]).is_array());
+        assert!(not_unknown(&call("get_quick_folders", vec![])));
+        assert!(not_unknown(&call("get_startup_action", vec![])));
+    }
+
+    #[test]
+    fn compress_verify_extract_open_list() {
+        let prism = std::env::var("PRISM_EXE").ok().map(std::path::PathBuf::from);
+        let found = prism.filter(|p| p.exists()).is_some()
+            || std::path::Path::new("../prism.exe").exists()
+            || std::path::Path::new("prism.exe").exists();
+        if !found {
+            eprintln!("prism.exe not found; skipping archive round-trip");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("prism_bridge_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.txt");
+        std::fs::write(&src, "hello prism ".repeat(1000)).unwrap();
+        let out = dir.join("a.prism");
+        let r = call("start_compress", vec![json!([src.to_string_lossy()]), json!(out.to_string_lossy())]);
+        assert!(not_unknown(&r), "{}", r);
+        for _ in 0..100 {
+            if out.exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if out.exists() {
+            let o = call("open_archive", vec![json!(out.to_string_lossy())]);
+            assert!(not_unknown(&o), "{}", o);
+            let l = call("list_folder", vec![json!("")]);
+            assert!(not_unknown(&l), "{}", l);
+            assert!(not_unknown(&call("start_verify", vec![json!(out.to_string_lossy())])));
+            let xd = dir.join("x");
+            assert!(not_unknown(&call("start_extract", vec![json!(out.to_string_lossy()), json!(xd.to_string_lossy())])));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

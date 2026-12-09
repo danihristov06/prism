@@ -1,3 +1,4 @@
+use crate::prism_cli::EventEmitter;
 use serde_json::{json, Value};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -7,105 +8,247 @@ use walkdir::WalkDir;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn home_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\"))
+}
+
+fn resolve_known_folder(alias: &str) -> Option<PathBuf> {
+    let key = alias.trim().to_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let home = home_dir();
+    let p = match key.as_str() {
+        "downloads" | "download" | "dl" => home.join("Downloads"),
+        "documents" | "docs" | "doc" | "my documents" => home.join("Documents"),
+        "desktop" => home.join("Desktop"),
+        "pictures" | "photos" | "pics" | "images" => home.join("Pictures"),
+        "videos" | "movies" => home.join("Videos"),
+        "music" => home.join("Music"),
+        "home" | "user" | "profile" | "~" => home,
+        "appdata" | "roaming" => std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join("AppData").join("Roaming")),
+        "localappdata" => std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join("AppData").join("Local")),
+        "temp" | "tmp" => std::env::temp_dir(),
+        "onedrive" => std::env::var("OneDrive")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join("OneDrive")),
+        "program files" | "programfiles" => std::env::var("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files")),
+        "windows" | "win" => std::env::var("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows")),
+        _ => return None,
+    };
+    Some(p)
+}
+
+fn clean_path_str(p: &Path) -> String {
+    p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
+}
+
 pub fn fs_resolve_path(args: Vec<Value>) -> Value {
     let raw = args.first().and_then(|v| v.as_str()).unwrap_or("");
-    let p = if raw.is_empty() {
-        std::env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\"))
+    let s = raw.trim().trim_matches('"');
+    let lower = s.to_lowercase();
+    if s.is_empty() || matches!(lower.as_str(), "drives" | "my computer" | "this pc") {
+        return json!({ "ok": true, "kind": "drives", "path": "" });
+    }
+
+    let mut expanded = if let Some(known) = resolve_known_folder(s) {
+        known
     } else {
-        PathBuf::from(raw)
+        let sep_idx = s.find(['\\', '/']).unwrap_or(s.len());
+        let head = &s[..sep_idx];
+        let tail = if sep_idx < s.len() { &s[sep_idx + 1..] } else { "" };
+        if let Some(known_head) = resolve_known_folder(head) {
+            if tail.is_empty() {
+                known_head
+            } else {
+                known_head.join(tail)
+            }
+        } else {
+            PathBuf::from(s)
+        }
     };
-    let resolved = p.canonicalize().unwrap_or(p);
-    json!({
-        "ok": resolved.exists(),
-        "path": resolved.to_string_lossy().trim_start_matches(r"\\?\")
-    })
+
+    let exp_str = expanded.to_string_lossy().to_string();
+    if exp_str.len() == 2 && exp_str.as_bytes()[1] == b':' {
+        expanded = PathBuf::from(format!("{}\\", exp_str));
+    }
+
+    let abs_p = expanded.canonicalize().unwrap_or(expanded);
+    let abs_str = clean_path_str(&abs_p);
+    if !abs_p.exists() {
+        return json!({ "ok": false, "error": format!("Path not found: {}", abs_str) });
+    }
+    if abs_p.is_dir() {
+        return json!({ "ok": true, "kind": "dir", "path": abs_str });
+    }
+    if abs_str.to_lowercase().ends_with(".prism") {
+        return json!({ "ok": true, "kind": "prism", "path": abs_str });
+    }
+    json!({ "ok": true, "kind": "file", "path": abs_str })
 }
 
 pub fn fs_list(args: Vec<Value>) -> Value {
     let raw = args.first().and_then(|v| v.as_str()).unwrap_or("");
-    let dir = if raw.is_empty() {
-        std::env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\"))
-    } else {
-        PathBuf::from(raw)
-    };
+    let query = args.get(1).and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
 
-    let mut items = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            let meta = entry.metadata().ok();
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let size = if is_dir {
-                0
-            } else {
-                meta.as_ref().map(|m| m.len()).unwrap_or(0)
-            };
-            let mtime = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            items.push(json!({
-                "name": name,
-                "path": path.to_string_lossy(),
-                "is_dir": is_dir,
-                "size": size,
-                "mtime": mtime,
-            }));
+    if raw.is_empty() {
+        let mut items = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if Path::new(&root).exists() {
+                items.push(json!({
+                    "name": root,
+                    "path": root,
+                    "is_dir": true,
+                    "is_prism": false,
+                    "size": 0,
+                    "mtime": 0,
+                }));
+            }
         }
+        return json!({ "path": "", "parent": "", "items": items });
     }
-    items.sort_by(|a, b| {
-        let da = a["is_dir"].as_bool().unwrap_or(false);
-        let db = b["is_dir"].as_bool().unwrap_or(false);
-        db.cmp(&da).then_with(|| {
-            a["name"]
-                .as_str()
-                .unwrap_or("")
-                .to_lowercase()
-                .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
-        })
-    });
 
-    let parent = dir
+    let dir = PathBuf::from(raw);
+    let abs_dir = dir.canonicalize().unwrap_or(dir);
+    let abs_str = clean_path_str(&abs_dir);
+    let parent = abs_dir
         .parent()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(clean_path_str)
+        .filter(|p| p != &abs_str)
         .unwrap_or_default();
 
+    let rd = match std::fs::read_dir(&abs_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            return json!({
+                "path": abs_str,
+                "parent": parent,
+                "items": [],
+                "error": e.to_string()
+            });
+        }
+    };
+
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !query.is_empty() && !name.to_lowercase().contains(&query) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let is_dir = meta.is_dir();
+        let size: i64 = if is_dir { -1 } else { meta.len() as i64 };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let is_prism = !is_dir && name.to_lowercase().ends_with(".prism");
+        let rec = json!({
+            "name": name,
+            "path": clean_path_str(&path),
+            "is_dir": is_dir,
+            "is_prism": is_prism,
+            "size": size,
+            "size_source": "",
+            "mtime": mtime,
+        });
+        if is_dir {
+            dirs.push(rec);
+        } else {
+            files.push(rec);
+        }
+    }
+
+    let by_name = |a: &Value, b: &Value| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
+    };
+    dirs.sort_by(by_name);
+    files.sort_by(by_name);
+    dirs.extend(files);
+
     json!({
-        "ok": true,
-        "path": dir.to_string_lossy(),
+        "path": abs_str,
         "parent": parent,
-        "items": items
+        "items": dirs
     })
 }
 
 pub fn fs_create_folder(args: Vec<Value>) -> Value {
-    let parent = args.first().and_then(|v| v.as_str()).unwrap_or("");
+    let parent_dir = args.first().and_then(|v| v.as_str()).unwrap_or("");
     let name = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
-    let target = Path::new(parent).join(name);
+    let clean = name.trim();
+    if clean.is_empty() || clean.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return json!({ "ok": false, "error": "Invalid folder name" });
+    }
+    if parent_dir.is_empty() || !Path::new(parent_dir).is_dir() {
+        return json!({ "ok": false, "error": "Invalid parent directory" });
+    }
+    let target = Path::new(parent_dir).join(clean);
+    if target.exists() {
+        return json!({ "ok": false, "error": "Folder already exists" });
+    }
     match std::fs::create_dir_all(&target) {
-        Ok(_) => json!({ "ok": true, "path": target.to_string_lossy() }),
+        Ok(_) => json!({ "ok": true, "path": clean_path_str(&target) }),
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
     }
 }
 
 pub fn fs_open_in_explorer(args: Vec<Value>) -> Value {
     let path = args.first().and_then(|v| v.as_str()).unwrap_or("");
-    let _ = Command::new("explorer")
-        .args(["/select,", path])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    if path.is_empty() {
+        let _ = Command::new("explorer.exe")
+            .arg("shell:MyComputerFolder")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        return json!({ "ok": true });
+    }
+    let p = Path::new(path);
+    if !p.exists() {
+        return json!({ "ok": false, "error": "Path not found" });
+    }
+    let abs_p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let abs_str = clean_path_str(&abs_p);
+    if abs_p.is_file() {
+        let _ = Command::new("explorer.exe")
+            .arg(format!("/select,{}", abs_str))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else {
+        let _ = Command::new("explorer.exe")
+            .arg(&abs_str)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
     json!({ "ok": true })
 }
 
 pub fn fs_open_os(args: Vec<Value>) -> Value {
     let path = args.first().and_then(|v| v.as_str()).unwrap_or("");
+    if path.is_empty() || !Path::new(path).exists() {
+        return json!({ "ok": false, "error": "Not found" });
+    }
     let _ = Command::new("cmd")
         .args(["/C", "start", "", path])
         .creation_flags(CREATE_NO_WINDOW)
@@ -113,9 +256,10 @@ pub fn fs_open_os(args: Vec<Value>) -> Value {
     json!({ "ok": true })
 }
 
-pub fn fs_folder_sizes(args: Vec<Value>) -> Value {
+pub fn fs_folder_sizes(emit: EventEmitter, args: Vec<Value>) -> Value {
+    let request_id = args.first().and_then(|v| v.as_i64()).unwrap_or(0);
     let paths: Vec<String> = args
-        .first()
+        .get(1)
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -123,36 +267,54 @@ pub fn fs_folder_sizes(args: Vec<Value>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    let mut map = serde_json::Map::new();
-    for p in paths {
-        let mut total: u64 = 0;
-        for e in WalkDir::new(&p).into_iter().flatten() {
-            if e.file_type().is_file() {
-                total += e.metadata().map(|m| m.len()).unwrap_or(0);
+
+    std::thread::spawn(move || {
+        for p in paths {
+            let mut total: u64 = 0;
+            for e in WalkDir::new(&p).into_iter().flatten() {
+                if e.file_type().is_file() {
+                    total += e.metadata().map(|m| m.len()).unwrap_or(0);
+                }
             }
+            emit(
+                "folder_size",
+                json!({
+                    "request_id": request_id,
+                    "path": p,
+                    "size": total,
+                    "source": "walk"
+                }),
+            );
         }
-        map.insert(p, json!(total));
-    }
-    json!({ "ok": true, "sizes": map })
+        emit("folder_sizes_done", json!({ "request_id": request_id }));
+    });
+
+    json!({ "ok": true })
 }
 
 pub fn get_quick_folders() -> Value {
-    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
-    let hp = Path::new(&home);
+    let hp = home_dir();
     let mut folders = Vec::new();
-    for name in ["Desktop", "Downloads", "Documents", "Pictures", "Videos"] {
-        let p = hp.join(name);
+    let candidates = [
+        ("Downloads", hp.join("Downloads")),
+        ("Pictures", hp.join("Pictures")),
+        ("Videos", hp.join("Videos")),
+        ("Documents", hp.join("Documents")),
+        ("Desktop", hp.join("Desktop")),
+        ("Games", PathBuf::from(r"C:\games")),
+    ];
+    for (label, p) in candidates {
         if p.exists() {
-            folders.push(json!({ "name": name, "path": p.to_string_lossy() }));
+            folders.push(json!({ "label": label, "path": clean_path_str(&p) }));
         }
     }
-    for letter in b'C'..=b'Z' {
+    for letter in b'A'..=b'Z' {
         let root = format!("{}:\\", letter as char);
         if Path::new(&root).exists() {
-            folders.push(json!({ "name": root.clone(), "path": root }));
+            folders.push(json!({ "label": format!("Drive {}", root), "path": root }));
         }
     }
-    json!({ "ok": true, "folders": folders })
+    Value::Array(folders)
 }
 
 pub fn inspect_paths(args: Vec<Value>) -> Value {
@@ -165,23 +327,24 @@ pub fn inspect_paths(args: Vec<Value>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    let mut total_size: u64 = 0;
-    let mut file_count: u64 = 0;
-    for p in &paths {
-        let path = Path::new(p);
-        if path.is_file() {
-            file_count += 1;
-            total_size += path.metadata().map(|m| m.len()).unwrap_or(0);
-        } else if path.is_dir() {
-            for e in WalkDir::new(path).into_iter().flatten() {
-                if e.file_type().is_file() {
-                    file_count += 1;
-                    total_size += e.metadata().map(|m| m.len()).unwrap_or(0);
-                }
-            }
+
+    let mut out = Vec::new();
+    for p in paths {
+        let path = Path::new(&p);
+        let abs_p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let abs_str = clean_path_str(&abs_p);
+        let name = abs_p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| abs_str.clone());
+        if abs_p.is_dir() {
+            out.push(json!({ "path": abs_str, "name": name, "is_dir": true, "size": -1 }));
+        } else if abs_p.is_file() {
+            let sz = abs_p.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(json!({ "path": abs_str, "name": name, "is_dir": false, "size": sz }));
         }
     }
-    json!({ "ok": true, "total_size": total_size, "file_count": file_count, "paths": paths })
+    Value::Array(out)
 }
 
 pub fn list_folder(args: Vec<Value>) -> Value {
@@ -189,34 +352,114 @@ pub fn list_folder(args: Vec<Value>) -> Value {
 }
 
 pub fn check_conflicts(args: Vec<Value>) -> Value {
-    let out_path = args.first().and_then(|v| v.as_str()).unwrap_or("");
-    let exists = !out_path.is_empty() && Path::new(out_path).exists();
-    json!({ "ok": true, "exists": exists, "conflicts": if exists { vec![out_path] } else { vec![] } })
+    let target_paths: Vec<String> = args
+        .first()
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let conflicts: Vec<String> = target_paths
+        .into_iter()
+        .filter(|p| Path::new(p).is_file())
+        .collect();
+    let total = conflicts.len();
+    let limited: Vec<String> = conflicts.into_iter().take(50).collect();
+    json!({
+        "has_conflicts": total > 0,
+        "conflicts": limited,
+        "total_conflicts": total
+    })
 }
 
 pub fn check_extract_conflicts(args: Vec<Value>) -> Value {
-    let out_dir = args.first().and_then(|v| v.as_str()).unwrap_or("");
-    let non_empty = std::fs::read_dir(out_dir)
-        .map(|mut rd| rd.next().is_some())
-        .unwrap_or(false);
-    json!({ "ok": true, "has_conflicts": non_empty })
+    let archive_path = args.first().and_then(|v| v.as_str()).unwrap_or("");
+    let out_dir = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+    let entries: Vec<String> = args
+        .get(2)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let create_subfolder = args.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut target_root = PathBuf::from(out_dir);
+    if create_subfolder && !(entries.len() == 1 && entries[0].ends_with('/')) {
+        let stem = Path::new(archive_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("extracted");
+        target_root = target_root.join(stem);
+    }
+
+    if !target_root.exists() {
+        return json!({ "has_conflicts": false, "conflicts": [], "total_conflicts": 0 });
+    }
+
+    let mut conflicts = Vec::new();
+    let mut total: usize = 0;
+    for rel_raw in &entries {
+        let rel = rel_raw.trim_start_matches(['/', '\\']).replace('/', "\\");
+        if rel.is_empty() {
+            continue;
+        }
+        let target = target_root.join(&rel);
+        if target.is_file() {
+            total += 1;
+            if conflicts.len() < 50 {
+                let existing_bytes = target.metadata().map(|m| m.len()).unwrap_or(0);
+                conflicts.push(json!({
+                    "rel": rel_raw,
+                    "target": clean_path_str(&target),
+                    "existing_bytes": existing_bytes,
+                    "archive_bytes": 0
+                }));
+            }
+        }
+    }
+
+    json!({
+        "has_conflicts": total > 0,
+        "conflicts": conflicts,
+        "total_conflicts": total
+    })
 }
 
-pub fn pick_files() -> Value {
-    let files = rfd::FileDialog::new()
-        .pick_files()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect::<Vec<_>>();
-    json!({ "ok": !files.is_empty(), "paths": files })
+pub fn pick_files(args: Vec<Value>) -> Value {
+    let multiple = args.first().and_then(|v| v.as_bool()).unwrap_or(true);
+    let filter_prism = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut dialog = rfd::FileDialog::new();
+    if filter_prism {
+        dialog = dialog.add_filter("PRISM Archives", &["prism"]);
+    }
+    let files: Vec<Value> = if multiple {
+        dialog
+            .pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| Value::String(p.to_string_lossy().to_string()))
+            .collect()
+    } else {
+        dialog
+            .pick_file()
+            .map(|p| vec![Value::String(p.to_string_lossy().to_string())])
+            .unwrap_or_default()
+    };
+    Value::Array(files)
 }
 
 pub fn pick_folder() -> Value {
     let folder = rfd::FileDialog::new()
         .pick_folder()
-        .map(|p| p.to_string_lossy().to_string());
-    json!({ "ok": folder.is_some(), "path": folder.unwrap_or_default() })
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Value::String(folder)
 }
 
 pub fn pick_save_archive(args: Vec<Value>) -> Value {
@@ -225,9 +468,10 @@ pub fn pick_save_archive(args: Vec<Value>) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("archive.prism");
     let file = rfd::FileDialog::new()
-        .add_filter("PRISM Archive", &["prism"])
+        .add_filter("PRISM Archives", &["prism"])
         .set_file_name(default_name)
         .save_file()
-        .map(|p| p.to_string_lossy().to_string());
-    json!({ "ok": file.is_some(), "path": file.unwrap_or_default() })
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Value::String(file)
 }
