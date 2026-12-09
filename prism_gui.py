@@ -19,6 +19,17 @@ def _parse_startup_args(argv: list[str]) -> tuple[str | None, str | None]:
 
 
 def main():
+    if os.name == "nt":
+        extra_flags = (
+            "--disable-background-timer-throttling "
+            "--disable-backgrounding-occluded-windows "
+            "--disable-renderer-backgrounding "
+            "--disable-gpu "
+            "--disable-gpu-compositing"
+        )
+        prev_flags = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"{prev_flags} {extra_flags}".strip()
+
     open_path, pack_path = _parse_startup_args(sys.argv)
     api = PrismStudioAPI(initial_open_path=open_path, initial_pack_path=pack_path)
     base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))

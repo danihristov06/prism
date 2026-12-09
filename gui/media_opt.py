@@ -957,7 +957,11 @@ def prepare_media_stage(
         procs = os.cpu_count() or 4
         default_w = max(1, procs - 2) if procs >= 4 else max(1, procs - 1)
         cpu_workers = max(1, int(threads)) if int(threads or 0) > 0 else default_w
-        vid_w = max(1, hw_vid_workers) if (caps.get("hw_accel") and video_mode == "visual_lossless") else 1
+        vid_enc = str(caps.get("video_encoder") or "")
+        if caps.get("hw_accel") and video_mode == "visual_lossless":
+            vid_w = 1 if "_amf" in vid_enc else max(1, min(int(hw_vid_workers or 1), 2))
+        else:
+            vid_w = 1
         if parallel_hw_video and (img_jobs or (copy_jobs and copy_non_media)) and vid_jobs and caps.get("hw_accel") and video_mode == "visual_lossless":
             with ThreadPoolExecutor(max_workers=3) as coord:
                 f_cp = coord.submit(_run_copy_batch) if copy_non_media else None
@@ -1123,7 +1127,11 @@ def reencode_standalone(
     try:
         procs = os.cpu_count() or 4
         cpu_workers = max(1, procs - 2) if procs >= 4 else max(1, procs - 1)
-        vid_w = max(1, hw_vid_workers) if (caps.get("hw_accel") and video_mode == "visual_lossless") else 1
+        vid_enc = str(caps.get("video_encoder") or "")
+        if caps.get("hw_accel") and video_mode == "visual_lossless":
+            vid_w = 1 if "_amf" in vid_enc else max(1, min(int(hw_vid_workers or 1), 2))
+        else:
+            vid_w = 1
         if parallel_hw_video and img_jobs and vid_jobs and caps.get("hw_accel") and video_mode == "visual_lossless":
             with ThreadPoolExecutor(max_workers=2) as coord:
                 f_img = coord.submit(_run_batch, img_jobs, "image", cpu_workers, "Re-encoding images")

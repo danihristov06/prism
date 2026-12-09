@@ -1434,7 +1434,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
     std::vector<Candidate> candidates;
     size_t pos = 0;
     constexpr size_t MAX_TOTAL_INFLATED_NORM = 256ULL * 1024 * 1024;
-    const size_t MAX_TOTAL_INFLATED = all_levels ? (2048ULL * 1024 * 1024) : MAX_TOTAL_INFLATED_NORM;
+    const size_t MAX_TOTAL_INFLATED = all_levels ? (512ULL * 1024 * 1024) : MAX_TOTAL_INFLATED_NORM;
     size_t total_inflated_bytes = 0;
 #ifdef __AVX2__
     const __m256i vP = _mm256_set1_epi8('P');
@@ -1665,7 +1665,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
         if (inflated_ok) {
             static constexpr int kLevels[9] = {6, 9, 8, 5, 1, 7, 4, 3, 2};
             static constexpr int kStrats[3] = {Z_DEFAULT_STRATEGY, Z_FILTERED, Z_RLE};
-            int n_levels = all_levels ? 9 : 5;
+            int n_levels = all_levels ? 6 : 5;
             int n_strats = cand.is_zlib ? 3 : 1;
             int wbits = cand.is_zlib ? 15 : -15;
             size_t redef_cap = cand.usize + 1024;
@@ -1736,7 +1736,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                     }
                 }
             }
-            if (!verified[i].valid && !cand.is_zlib && cand.idat_chunk_lens.empty()) {
+            if (!verified[i].valid && !cand.is_zlib && cand.idat_chunk_lens.empty() && cand.usize <= 8ULL * 1024 * 1024) {
                 std::vector<unsigned char> comp_in(data + cand.data_off, data + cand.data_off + cand.csize);
                 std::vector<unsigned char> unpacked, recon_meta;
                 if (preflate_decode(unpacked, recon_meta, comp_in) &&
@@ -1753,7 +1753,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                         verified[i].valid = true;
                     }
                 }
-            } else if (!verified[i].valid && cand.is_zlib && cand.idat_chunk_lens.empty() && cand.csize > 6) {
+            } else if (!verified[i].valid && cand.is_zlib && cand.idat_chunk_lens.empty() && cand.csize > 6 && cand.usize <= 8ULL * 1024 * 1024) {
                 std::vector<unsigned char> comp_in(data + cand.data_off + 2, data + cand.data_off + cand.csize - 4);
                 std::vector<unsigned char> unpacked, recon_meta;
                 if (preflate_decode(unpacked, recon_meta, comp_in) &&

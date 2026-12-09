@@ -37,6 +37,7 @@
 #include "prism_buf.hpp"
 #include "prism_precond.hpp"
 #include "prism_codecs.hpp"
+#include "prism_precond_formats.hpp"
 
 namespace fs = std::filesystem;
 
@@ -885,7 +886,8 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
     if (len == 0) return out;
 
     size_t cdc_min_len = g_fast_mode ? (16ULL * 1024 * 1024) : (4ULL * 1024 * 1024);
-    bool use_cdc = enable_cdc && (len >= cdc_min_len);
+    uint64_t cdc_ram_lim = codecs::compute_ram_budget() / 2ULL;
+    bool use_cdc = enable_cdc && (len >= cdc_min_len) && (len <= (512ULL << 20)) && (len <= cdc_ram_lim);
     precond::CdcResult cdc_res;
     if (use_cdc) {
         cdc_res = precond::cdc_encode(ptr, len);
@@ -929,7 +931,10 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
     if (bucket_id == precond::BUCKET_STORE) {
         if (!cdc_applied) {
             if (!g_fast_mode && target_len >= 4ULL * 1024 * 1024) {
-                auto s_cdc = precond::cdc_encode_store(target_ptr, target_len);
+                precond::CdcResult s_cdc;
+                if (target_len <= (512ULL << 20) && target_len <= cdc_ram_lim) {
+                    s_cdc = precond::cdc_encode_store(target_ptr, target_len);
+                }
                 if (s_cdc.applied) {
                     release_now();
                     ByteVec table_comp;
@@ -992,6 +997,27 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
 
     switch (bucket_id) {
         case precond::BUCKET_TEXT: {
+            if (!g_fast_mode && target_len >= 1024) {
+                auto sfp = precond_fmt::sfp_encode(target_ptr, target_len, codecs::g_comp_level >= 9);
+                if (sfp.applied) {
+                    release_now();
+                    sub_codec_id = 12;
+                    uint64_t tr_orig = static_cast<uint64_t>(sfp.data.size());
+                    double sscale = sfp.data.empty() ? 1.0 : (static_cast<double>(target_len) / static_cast<double>(sfp.data.size()));
+                    out.body = (sfp.inner_codec == 0)
+                        ? ((sfp.data.size() >= 4ULL * 1024 * 1024)
+                            ? codecs::lrm_bsc_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale, &sfp.data)
+                            : codecs::bsc_parallel_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale))
+                        : codecs::lrm_lzma2_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24, 3, 0, 2, 6, sscale, &sfp.data);
+                    ByteVec().swap(sfp.data);
+                    append_cdc_header(out.prefix);
+                    out.prefix.push_back(sub_codec_id);
+                    out.prefix.push_back(sfp.fmt_id);
+                    out.prefix.push_back(sfp.inner_codec);
+                    out.prefix.insert(out.prefix.end(), reinterpret_cast<const uint8_t*>(&tr_orig), reinterpret_cast<const uint8_t*>(&tr_orig) + 8);
+                    return out;
+                }
+            }
             if (!g_fast_mode && target_len >= 65536) {
                 auto b64_res = precond::b64_precond_encode(target_ptr, target_len);
                 const uint8_t* p1 = b64_res.applied ? b64_res.transformed.data() : target_ptr;
@@ -1121,6 +1147,27 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
             break;
         }
         case precond::BUCKET_STRIDE: {
+            if (!g_fast_mode && target_len >= 1024) {
+                auto sfp = precond_fmt::sfp_encode(target_ptr, target_len, codecs::g_comp_level >= 9);
+                if (sfp.applied) {
+                    release_now();
+                    sub_codec_id = 12;
+                    uint64_t tr_orig = static_cast<uint64_t>(sfp.data.size());
+                    double sscale = sfp.data.empty() ? 1.0 : (static_cast<double>(target_len) / static_cast<double>(sfp.data.size()));
+                    out.body = (sfp.inner_codec == 0)
+                        ? ((sfp.data.size() >= 4ULL * 1024 * 1024)
+                            ? codecs::lrm_bsc_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale, &sfp.data)
+                            : codecs::bsc_parallel_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale))
+                        : codecs::lrm_lzma2_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24, 3, 0, 2, 6, sscale, &sfp.data);
+                    ByteVec().swap(sfp.data);
+                    append_cdc_header(out.prefix);
+                    out.prefix.push_back(sub_codec_id);
+                    out.prefix.push_back(sfp.fmt_id);
+                    out.prefix.push_back(sfp.inner_codec);
+                    out.prefix.insert(out.prefix.end(), reinterpret_cast<const uint8_t*>(&tr_orig), reinterpret_cast<const uint8_t*>(&tr_orig) + 8);
+                    return out;
+                }
+            }
             auto stride_res = precond::stride_encode(target_ptr, target_len);
             if (stride_res.applied) {
                 release_now();
@@ -1383,6 +1430,21 @@ inline ByteVec decode_sub_codec_payload(uint8_t sub_codec_id, const uint8_t* pda
         ByteVec out;
         if (!precond::fat_dwarf_pair_decode(raw_p.data(), raw_p.size(), out)) {
             throw std::runtime_error("fat_dwarf_pair_decode failed");
+        }
+        return out;
+    } else if (sub_codec_id == 12) {
+        if (plen < 10) throw std::runtime_error("Invalid PSFP bucket");
+        uint8_t fmt_id = pdata[0];
+        uint8_t inner_c = pdata[1];
+        uint64_t tr_orig = 0;
+        std::memcpy(&tr_orig, pdata + 2, 8);
+        ByteVec tr = (inner_c == 0)
+            ? codecs::bsc_parallel_decompress(pdata + 10, plen - 10)
+            : codecs::lzma_auto_decompress(pdata + 10, plen - 10);
+        if (tr.size() != tr_orig) throw std::runtime_error("PSFP inner size mismatch");
+        ByteVec out;
+        if (!precond_fmt::sfp_decode(fmt_id, tr.data(), tr.size(), expected_orig, out)) {
+            throw std::runtime_error("sfp_decode failed");
         }
         return out;
     }
@@ -1932,6 +1994,8 @@ struct DirectFileKey {
     uint64_t pdir_hdr_off = 0;
     precond::TarBucketId b_id = precond::BUCKET_BINARY;
     size_t bucket_off = 0;
+    uint64_t src_offset = 0;
+    bool is_virtual = false;
     std::vector<uint8_t> cached_data;
 };
 
@@ -2046,6 +2110,10 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
         #pragma omp parallel for num_threads(tb.total()) schedule(dynamic, 1) if(tb.total() > 1 && n_files >= 16)
         for (int k = 0; k < static_cast<int>(n_files); ++k) {
             auto& fk = files[s_idx + static_cast<size_t>(k)];
+            if (fk.is_virtual) {
+                fk.b_id = precond::BUCKET_TEXT;
+                continue;
+            }
             if (fk.fsize == 0) {
                 fk.b_id = precond::BUCKET_BINARY;
                 continue;
@@ -2095,6 +2163,11 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
 #ifdef _WIN32
             HANDLE h = CreateFileW(fk.win_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
             if (h != INVALID_HANDLE_VALUE) {
+                if (fk.src_offset > 0) {
+                    LARGE_INTEGER li_off{};
+                    li_off.QuadPart = static_cast<LONGLONG>(fk.src_offset);
+                    SetFilePointerEx(h, li_off, nullptr, FILE_BEGIN);
+                }
                 while (got_total < tier1_cap) {
                     DWORD got = 0;
                     if (!ReadFile(h, probe.data() + got_total, static_cast<DWORD>(tier1_cap - got_total), &got, nullptr) || got == 0) break;
@@ -2116,6 +2189,9 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
 #else
             FILE* fp = prism_fopen(fk.fpath, "rb");
             if (fp) {
+                if (fk.src_offset > 0) {
+                    fseeko(fp, static_cast<off_t>(fk.src_offset), SEEK_SET);
+                }
                 got_total = std::fread(probe.data(), 1, tier1_cap, fp);
                 if (fk.fsize > 262144ULL && got_total > 0) {
                     decided = try_fast_tier1(probe.data(), got_total, fk.fsize, b_id);
@@ -2268,9 +2344,9 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                     }
                     continue;
                 }
-                if (pre > 0) {
+                if (fk.src_offset + pre > 0) {
                     LARGE_INTEGER li;
-                    li.QuadPart = static_cast<LONGLONG>(pre);
+                    li.QuadPart = static_cast<LONGLONG>(fk.src_offset + pre);
                     if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
                         read_ok = false;
                     }
@@ -2294,7 +2370,7 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                     }
                     continue;
                 }
-                if (pre > 0) std::fseek(fp, static_cast<long>(pre), SEEK_SET);
+                if (fk.src_offset + pre > 0) fseeko(fp, static_cast<off_t>(fk.src_offset + pre), SEEK_SET);
                 got_total += std::fread(dst_ptr + pre, 1, want - pre, fp);
                 read_ok = (got_total == want);
                 std::fclose(fp);
@@ -2506,6 +2582,29 @@ inline ByteVec compress_stream(const uint8_t* data, size_t len, uint32_t& flags)
         return codecs::exec_arm64_compress(data, len);
     }
 
+    if (!g_fast_mode && len >= 1024) {
+        auto sfp = precond_fmt::sfp_encode(data, len, codecs::g_comp_level >= 9);
+        if (sfp.applied) {
+            flags |= (1u << 14);
+            codecs::reset_payload_progress(static_cast<uint64_t>(len));
+            double sscale = sfp.data.empty() ? 1.0 : (static_cast<double>(len) / static_cast<double>(sfp.data.size()));
+            ByteVec inner = (sfp.inner_codec == 0)
+                ? codecs::bsc_parallel_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale)
+                : codecs::lrm_lzma2_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24, 3, 0, 2, 6, sscale, &sfp.data);
+            uint64_t tr_orig = static_cast<uint64_t>(sfp.data.size());
+            ByteVec().swap(sfp.data);
+            ByteVec container;
+            container.reserve(14 + inner.size());
+            container.insert(container.end(), {'P', 'S', 'F', 'P'});
+            container.push_back(sfp.fmt_id);
+            container.push_back(sfp.inner_codec);
+            const uint8_t* p_to = reinterpret_cast<const uint8_t*>(&tr_orig);
+            container.insert(container.end(), p_to, p_to + 8);
+            container.insert(container.end(), inner.begin(), inner.end());
+            return container;
+        }
+    }
+
     auto stride_res = precond::stride_encode(data, len);
     if (stride_res.applied) {
         flags |= (1 << 2);
@@ -2596,6 +2695,23 @@ inline ByteVec decompress_stream(const uint8_t* data, size_t len, uint64_t orig_
         ByteVec out;
         bool ok = precond::tar_demux_decode(meta_stream.data(), meta_stream.size(), buckets, orig_size, out);
         if (!ok) throw std::runtime_error("tar_demux_decode failed");
+        return out;
+    }
+
+    if (flags & (1u << 14)) {
+        if (len < 14 || std::memcmp(data, "PSFP", 4) != 0) throw std::runtime_error("Invalid PSFP stream");
+        uint8_t fmt_id = data[4];
+        uint8_t inner_c = data[5];
+        uint64_t tr_orig = 0;
+        std::memcpy(&tr_orig, data + 6, 8);
+        ByteVec tr = (inner_c == 0)
+            ? codecs::bsc_parallel_decompress(data + 14, len - 14)
+            : codecs::lzma_auto_decompress(data + 14, len - 14);
+        if (tr.size() != tr_orig) throw std::runtime_error("PSFP stream inner size mismatch");
+        ByteVec out;
+        if (!precond_fmt::sfp_decode(fmt_id, tr.data(), tr.size(), orig_size, out)) {
+            throw std::runtime_error("sfp_decode stream failed");
+        }
         return out;
     }
 
@@ -3197,7 +3313,55 @@ void cmd_compress(const fs::path& input_path, const fs::path& output_path) {
             uint64_t total_data_bytes = 0;
             walk_and_sort_directory(input_path, mp_files, total_data_bytes);
 
-            if (!out_stdout && total_data_bytes > part_limit && mp_files.size() > 1) {
+            if (!out_stdout && total_data_bytes > part_limit && !mp_files.empty()) {
+                bool any_oversize = false;
+                for (const auto& fk : mp_files) {
+                    if (fk.fsize > part_limit) { any_oversize = true; break; }
+                }
+                if (any_oversize) {
+                    std::vector<DirectFileKey> split_files;
+                    split_files.reserve(mp_files.size() + 32);
+                    std::string split_manifest;
+                    uint64_t next_split_id = 1;
+                    for (auto& fk : mp_files) {
+                        if (fk.fsize <= part_limit) {
+                            split_files.push_back(std::move(fk));
+                            continue;
+                        }
+                        uint64_t sid = next_split_id++;
+                        uint64_t n_chunks = (fk.fsize + part_limit - 1) / part_limit;
+                        split_manifest += fk.rel_str + "\t" + std::to_string(sid) + "\t" +
+                                          std::to_string(n_chunks) + "\t" + std::to_string(fk.fsize) + "\n";
+                        for (uint64_t ci = 0; ci < n_chunks; ++ci) {
+                            DirectFileKey ch;
+#ifdef _WIN32
+                            ch.win_path = fk.win_path;
+#else
+                            ch.fpath = fk.fpath;
+#endif
+                            char seq_buf[16];
+                            std::snprintf(seq_buf, sizeof(seq_buf), "%06llu", static_cast<unsigned long long>(ci));
+                            ch.rel_str = "__prism_split__/" + std::to_string(sid) + "/" + seq_buf;
+                            ch.lower_ext = fk.lower_ext;
+                            ch.ext_rank = fk.ext_rank;
+                            ch.src_offset = ci * part_limit;
+                            ch.fsize = std::min<uint64_t>(part_limit, fk.fsize - ch.src_offset);
+                            split_files.push_back(std::move(ch));
+                        }
+                    }
+                    if (!split_manifest.empty()) {
+                        DirectFileKey mf;
+                        mf.rel_str = "__prism_split_manifest__.tsv";
+                        mf.is_virtual = true;
+                        mf.fsize = split_manifest.size();
+                        mf.b_id = precond::BUCKET_TEXT;
+                        mf.cached_data.assign(split_manifest.begin(), split_manifest.end());
+                        total_data_bytes += mf.fsize;
+                        split_files.push_back(std::move(mf));
+                    }
+                    mp_files = std::move(split_files);
+                }
+
                 std::vector<std::pair<size_t, size_t>> parts;
                 size_t p_start = 0;
                 uint64_t p_bytes = 0;
@@ -3757,6 +3921,73 @@ void cmd_decompress(const fs::path& input_prism, const fs::path& output_path) {
                         }
                         df.close();
                         fs::remove(dedup_tsv, ec_d);
+                    }
+                }
+                {
+                    fs::path split_tsv = output_path / "__prism_split_manifest__.tsv";
+                    std::error_code ec_s;
+                    if (fs::exists(split_tsv, ec_s) && fs::is_regular_file(split_tsv, ec_s)) {
+                        std::ifstream sf(split_tsv, std::ios::binary);
+                        std::string line;
+                        std::vector<uint8_t> io_buf(4ULL * 1024 * 1024);
+                        while (std::getline(sf, line)) {
+                            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                            if (line.empty()) continue;
+                            size_t t1 = line.find('\t');
+                            size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+                            size_t t3 = (t2 == std::string::npos) ? std::string::npos : line.find('\t', t2 + 1);
+                            if (t1 == std::string::npos || t2 == std::string::npos || t3 == std::string::npos) continue;
+                            std::string orig_rel = line.substr(0, t1);
+                            std::string sid_str = line.substr(t1 + 1, t2 - t1 - 1);
+                            uint64_t n_chunks = std::strtoull(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
+                            uint64_t orig_fsz = std::strtoull(line.substr(t3 + 1).c_str(), nullptr, 10);
+                            fs::path dst_p = output_path / fs::u8path(sanitize_rel_path(orig_rel));
+                            if (dst_p.has_parent_path()) prism_create_directories(dst_p.parent_path());
+                            FILE* out_fp = prism_fopen(dst_p, "wb");
+                            if (!out_fp) throw std::runtime_error("Failed to open reconstructed file: " + orig_rel);
+#ifdef _WIN32
+                            if (orig_fsz >= (1ULL << 20)) {
+                                HANDLE oh = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(out_fp)));
+                                if (oh != INVALID_HANDLE_VALUE) {
+                                    LARGE_INTEGER li_s{}, li_z{};
+                                    li_s.QuadPart = static_cast<LONGLONG>(orig_fsz);
+                                    if (SetFilePointerEx(oh, li_s, nullptr, FILE_BEGIN)) {
+                                        SetEndOfFile(oh);
+                                        SetFilePointerEx(oh, li_z, nullptr, FILE_BEGIN);
+                                    }
+                                }
+                            }
+#endif
+                            uint64_t written_tot = 0;
+                            for (uint64_t ci = 0; ci < n_chunks; ++ci) {
+                                char seq_buf[16];
+                                std::snprintf(seq_buf, sizeof(seq_buf), "%06llu", static_cast<unsigned long long>(ci));
+                                fs::path ch_p = output_path / "__prism_split__" / sid_str / seq_buf;
+                                FILE* ch_fp = prism_fopen(ch_p, "rb");
+                                if (!ch_fp) {
+                                    std::fclose(out_fp);
+                                    throw std::runtime_error("Missing split chunk: " + ch_p.string());
+                                }
+                                size_t nread = 0;
+                                while ((nread = std::fread(io_buf.data(), 1, io_buf.size(), ch_fp)) > 0) {
+                                    if (std::fwrite(io_buf.data(), 1, nread, out_fp) != nread) {
+                                        std::fclose(ch_fp);
+                                        std::fclose(out_fp);
+                                        throw std::runtime_error("Failed writing reconstructed file: " + orig_rel);
+                                    }
+                                    written_tot += nread;
+                                }
+                                std::fclose(ch_fp);
+                                fs::remove(ch_p, ec_s);
+                            }
+                            std::fclose(out_fp);
+                            if (written_tot != orig_fsz) {
+                                throw std::runtime_error("Reconstructed size mismatch for: " + orig_rel);
+                            }
+                        }
+                        sf.close();
+                        fs::remove(split_tsv, ec_s);
+                        fs::remove_all(output_path / "__prism_split__", ec_s);
                     }
                 }
                 if (!out_stdout) {
@@ -4570,6 +4801,23 @@ void cmd_list(const fs::path& input_prism) {
                                 std::cout << "ENTRY\t" << dst_rel << "\t" << sz_str << "\tFILE\n";
                             }
                         }
+                    } else if (rpath == "__prism_split_manifest__.tsv" && prefix.empty()) {
+                        std::string tsv(reinterpret_cast<const char*>(fdata), static_cast<size_t>(fsz));
+                        size_t pos = 0;
+                        while (pos < tsv.size()) {
+                            size_t nl = tsv.find('\n', pos);
+                            std::string ln = (nl == std::string::npos) ? tsv.substr(pos) : tsv.substr(pos, nl - pos);
+                            pos = (nl == std::string::npos) ? tsv.size() : (nl + 1);
+                            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+                            if (ln.empty()) continue;
+                            size_t t1 = ln.find('\t');
+                            size_t t3 = ln.rfind('\t');
+                            if (t1 != std::string::npos && t3 != std::string::npos && t3 > t1) {
+                                std::cout << "ENTRY\t" << ln.substr(0, t1) << "\t" << ln.substr(t3 + 1) << "\tFILE\n";
+                            }
+                        }
+                    } else if (rpath.rfind("__prism_split__/", 0) == 0 && prefix.empty()) {
+                        continue;
                     } else {
                         std::cout << "ENTRY\t" << prefix << rpath << "\t" << fsz << "\tFILE\n";
                     }
@@ -5028,6 +5276,22 @@ void print_usage() {
 }
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    {
+        struct PrismPowerThrottlingState {
+            ULONG Version;
+            ULONG ControlMask;
+            ULONG StateMask;
+        };
+        PrismPowerThrottlingState pts{1u, 0x1u | 0x4u, 0u};
+        SetProcessInformation(GetCurrentProcess(), static_cast<PROCESS_INFORMATION_CLASS>(4), &pts, sizeof(pts));
+    }
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    struct WinExecStateGuard {
+        ~WinExecStateGuard() { SetThreadExecutionState(ES_CONTINUOUS); }
+    } win_exec_guard;
+#endif
     try {
         prism::g_fast_mode = false;
         prism::codecs::g_ultra_mode = false;

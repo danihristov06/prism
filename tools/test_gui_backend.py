@@ -813,6 +813,68 @@ def main():
             api._window = old_win
         assert any('"task_done"' in c for c in js_calls) and not any('"task_progress"' in c for c in js_calls), f"Stale task_progress leaked past task_done: {js_calls}"
 
+    # 23) Giant single-file multi-part split & SHA-256 round-trip + EcoQoS check
+    if os.name == "nt":
+        import gui.backend as gb
+        assert gb._disable_win_ecoqos() is True
+    with tempfile.TemporaryDirectory(prefix="prism_split_test_") as tmp_s:
+        import hashlib
+        src_s = os.path.join(tmp_s, "giant_dir")
+        os.makedirs(src_s, exist_ok=True)
+        giant_p = os.path.join(src_s, "pakchunk0.ucas")
+        with open(giant_p, "wb") as gf:
+            # 14 MB single file with mixed repetitive + random blocks
+            for bi in range(14):
+                gf.write((b"UE5_PAK_BLOCK_" * 36000) if (bi % 2 == 0) else os.urandom(1024 * 1024))
+        orig_sha = hashlib.sha256(open(giant_p, "rb").read()).hexdigest()
+        arc_s = os.path.join(tmp_s, "giant.prism")
+        ext_s = os.path.join(tmp_s, "giant_ext")
+
+        old_pl = os.environ.get("PRISM_PART_LIMIT_MB")
+        old_rb = os.environ.get("PRISM_RAM_BUDGET_MB")
+        os.environ["PRISM_PART_LIMIT_MB"] = "4"
+        os.environ["PRISM_RAM_BUDGET_MB"] = "512"
+        split_ev = []
+        done_sp = threading.Event()
+        orig_emit8 = api._emit
+        def _cap_sp(ev, pl):
+            split_ev.append((ev, dict(pl)))
+            if ev == "task_done" and pl.get("task") in ("compress", "extract"):
+                done_sp.set()
+        api._emit = _cap_sp
+        try:
+            st_sc = api.start_compress([src_s], arc_s, level=9, auto_verify=False, image_mode="off", video_mode="off", audio_mode="off")
+            assert st_sc["ok"] is True
+            assert done_sp.wait(timeout=60), "giant single-file compress timed out"
+            done_sp.clear()
+
+            sp_tp = [pl for ev, pl in split_ev if ev == "task_progress" and pl.get("processed_bytes", 0) > 0]
+            assert sp_tp and any(pl.get("speed_bps", 0) > 0 and pl.get("out_bytes", 0) > 0 for pl in sp_tp), f"Expected live telemetry on split compress: {split_ev}"
+
+            # prism l must show logical pakchunk0.ucas, not __prism_split__
+            lp = subprocess.run([prism.find_prism_exe(), "l", arc_s], capture_output=True, text=True, check=True)
+            assert "pakchunk0.ucas" in lp.stdout and "__prism_split__" not in lp.stdout, f"Unexpected list output:\n{lp.stdout}"
+
+            st_se = api.start_extract(arc_s, ext_s, overwrite_mode="overwrite")
+            assert st_se["ok"] is True
+            assert done_sp.wait(timeout=60), "giant single-file extract timed out"
+        finally:
+            api._emit = orig_emit8
+            if old_pl is None:
+                os.environ.pop("PRISM_PART_LIMIT_MB", None)
+            else:
+                os.environ["PRISM_PART_LIMIT_MB"] = old_pl
+            if old_rb is None:
+                os.environ.pop("PRISM_RAM_BUDGET_MB", None)
+            else:
+                os.environ["PRISM_RAM_BUDGET_MB"] = old_rb
+
+        ext_giant = os.path.join(ext_s, "pakchunk0.ucas")
+        assert os.path.isfile(ext_giant), "Reconstructed pakchunk0.ucas missing"
+        assert not os.path.exists(os.path.join(ext_s, "__prism_split__")), "Leftover __prism_split__ dir"
+        assert not os.path.exists(os.path.join(ext_s, "__prism_split_manifest__.tsv")), "Leftover split manifest"
+        assert hashlib.sha256(open(ext_giant, "rb").read()).hexdigest() == orig_sha, "SHA-256 mismatch on split reconstruct"
+
     api._cleanup()
     print("All PRISM Studio backend, scanner, and vault tests PASSED!")
 

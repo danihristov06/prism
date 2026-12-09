@@ -33,6 +33,35 @@ from gui import media_opt
 from gui import win_integration
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_NORMAL_PRIORITY = 0x00000020 if os.name == "nt" else 0
+
+
+def _disable_win_ecoqos() -> bool:
+    """Disable Windows 11 EcoQoS background throttling and keep process at Normal priority."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PowerThrottlingState(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.ULONG),
+                ("ControlMask", wintypes.ULONG),
+                ("StateMask", wintypes.ULONG),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        hproc = k32.GetCurrentProcess()
+        k32.SetPriorityClass(hproc, _NORMAL_PRIORITY)
+        pts = _PowerThrottlingState(1, 0x1 | 0x4, 0)
+        k32.SetProcessInformation(hproc, 4, ctypes.byref(pts), ctypes.sizeof(pts))
+        return True
+    except Exception:
+        return False
 
 
 def detect_cpu_info() -> dict:
@@ -213,6 +242,7 @@ class PrismStudioAPI:
         initial_open_path: Optional[str] = None,
         initial_pack_path: Optional[str] = None,
     ):
+        _disable_win_ecoqos()
         self._window = None
         self._settings_file = Path(settings_file) if settings_file else (Path.home() / ".prism_studio.json")
         self._custom_bench_file = Path.home() / ".prism_custom_benchmarks.json"
@@ -883,11 +913,13 @@ class PrismStudioAPI:
             else:
                 processed = 0
 
+            while len(speed_samples) > 1 and (now - speed_samples[0][0]) > 6.0:
+                speed_samples.pop(0)
             speed_bps = 0.0
             if len(speed_samples) >= 2:
                 old_t, old_b = speed_samples[0]
                 dt_w = now - old_t
-                if dt_w >= 0.25 and processed >= old_b:
+                if dt_w >= 0.25 and processed >= old_b and (now - speed_samples[-1][0]) <= 6.0:
                     speed_bps = (processed - old_b) / dt_w
             if speed_bps <= 0.0 and processed > 0:
                 phase_el = max(0.01, now - state["phase_t0"])
@@ -931,7 +963,7 @@ class PrismStudioAPI:
             hb.start()
             self._running_proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=_NO_WINDOW
+                text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=_NO_WINDOW | _NORMAL_PRIORITY
             )
             lines = []
             for line in self._running_proc.stdout:
@@ -2075,7 +2107,7 @@ class PrismStudioAPI:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                creationflags=_NO_WINDOW,
+                creationflags=_NO_WINDOW | _NORMAL_PRIORITY,
             )
             self._active_proc = proc
             last_lines: list[str] = []

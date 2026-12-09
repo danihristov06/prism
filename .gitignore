@@ -13,3 +13,4 @@ dist/
 prism.exe
 prism
 benchmark_prism_vs_7z.py
+studio-rs/target/

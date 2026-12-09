@@ -863,26 +863,21 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
     int inner_threads = 1;
     int outer_threads = nested ? 1 : target_t;
     if (dict_mb > 32) outer_threads = std::min(outer_threads, 8);
+    uint64_t avail_r = 0, total_r = 0;
+    available_ram_bytes(avail_r, total_r);
+    const bool low_ram_host = (total_r <= (18ULL << 30)) || (avail_r < (8ULL << 30));
+    size_t ultra_tc = low_ram_host ? (64ULL * 1024 * 1024) : (128ULL * 1024 * 1024);
+
     if (g_comp_level >= 9 && !g_fast_mode) {
-        if (len > 512ULL * 1024 * 1024) {
-            dict_mb = 64;
-            fb = 273;
-            mc = 128;
-            level = 9;
+        dict_mb = (avail_r < (4ULL << 30)) ? 32 : 64;
+        fb = 273;
+        mc = 128;
+        level = 9;
+        if (len > ultra_tc) {
             inner_threads = (target_t >= 4) ? 2 : 1;
-            outer_threads = nested ? 1 : std::max(1, std::min(5, target_t / inner_threads));
-        } else if (len > 128ULL * 1024 * 1024) {
-            dict_mb = 64;
-            fb = 273;
-            mc = 128;
-            level = 9;
-            inner_threads = (target_t >= 4) ? 2 : 1;
-            outer_threads = nested ? 1 : std::max(1, std::min(4, target_t / inner_threads));
+            int est_chunks = std::max(1, static_cast<int>((len + ultra_tc - 1) / ultra_tc));
+            outer_threads = nested ? 1 : std::max(1, std::min(est_chunks, target_t / inner_threads));
         } else {
-            dict_mb = 64;
-            fb = 273;
-            mc = 128;
-            level = 9;
             inner_threads = (target_t >= 2 && len >= 4ULL * 1024 * 1024) ? 2 : 1;
             outer_threads = 1;
         }
@@ -901,15 +896,7 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
 
     int num_chunks = num_chunks_arg;
     if (num_chunks <= 0 && g_comp_level >= 9 && !g_fast_mode) {
-        if (len > 512ULL * 1024 * 1024) {
-            size_t tc = 512ULL * 1024 * 1024;
-            num_chunks = std::max(1, (int)((len + tc - 1) / tc));
-        } else if (len > 128ULL * 1024 * 1024) {
-            size_t tc = 256ULL * 1024 * 1024;
-            num_chunks = std::max(1, (int)((len + tc - 1) / tc));
-        } else {
-            num_chunks = 1;
-        }
+        num_chunks = (len > ultra_tc) ? std::max(1, static_cast<int>((len + ultra_tc - 1) / ultra_tc)) : 1;
     } else if (num_chunks <= 0 && g_comp_level >= 7 && !g_fast_mode) {
         size_t tc = 48ULL * 1024 * 1024;
         num_chunks = (len < 4ULL * 1024 * 1024) ? 1 : std::max(2, (int)((len + tc - 1) / tc));
@@ -1087,14 +1074,17 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
             }
         }
 
-        if (use_bsc_chunk) {
+        if (use_bsc_chunk && c_len <= 64ULL * 1024 * 1024) {
             bsc_init_once();
             size_t cap = c_len + LIBBSC_HEADER_SIZE + 64;
             chunk_out.resize(single_hdr_prefix + cap);
             int coder = (g_comp_level >= 9) ? LIBBSC_CODER_QLFC_ADAPTIVE : LIBBSC_CODER_QLFC_STATIC;
             int lzp_h = (g_comp_level >= 9) ? 17 : 16;
             int lzp_m = (g_comp_level >= 9) ? 32 : 48;
-            int bres = bsc_compress(src + chunk_off, chunk_out.data() + single_hdr_prefix, static_cast<int>(c_len), lzp_h, lzp_m, LIBBSC_BLOCKSORTER_BWT, coder, LIBBSC_FEATURE_FASTMODE);
+            int bsc_feat = (outer_threads == 1 && target_t > 1 && !nested)
+                ? (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING)
+                : LIBBSC_FEATURE_FASTMODE;
+            int bres = bsc_compress(src + chunk_off, chunk_out.data() + single_hdr_prefix, static_cast<int>(c_len), lzp_h, lzp_m, LIBBSC_BLOCKSORTER_BWT, coder, bsc_feat);
             if (bres > 0 && static_cast<size_t>(bres) < c_len) {
                 out_sz = static_cast<size_t>(bres);
                 chunk_out.resize(single_hdr_prefix + out_sz);
@@ -1130,7 +1120,7 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                 return SZ_OK;
             }
         };
-        uint64_t prog_step = std::max<uint64_t>(2ULL * 1024 * 1024, static_cast<uint64_t>(c_len) / 20ULL);
+        uint64_t prog_step = std::min<uint64_t>(8ULL << 20, std::max<uint64_t>(1ULL << 20, static_cast<uint64_t>(c_len) / 20ULL));
         Lzma2ProgressCb lz_prog{{&Lzma2ProgressCb::OnProgress}, 0, 0, 0, prog_step, prog_scale};
 
         struct VecSeqOutStream {
@@ -1307,7 +1297,7 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
                 return SZ_OK;
             }
         };
-        uint64_t mprog_step = std::max<uint64_t>(2ULL * 1024 * 1024, static_cast<uint64_t>(c_len) / 20ULL);
+        uint64_t mprog_step = std::min<uint64_t>(8ULL << 20, std::max<uint64_t>(1ULL << 20, static_cast<uint64_t>(c_len) / 20ULL));
         Lzma2MediaProgCb lz_prog{{&Lzma2MediaProgCb::OnProgress}, 0, 0, 0, mprog_step, prog_scale};
 
         bool incomp_media = false;
@@ -2015,6 +2005,11 @@ inline ByteVec lrm_lzma2_compress(const uint8_t* src, size_t len, int dict_mb = 
     }
     if (!g_fast_mode && len >= 4ULL * 1024 * 1024 && (len <= 512ULL * 1024 * 1024 || g_comp_level >= 9)) {
         const bool is_sparse_4 = (len > 512ULL * 1024 * 1024 && g_comp_level >= 9);
+        uint64_t lrm_avail_r = 0, lrm_total_r = 0;
+        available_ram_bytes(lrm_avail_r, lrm_total_r);
+        if (is_sparse_4 && lrm_avail_r < static_cast<uint64_t>(len) + (2ULL << 30)) {
+            return lzma2_parallel_compress(src, len, dict_mb, fb, mc, 0, lc, lp, pb, level, prog_scale);
+        }
         size_t far_d = is_sparse_4
             ? (64ULL * 1024 * 1024)
             : ((g_comp_level >= 9)
