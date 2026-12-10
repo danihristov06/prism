@@ -185,6 +185,10 @@ function setStatus(text, pct = null, stats = null) {
       document.getElementById("status-speed").textContent = sp;
       document.getElementById("stat-speed").textContent = sp;
     }
+    if (stats.avg_speed_bps !== undefined) {
+      const elAvg = document.getElementById("stat-avg-speed");
+      if (elAvg) elAvg.textContent = fmtSpeed(stats.avg_speed_bps);
+    }
     if (stats.elapsed !== undefined) {
       const totEl = stats.total_elapsed !== undefined ? stats.total_elapsed : stats.elapsed;
       const totEta = stats.total_eta_sec !== undefined ? stats.total_eta_sec : stats.eta_sec;
@@ -215,7 +219,7 @@ window.__prismEvent = (event, data) => {
   } else if (event === "task_start") {
     appendLog(`Started ${data.task}`);
     setStatus(`Running ${data.task}...`, 5, {
-      task: data.task, speed_bps: 0, elapsed: 0, eta_sec: 0,
+      task: data.task, speed_bps: 0, avg_speed_bps: 0, elapsed: 0, eta_sec: 0,
       orig_bytes: data.orig_bytes || 0, processed_bytes: 0, out_bytes: 0,
     });
   } else if (event === "task_progress") {
@@ -226,6 +230,7 @@ window.__prismEvent = (event, data) => {
     setStatus(msg, null, {
       task: data.ok ? "Idle" : "Failed",
       speed_bps: data.avg_speed_bps || 0,
+      avg_speed_bps: data.avg_speed_bps || 0,
       elapsed: data.elapsed || 0,
       eta_sec: 0,
       orig_bytes: data.orig_bytes || 0,

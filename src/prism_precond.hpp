@@ -309,6 +309,7 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
     };
 
     const size_t num_chunks = chunk_lengths.size();
+    if (num_chunks < 2) return res;
     const size_t min_ht = std::max<size_t>(64, num_chunks * 2);
     size_t ht_size = 64;
     while (ht_size < min_ht) {
@@ -325,10 +326,16 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
     uint32_t next_unique_id = 0;
     size_t unique_bytes = 0;
 
+    std::vector<uint64_t> chunk_hashes(num_chunks);
+    #pragma omp parallel for schedule(static) if(num_chunks >= 2048 && !omp_in_parallel())
+    for (size_t i = 0; i < num_chunks; ++i) {
+        chunk_hashes[i] = hash_bytes(chunk_ptrs[i], chunk_lengths[i]);
+    }
+
     for (size_t i = 0; i < num_chunks; ++i) {
         uint32_t clen = chunk_lengths[i];
         const uint8_t* cptr = chunk_ptrs[i];
-        uint64_t h = hash_bytes(cptr, clen);
+        uint64_t h = chunk_hashes[i];
         size_t b = static_cast<size_t>(h) & ht_mask;
 
         bool duplicated = false;
@@ -428,6 +435,7 @@ inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
     };
 
     const size_t num_chunks = chunk_lengths.size();
+    if (num_chunks < 2) return res;
     const size_t min_ht = std::max<size_t>(64, num_chunks * 2);
     size_t ht_size = 64;
     while (ht_size < min_ht) ht_size <<= 1;
@@ -442,10 +450,16 @@ inline CdcResult cdc_encode_store(const uint8_t* data, size_t len) {
     uint32_t next_unique_id = 0;
     size_t unique_bytes = 0;
 
+    std::vector<uint64_t> chunk_hashes(num_chunks);
+    #pragma omp parallel for schedule(static) if(num_chunks >= 2048 && !omp_in_parallel())
+    for (size_t i = 0; i < num_chunks; ++i) {
+        chunk_hashes[i] = hash_bytes(chunk_ptrs[i], chunk_lengths[i]);
+    }
+
     for (size_t i = 0; i < num_chunks; ++i) {
         uint32_t clen = chunk_lengths[i];
         const uint8_t* cptr = chunk_ptrs[i];
-        uint64_t h = hash_bytes(cptr, clen);
+        uint64_t h = chunk_hashes[i];
         size_t b = static_cast<size_t>(h) & ht_mask;
 
         bool duplicated = false;
@@ -975,7 +989,7 @@ inline bool lrm_decode(const uint8_t* literals, size_t lit_len,
 // Stride implementation with Fast 64-Bit Record Primary-Key Delta
 inline uint8_t best_record64_stride(const uint8_t* data, size_t len) {
     if (!data || len < 256) return 0;
-    const ByteVec strides = {16, 20, 24, 28, 32, 40, 48, 64};
+    static constexpr uint8_t strides[8] = {16, 20, 24, 28, 32, 40, 48, 64};
     uint8_t best_s = 0;
     double max_min_gain = 0.4999; // threshold >= 0.50
 
@@ -1663,66 +1677,80 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
         }
 
         if (inflated_ok) {
-            static constexpr int kLevels[9] = {6, 9, 8, 5, 1, 7, 4, 3, 2};
+            static constexpr int kLevelsDefault[9] = {6, 9, 8, 5, 1, 7, 4, 3, 2};
+            static constexpr int kLevelsF0[9] = {1, 5, 6, 9, 8, 7, 4, 3, 2};
+            static constexpr int kLevelsF1[9] = {5, 4, 3, 2, 6, 1, 9, 8, 7};
+            static constexpr int kLevelsF3[9] = {9, 8, 7, 6, 5, 1, 4, 3, 2};
+            const int* lvl_order = kLevelsDefault;
+            if (cand.is_zlib && cand.csize >= 2) {
+                uint8_t flevel = (data[cand.data_off + 1] >> 6) & 0x03u;
+                if (flevel == 0) lvl_order = kLevelsF0;
+                else if (flevel == 1) lvl_order = kLevelsF1;
+                else if (flevel == 3) lvl_order = kLevelsF3;
+            }
             static constexpr int kStrats[3] = {Z_DEFAULT_STRATEGY, Z_FILTERED, Z_RLE};
             int n_levels = all_levels ? 6 : 5;
             int n_strats = cand.is_zlib ? 3 : 1;
             int wbits = cand.is_zlib ? 15 : -15;
-            size_t redef_cap = cand.usize + 1024;
-            std::unique_ptr<uint8_t[]> redef_buf(new uint8_t[redef_cap]);
-            for (int si = 0; si < n_strats && !verified[i].valid; ++si) {
+            ByteVec expected_idat;
+            bool idat_crc_ok = true;
+            if (!cand.idat_chunk_lens.empty()) {
+                size_t sum_cl = 0;
+                for (uint32_t cl : cand.idat_chunk_lens) sum_cl += cl;
+                if (sum_cl + 12 * (cand.idat_chunk_lens.size() - 1) != cand.csize) {
+                    idat_crc_ok = false;
+                } else {
+                    expected_idat.reserve(sum_cl);
+                    size_t d_off = cand.data_off;
+                    for (size_t ci = 0; ci < cand.idat_chunk_lens.size(); ++ci) {
+                        uint32_t cl = cand.idat_chunk_lens[ci];
+                        expected_idat.insert(expected_idat.end(), data + d_off, data + d_off + cl);
+                        d_off += cl;
+                        if (ci + 1 < cand.idat_chunk_lens.size()) {
+                            uint32_t expected_crc = static_cast<uint32_t>(
+                                crc32(crc32(0L, reinterpret_cast<const Bytef*>("IDAT"), 4),
+                                      data + d_off - cl, cl));
+                            uint32_t got_crc = (static_cast<uint32_t>(data[d_off]) << 24) |
+                                               (static_cast<uint32_t>(data[d_off + 1]) << 16) |
+                                               (static_cast<uint32_t>(data[d_off + 2]) << 8) |
+                                               static_cast<uint32_t>(data[d_off + 3]);
+                            if (got_crc != expected_crc) {
+                                idat_crc_ok = false;
+                                break;
+                            }
+                            d_off += 12;
+                        }
+                    }
+                }
+            }
+            const uint8_t* exp_ptr = cand.idat_chunk_lens.empty() ? (data + cand.data_off) : expected_idat.data();
+            const size_t exp_len = cand.idat_chunk_lens.empty() ? cand.csize : expected_idat.size();
+            uint8_t stream_buf[16384];
+            for (int si = 0; si < n_strats && !verified[i].valid && idat_crc_ok; ++si) {
                 for (int li = 0; li < n_levels; ++li) {
-                    int lvl = kLevels[li];
+                    int lvl = lvl_order[li];
                     z_stream ds;
                     std::memset(&ds, 0, sizeof(ds));
                     if (deflateInit2(&ds, lvl, Z_DEFLATED, wbits, 8, kStrats[si]) == Z_OK) {
                         ds.next_in = raw_buf.data();
                         ds.avail_in = static_cast<uInt>(cand.usize);
-                        ds.next_out = redef_buf.get();
-                        ds.avail_out = static_cast<uInt>(redef_cap);
-
-                        int dret = deflate(&ds, Z_FINISH);
-                        uInt redef_len = ds.total_out;
-                        deflateEnd(&ds);
-
-                        bool exact_match = false;
-                        if (dret == Z_STREAM_END) {
-                            if (cand.idat_chunk_lens.empty()) {
-                                exact_match = (redef_len == cand.csize &&
-                                               std::memcmp(redef_buf.get(), data + cand.data_off, cand.csize) == 0);
-                            } else {
-                                size_t sum_cl = 0;
-                                for (uint32_t cl : cand.idat_chunk_lens) sum_cl += cl;
-                                if (redef_len == sum_cl &&
-                                    sum_cl + 12 * (cand.idat_chunk_lens.size() - 1) == cand.csize) {
-                                    exact_match = true;
-                                    size_t r_off = 0, d_off = cand.data_off;
-                                    for (size_t ci = 0; ci < cand.idat_chunk_lens.size(); ++ci) {
-                                        uint32_t cl = cand.idat_chunk_lens[ci];
-                                        if (std::memcmp(redef_buf.get() + r_off, data + d_off, cl) != 0) {
-                                            exact_match = false;
-                                            break;
-                                        }
-                                        r_off += cl;
-                                        d_off += cl;
-                                        if (ci + 1 < cand.idat_chunk_lens.size()) {
-                                            uint32_t expected_crc = static_cast<uint32_t>(
-                                                crc32(crc32(0L, reinterpret_cast<const Bytef*>("IDAT"), 4),
-                                                      data + d_off - cl, cl));
-                                            uint32_t got_crc = (static_cast<uint32_t>(data[d_off]) << 24) |
-                                                               (static_cast<uint32_t>(data[d_off + 1]) << 16) |
-                                                               (static_cast<uint32_t>(data[d_off + 2]) << 8) |
-                                                               static_cast<uint32_t>(data[d_off + 3]);
-                                            if (got_crc != expected_crc) {
-                                                exact_match = false;
-                                                break;
-                                            }
-                                            d_off += 12;
-                                        }
-                                    }
-                                }
+                        size_t checked_off = 0;
+                        bool mismatch = false;
+                        int dret = Z_OK;
+                        do {
+                            ds.next_out = stream_buf;
+                            ds.avail_out = static_cast<uInt>(sizeof(stream_buf));
+                            dret = deflate(&ds, Z_FINISH);
+                            size_t emitted = sizeof(stream_buf) - ds.avail_out;
+                            if (checked_off + emitted > exp_len ||
+                                (emitted > 0 && std::memcmp(stream_buf, exp_ptr + checked_off, emitted) != 0)) {
+                                mismatch = true;
+                                break;
                             }
-                        }
+                            checked_off += emitted;
+                        } while (dret == Z_OK);
+                        deflateEnd(&ds);
+                        bool exact_match = (!mismatch && dret == Z_STREAM_END && checked_off == exp_len);
                         if (exact_match) {
                             uint8_t packed_lvl = static_cast<uint8_t>(lvl & 0x0F);
                             if (cand.is_zlib) packed_lvl |= 0x10u;
@@ -3320,7 +3348,7 @@ struct JsnStreamResult {
 inline JsnStreamResult jsn_stream_encode(const uint8_t* d, size_t n) {
     JsnStreamResult res;
     res.orig_size = n;
-    if (!d || n < 4096) return res;
+    if (!d || n < 20480) return res;
 
     struct JsnFound {
         size_t src_start;

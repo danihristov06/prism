@@ -24,8 +24,9 @@ enum FormatId : uint8_t {
     FMT_FLOAT_BP   = 4,
     FMT_SQLITE     = 5,
     FMT_PDF_STREAM = 6,
-    FMT_PARQUET    = 7,
-    FMT_GIT_OBJ    = 8,
+    FMT_PARQUET       = 7,
+    FMT_GIT_OBJ       = 8,
+    FMT_GZIP_PREFLATE = 9,
 };
 
 struct SfpResult {
@@ -64,58 +65,69 @@ inline void wr_le64(ByteVec& out, uint64_t v) {
     out.insert(out.end(), p, p + 8);
 }
 
-inline size_t fast_probe_comp_size(const uint8_t* data, size_t len, bool use_bsc) {
+inline size_t fast_probe_comp_size(const uint8_t* data, size_t len, bool use_bsc, int lc = 3, int lp = 0) {
     if (!data || len == 0) return 0;
     constexpr size_t SL = 65536;
     ByteVec sample;
-    if (len <= SL * 3) {
-        sample.assign(data, data + len);
-    } else {
+    const uint8_t* s_ptr = data;
+    size_t s_len = len;
+    if (len > SL * 3) {
         sample.resize(SL * 3);
         const size_t offs[3] = { len * 15 / 100, len * 50 / 100, len * 85 / 100 };
         for (int s = 0; s < 3; ++s) {
             size_t so = std::min(offs[s], len - SL);
             std::memcpy(sample.data() + s * SL, data + so, SL);
         }
+        s_ptr = sample.data();
+        s_len = sample.size();
     }
     if (use_bsc) {
         codecs::bsc_init_once();
-        ByteVec out(sample.size() + LIBBSC_HEADER_SIZE + 64);
-        int res = bsc_compress(sample.data(), out.data(), static_cast<int>(sample.size()),
+        ByteVec out(s_len + LIBBSC_HEADER_SIZE + 64);
+        int res = bsc_compress(s_ptr, out.data(), static_cast<int>(s_len),
                                15, 72, LIBBSC_BLOCKSORTER_BWT, LIBBSC_CODER_QLFC_FAST, LIBBSC_FEATURE_FASTMODE);
-        return (res > 0) ? static_cast<size_t>(res) : sample.size();
+        return (res > 0) ? static_cast<size_t>(res) : s_len;
     } else {
         CLzmaEncProps props;
         LzmaEncProps_Init(&props);
         props.level = 1;
-        props.dictSize = 256 * 1024;
+        props.dictSize = std::min<uint32_t>(256U * 1024U, std::max<uint32_t>(4096U, static_cast<uint32_t>(s_len)));
         props.fb = 32;
         props.btMode = 0;
         props.numHashBytes = 4;
         props.mc = 8;
+        props.lc = lc;
+        props.lp = lp;
         props.writeEndMark = 0;
         props.numThreads = 1;
-        SizeT dl = sample.size() + 128;
+        SizeT dl = s_len + 128;
         ByteVec out(dl);
         Byte pe[5];
         SizeT ps = 5;
-        if (LzmaEncode(out.data(), &dl, sample.data(), sample.size(), &props, pe, &ps, 0, nullptr, &g_Alloc, &g_Alloc) == SZ_OK) {
+        if (LzmaEncode(out.data(), &dl, s_ptr, s_len, &props, pe, &ps, 0, nullptr, &g_Alloc, &g_Alloc) == SZ_OK) {
             return static_cast<size_t>(dl);
         }
-        return sample.size();
+        return s_len;
     }
+}
+
+inline bool probe_prefers_transform_with_raw(size_t raw_len, size_t raw_c, const uint8_t* tr, size_t tr_len, bool use_bsc, size_t* out_tr_c = nullptr) {
+    if (raw_len == 0 || tr_len == 0) return false;
+    if (tr_len > raw_len * 2ULL) return false;
+    size_t tr_c = fast_probe_comp_size(tr, tr_len, use_bsc);
+    if (out_tr_c) *out_tr_c = tr_c;
+    size_t raw_sample_len = std::min<size_t>(raw_len, 196608ULL);
+    size_t tr_sample_len = std::min<size_t>(tr_len, 196608ULL);
+    double raw_est = (static_cast<double>(raw_c) / static_cast<double>(raw_sample_len)) * static_cast<double>(raw_len);
+    double tr_est = (static_cast<double>(tr_c) / static_cast<double>(tr_sample_len)) * static_cast<double>(tr_len);
+    return tr_est < raw_est * 0.985;
 }
 
 inline bool probe_prefers_transform(const uint8_t* raw, size_t raw_len, const uint8_t* tr, size_t tr_len, bool use_bsc) {
     if (raw_len == 0 || tr_len == 0) return false;
     if (tr_len > raw_len * 2ULL) return false;
     size_t raw_c = fast_probe_comp_size(raw, raw_len, use_bsc);
-    size_t tr_c = fast_probe_comp_size(tr, tr_len, use_bsc);
-    size_t raw_sample_len = std::min<size_t>(raw_len, 196608ULL);
-    size_t tr_sample_len = std::min<size_t>(tr_len, 196608ULL);
-    double raw_est = (static_cast<double>(raw_c) / static_cast<double>(raw_sample_len)) * static_cast<double>(raw_len);
-    double tr_est = (static_cast<double>(tr_c) / static_cast<double>(tr_sample_len)) * static_cast<double>(tr_len);
-    return tr_est < raw_est * 0.985;
+    return probe_prefers_transform_with_raw(raw_len, raw_c, tr, tr_len, use_bsc);
 }
 
 // ============================================================================
@@ -144,6 +156,8 @@ inline SfpResult encode_wav_lpc(const uint8_t* data, size_t len) {
         pos += 8 + static_cast<size_t>(csz) + (csz & 1u);
     }
     if (!got_fmt || audio_fmt != 1 || bps != 16 || (channels != 1 && channels != 2) || data_sz < 16384) return res;
+    size_t raw_probe = fast_probe_comp_size(data, len, false);
+    if (raw_probe < 2048) return res;
     size_t frame_bytes = static_cast<size_t>(channels) * 2;
     size_t n_frames = data_sz / frame_bytes;
     size_t pcm_bytes = n_frames * frame_bytes;
@@ -221,9 +235,13 @@ inline SfpResult encode_wav_lpc(const uint8_t* data, size_t len) {
     tr.insert(tr.end(), hi_plane.begin(), hi_plane.end());
     if (tail_len > 0) tr.insert(tr.end(), data + tail_off, data + len);
 
-    size_t raw_probe = fast_probe_comp_size(data, len, false);
-    if (raw_probe < 2048) return res;
-    if (!probe_prefers_transform(data, len, tr.data(), tr.size(), false)) return res;
+    size_t lpc_c = 0;
+    if (!probe_prefers_transform_with_raw(len, raw_probe, tr.data(), tr.size(), false, &lpc_c)) return res;
+    auto delta_res = precond::pcm16_delta_encode(data, len);
+    if (delta_res.applied) {
+        size_t dlt_c = fast_probe_comp_size(delta_res.data.data(), delta_res.data.size(), false);
+        if (lpc_c >= dlt_c * 985 / 1000) return res;
+    }
     res.applied = true;
     res.fmt_id = FMT_WAV_LPC;
     res.inner_codec = 5;
@@ -309,31 +327,35 @@ inline SfpResult encode_csv_col(const uint8_t* data, size_t len) {
     }
     if (printable * 100 < sample_len * 85) return res;
 
-    // Pick delimiter from first 4 KB
+    // Pick delimiter from first 8 KB in a single pass
     const char delims[3] = {',', '\t', ';'};
-    char best_delim = 0;
-    size_t best_cols = 0;
-    for (char d : delims) {
-        size_t nl_cnt = 0, d_cnt = 0;
-        size_t first_cols = 0, match_lines = 0;
-        size_t ls = 0;
-        bool in_q = false;
-        size_t cols = 1;
-        for (size_t i = 0; i < std::min<size_t>(len, 8192); ++i) {
-            uint8_t c = data[i];
-            if (c == '"') in_q = !in_q;
-            else if (c == static_cast<uint8_t>(d) && !in_q) { ++cols; ++d_cnt; }
+    size_t nl_cnt = 0;
+    size_t d_cnt[3] = {0, 0, 0}, first_cols[3] = {0, 0, 0}, match_lines[3] = {0, 0, 0}, cols[3] = {1, 1, 1};
+    bool in_q = false;
+    const size_t d_lim = std::min<size_t>(len, 8192);
+    for (size_t i = 0; i < d_lim; ++i) {
+        uint8_t c = data[i];
+        if (c == '"') in_q = !in_q;
+        else if (!in_q) {
+            if (c == ',') { ++cols[0]; ++d_cnt[0]; }
+            else if (c == '\t') { ++cols[1]; ++d_cnt[1]; }
+            else if (c == ';') { ++cols[2]; ++d_cnt[2]; }
             else if (c == '\n') {
                 ++nl_cnt;
-                if (nl_cnt == 1) first_cols = cols;
-                if (cols == first_cols) ++match_lines;
-                cols = 1;
-                ls = i + 1;
+                for (int k = 0; k < 3; ++k) {
+                    if (nl_cnt == 1) first_cols[k] = cols[k];
+                    if (cols[k] == first_cols[k]) ++match_lines[k];
+                    cols[k] = 1;
+                }
             }
         }
-        (void)ls;
-        if (nl_cnt >= 8 && first_cols >= 2 && first_cols <= 256 && match_lines * 10 >= nl_cnt * 9 && d_cnt >= nl_cnt) {
-            if (first_cols > best_cols) { best_cols = first_cols; best_delim = d; }
+    }
+    char best_delim = 0;
+    size_t best_cols = 0;
+    for (int k = 0; k < 3; ++k) {
+        if (nl_cnt >= 8 && first_cols[k] >= 2 && first_cols[k] <= 256 &&
+            match_lines[k] * 10 >= nl_cnt * 9 && d_cnt[k] >= nl_cnt) {
+            if (first_cols[k] > best_cols) { best_cols = first_cols[k]; best_delim = delims[k]; }
         }
     }
     if (best_delim == 0) return res;
@@ -347,11 +369,12 @@ inline SfpResult encode_csv_col(const uint8_t* data, size_t len) {
 
     size_t pos = 0;
     size_t row_idx = 0;
+    std::vector<std::pair<size_t, size_t>> fields;
+    fields.reserve(best_cols);
     while (pos < len) {
         size_t line_start = pos;
         bool in_q = false;
-        std::vector<std::pair<size_t, size_t>> fields;
-        fields.reserve(best_cols);
+        fields.clear();
         size_t f_start = pos;
         while (pos < len) {
             uint8_t c = data[pos];
@@ -715,6 +738,13 @@ inline SfpResult encode_float_bp(const uint8_t* data, size_t len) {
         }
     }
     if (elem_sz == 0) {
+        size_t asc_n = std::min<size_t>(len, 4096);
+        size_t asc_cnt = 0;
+        for (size_t i = 0; i < asc_n; ++i) {
+            uint8_t c = data[i];
+            if ((c >= 32 && c <= 126) || c == '\n' || c == '\r' || c == '\t') ++asc_cnt;
+        }
+        if (asc_cnt * 100 >= asc_n * 75) return res;
         // Heuristic for raw f32 / f64 arrays: check exponent top-byte clustering
         for (uint8_t w : {uint8_t(8), uint8_t(4)}) {
             if ((len % w) != 0) continue;
@@ -738,8 +768,6 @@ inline SfpResult encode_float_bp(const uint8_t* data, size_t len) {
         out.resize(11 + hdr_len + pay_len);
         out[0] = elem_sz;
         out[1] = xor_mode;
-        wr_le32(out, 0); // placeholder replaced below
-        out.resize(11 + hdr_len + pay_len);
         uint32_t hl32 = static_cast<uint32_t>(hdr_len);
         uint32_t tl32 = static_cast<uint32_t>(rem_tail);
         std::memcpy(out.data() + 2, &hl32, 4);
@@ -771,8 +799,8 @@ inline SfpResult encode_float_bp(const uint8_t* data, size_t len) {
 
     ByteVec m0 = build_mode(0);
     ByteVec m1 = build_mode(1);
-    size_t c0 = fast_probe_comp_size(m0.data(), m0.size(), false);
-    size_t c1 = fast_probe_comp_size(m1.data(), m1.size(), false);
+    size_t c0 = fast_probe_comp_size(m0.data(), m0.size(), false, 0, 0);
+    size_t c1 = fast_probe_comp_size(m1.data(), m1.size(), false, 0, 0);
     ByteVec& best = (c1 < c0) ? m1 : m0;
     size_t raw_c = fast_probe_comp_size(data, len, false);
     size_t best_c = std::min(c0, c1);
@@ -1207,6 +1235,82 @@ inline bool decode_git_obj(const uint8_t* src, size_t len, uint64_t expected_ori
 }
 
 // ============================================================================
+// 9. Standalone Gzip Preflate Preconditioner (FMT_GZIP_PREFLATE)
+// ============================================================================
+inline SfpResult encode_gzip_preflate(const uint8_t* data, size_t len) {
+    SfpResult res;
+    if (len < 64 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08) return res;
+    uint8_t flg = data[3];
+    if (flg & 0xE0u) return res; // reserved bits
+
+    size_t pos = 10;
+    if (flg & 0x04u) { // FEXTRA
+        if (pos + 2 > len) return res;
+        uint16_t xlen = rd_le16(data + pos);
+        pos += 2 + xlen;
+    }
+    if (flg & 0x08u) { // FNAME
+        while (pos < len && data[pos] != 0) ++pos;
+        if (pos >= len) return res;
+        ++pos;
+    }
+    if (flg & 0x10u) { // FCOMMENT
+        while (pos < len && data[pos] != 0) ++pos;
+        if (pos >= len) return res;
+        ++pos;
+    }
+    if (flg & 0x02u) { // FHCRC
+        pos += 2;
+    }
+    if (pos + 8 >= len) return res;
+
+    size_t deflate_len = len - pos - 8;
+    std::vector<unsigned char> comp_in(data + pos, data + pos + deflate_len);
+    std::vector<unsigned char> unpacked, recon_meta, re_comp;
+    if (!preflate_decode(unpacked, recon_meta, comp_in)) return res;
+    if (unpacked.empty()) return res;
+    if (!preflate_reencode(re_comp, recon_meta, unpacked)) return res;
+    if (re_comp.size() != deflate_len || std::memcmp(re_comp.data(), data + pos, deflate_len) != 0) return res;
+
+    ByteVec tr;
+    tr.reserve(8 + pos + 8 + recon_meta.size() + unpacked.size());
+    wr_le32(tr, static_cast<uint32_t>(pos));
+    wr_le32(tr, static_cast<uint32_t>(recon_meta.size()));
+    tr.insert(tr.end(), data, data + pos);
+    tr.insert(tr.end(), data + len - 8, data + len);
+    tr.insert(tr.end(), recon_meta.begin(), recon_meta.end());
+    tr.insert(tr.end(), unpacked.begin(), unpacked.end());
+
+    if (!probe_prefers_transform(data, len, tr.data(), tr.size(), true)) return res;
+    res.applied = true;
+    res.fmt_id = FMT_GZIP_PREFLATE;
+    res.inner_codec = 0; // BSC
+    res.data = std::move(tr);
+    return res;
+}
+
+inline bool decode_gzip_preflate(const uint8_t* src, size_t len, uint64_t expected_orig, ByteVec& out) {
+    if (len < 16) return false;
+    uint32_t hdr_len = rd_le32(src);
+    uint32_t recon_len = rd_le32(src + 4);
+    size_t pos = 8;
+    if (pos + hdr_len + 8ULL + recon_len > len) return false;
+    const uint8_t* hdr = src + pos; pos += hdr_len;
+    const uint8_t* trl = src + pos; pos += 8;
+    std::vector<unsigned char> recon_meta(src + pos, src + pos + recon_len); pos += recon_len;
+    std::vector<unsigned char> unpacked(src + pos, src + len);
+    std::vector<unsigned char> re_comp;
+    if (!preflate_reencode(re_comp, recon_meta, unpacked)) return false;
+
+    out.clear();
+    out.reserve(hdr_len + re_comp.size() + 8);
+    out.insert(out.end(), hdr, hdr + hdr_len);
+    out.insert(out.end(), re_comp.begin(), re_comp.end());
+    out.insert(out.end(), trl, trl + 8);
+    return out.size() == expected_orig;
+}
+
+// ============================================================================
 // Unified Dispatcher
 // ============================================================================
 // ============================================================================
@@ -1217,6 +1321,10 @@ inline bool decode_git_obj(const uint8_t* src, size_t len, uint64_t expected_ori
 // ============================================================================
 // ============================================================================
 // Unified Dispatcher
+// ============================================================================
+// ============================================================================
+// Unified Dispatcher
+// ============================================================================
 // ============================================================================
 // Unified Dispatcher
 // ============================================================================
@@ -1230,6 +1338,9 @@ inline SfpResult sfp_encode(const uint8_t* data, size_t len, bool /*ultra_mode*/
     }
     if (len >= 1024 && std::memcmp(data, "%PDF-", 5) == 0) {
         if (auto r = encode_pdf_stream(data, len); r.applied) return r;
+    }
+    if (len >= 64 && data[0] == 0x1F && data[1] == 0x8B && data[2] == 0x08) {
+        if (auto r = encode_gzip_preflate(data, len); r.applied) return r;
     }
     if (len >= 1024 && std::memcmp(data, "PAR1", 4) == 0 && std::memcmp(data + len - 4, "PAR1", 4) == 0) {
         if (auto r = encode_parquet(data, len); r.applied) return r;
@@ -1259,7 +1370,8 @@ inline bool sfp_decode(uint8_t fmt_id, const uint8_t* data, size_t len, uint64_t
         case FMT_SQLITE:     return decode_sqlite(data, len, expected_orig, out);
         case FMT_PDF_STREAM: return decode_pdf_stream(data, len, expected_orig, out);
         case FMT_PARQUET:    return decode_parquet(data, len, expected_orig, out);
-        case FMT_GIT_OBJ:    return decode_git_obj(data, len, expected_orig, out);
+        case FMT_GIT_OBJ:       return decode_git_obj(data, len, expected_orig, out);
+        case FMT_GZIP_PREFLATE: return decode_gzip_preflate(data, len, expected_orig, out);
         default: return false;
     }
 }

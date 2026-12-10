@@ -445,7 +445,8 @@ pub fn prepare_media_stage(
         return None;
     }
 
-    emit("progress", json!({ "pct": 5, "msg": "Staging and optimizing media..." }));
+    emit("log", json!({ "line": format!("Optimizing media (images={}, videos={}, audio={})...", img_mode, vid_mode, aud_mode) }));
+    emit("task_progress", json!({ "task": "compress", "pct": 5, "msg": "Staging and optimizing media..." }));
 
     let manifest_entries: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let mut vid_jobs: Vec<(PathBuf, String)> = Vec::new();
@@ -464,7 +465,7 @@ pub fn prepare_media_stage(
             let mut new_rel = rp.clone();
             let mut codec = "native";
 
-            if img_mode == "jxl" && !cjxl.is_empty() {
+            if (img_mode == "jxl" || img_mode == "hybrid") && !cjxl.is_empty() {
                 let jxl_dst = dst.with_extension("jxl");
                 if run_cmd_quiet(&cjxl, &[&sp.to_string_lossy(), &jxl_dst.to_string_lossy(), "-d", "0", "-e", "7"])
                     && jxl_dst.is_file()
@@ -478,7 +479,8 @@ pub fn prepare_media_stage(
                         let _ = fs::remove_file(&jxl_dst);
                     }
                 }
-            } else if img_mode == "webp" && (!cwebp.is_empty() || !ffmpeg.is_empty()) {
+            }
+            if !converted && (img_mode == "webp" || img_mode == "hybrid") && (!cwebp.is_empty() || !ffmpeg.is_empty()) {
                 let webp_dst = dst.with_extension("webp");
                 let ok = if !cwebp.is_empty() {
                     run_cmd_quiet(&cwebp, &["-lossless", "-q", "100", &sp.to_string_lossy(), "-o", &webp_dst.to_string_lossy()])
@@ -502,7 +504,9 @@ pub fn prepare_media_stage(
             }
 
             if !converted {
-                let _ = fs::copy(sp, &dst);
+                if fs::hard_link(sp, &dst).is_err() {
+                    let _ = fs::copy(sp, &dst);
+                }
             } else if let Ok(mut m) = manifest_entries.lock() {
                 m.push(json!({
                     "kind": "image",

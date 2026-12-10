@@ -134,6 +134,7 @@ struct Prog {
     comp: u64,
     has_real: bool,
     samples: Vec<(Instant, u64)>,
+    last_speed_bps: f64,
 }
 
 struct TaskCtx {
@@ -153,34 +154,43 @@ fn emit_progress(c: &TaskCtx, p: &mut Prog) {
     let total = if p.total > 0 { p.total } else { c.orig_bytes };
     let processed = if p.has_real {
         if total > 0 { p.done.min(total) } else { p.done }
-    } else if pct >= 95 && total > 0 {
-        total
     } else {
         0
     };
     while p.samples.len() > 1 && now.duration_since(p.samples[0].0).as_secs_f64() > 6.0 {
         p.samples.remove(0);
     }
-    let mut speed = 0.0;
-    if p.samples.len() >= 2 && p.pct < 100 {
-        // newest sample at least 0.35s old
-        if let Some(&(ot, ob)) = p.samples.iter().rev().find(|s| now.duration_since(s.0).as_secs_f64() >= 0.35) {
+    let avg_speed_bps = if processed > 0 {
+        processed as f64 / now.duration_since(c.t0).as_secs_f64().max(0.5)
+    } else {
+        0.0
+    };
+    let ph_low = p.phase.to_lowercase();
+    let finalizing = ph_low.contains("final") || ph_low.contains("writ") || ph_low.contains("verif") || p.pct >= 99 || (total > 0 && processed >= total);
+    let mut speed = if finalizing {
+        if p.last_speed_bps > 0.0 { p.last_speed_bps } else { avg_speed_bps }
+    } else if p.samples.len() >= 2 && p.has_real {
+        if let Some(&(ot, ob)) = p.samples.iter().rev().find(|s| now.duration_since(s.0).as_secs_f64() >= 0.5) {
             let dt = now.duration_since(ot).as_secs_f64();
-            if dt >= 0.35 && processed >= ob {
-                speed = (processed - ob) as f64 / dt;
+            if dt >= 0.5 && processed >= ob {
+                (processed - ob) as f64 / dt
+            } else {
+                0.0
             }
+        } else {
+            0.0
         }
-    }
-    let overall = if processed > 0 {
-        processed as f64 / now.duration_since(p.phase_t0).as_secs_f64().max(0.35)
     } else {
         0.0
     };
     if speed <= 0.0 {
-        speed = overall;
+        speed = avg_speed_bps;
     }
-    if overall > 0.0 && speed > overall * 50.0 {
-        speed = overall;
+    if avg_speed_bps > 0.0 && speed > avg_speed_bps * 10.0 {
+        speed = avg_speed_bps * 10.0;
+    }
+    if speed > 0.0 && !finalizing {
+        p.last_speed_bps = speed;
     }
     let eta = if speed > 0.0 && total > processed { (total - processed) as f64 / speed } else { 0.0 };
     let disk_out = if c.output_path.is_empty() {
@@ -209,7 +219,7 @@ fn emit_progress(c: &TaskCtx, p: &mut Prog) {
         json!({
             "task": c.task, "pct": pct, "msg": p.msg, "elapsed": r2(elapsed),
             "orig_bytes": total, "processed_bytes": processed, "out_bytes": out_bytes,
-            "ratio_pct": ratio, "speed_bps": speed, "eta_sec": (eta * 10.0).round() / 10.0,
+            "ratio_pct": ratio, "speed_bps": speed, "avg_speed_bps": avg_speed_bps, "eta_sec": (eta * 10.0).round() / 10.0,
             "level": c.level,
         }),
     );
@@ -331,6 +341,7 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
         comp: 0,
         has_real: false,
         samples: Vec::new(),
+        last_speed_bps: 0.0,
     }));
     let stop_hb = Arc::new(AtomicBool::new(false));
     let hb = {
@@ -523,80 +534,73 @@ pub fn start_compress(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Ve
     let threads = if threads_arg > 0 { threads_arg } else { default_threads() };
     let orig_bytes: u64 = sources.iter().map(|s| path_size(Path::new(s))).sum();
 
-    let mut cleanup = None;
-    let staged = crate::media_repack::prepare_media_stage(&sources, &img_mode, &vid_mode, &aud_mode, &emit);
-    let src = if let Some((stage_dir, _)) = staged {
-        cleanup = Some(stage_dir.clone());
-        stage_dir.to_string_lossy().to_string()
-    } else if sources.len() > 1 {
-        let stage = std::env::temp_dir().join("prism_studio").join(format!("pack_{}", unique_tag()));
-        let _ = std::fs::create_dir_all(&stage);
-        for s in &sources {
-            let sp = Path::new(s);
-            if let Some(name) = sp.file_name() {
-                stage_copy(sp, &stage.join(name));
-            }
-        }
-        cleanup = Some(stage.clone());
-        stage.to_string_lossy().to_string()
-    } else {
-        sources[0].clone()
-    };
-
-    let mut cli = vec![
-        "c".to_string(), src, out_path.clone(),
-        "--level".into(), level.to_string(),
-        "--threads".into(), threads.to_string(),
-        if overwrite == "skip" { "-n".into() } else { "-y".into() },
-    ];
-    if embed_meta {
-        cli.push("--meta".into());
-    }
-    if !enable_ptns {
-        cli.push("--no-ptns".into());
-    }
-
     let on_done: DoneHook = {
         let out = out_path.clone();
+        let em = emit.clone();
         Box::new(move || {
             let mut m = Map::new();
-            let ab = std::fs::metadata(&out).map(|x| x.len()).unwrap_or(0);
             m.insert("output_archive".into(), json!(out));
-            m.insert("archive_bytes".into(), json!(ab));
             if auto_verify {
-                let mut verified = false;
-                if let Some(exe) = find_prism_exe() {
-                    verified = new_command_no_window(&exe)
-                        .args(["t", &out, "--sha256", "--threads", &threads.to_string()])
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false);
-                }
-                m.insert("verified".into(), json!(verified));
+                em("log", json!({ "line": format!("[PRISM] Auto-verifying {} ...", out) }));
             }
             m
         })
     };
-    spawn_task(
-        state,
-        emit,
-        cancel,
-        TaskSpec {
-            task: "compress".into(),
-            args: cli,
-            orig_bytes,
-            archive_bytes: 0,
-            level,
-            output_path: out_path,
-            on_done: Some(on_done),
-            cleanup,
-        },
-    );
+
+    let emit_bg = emit.clone();
+    std::thread::spawn(move || {
+        let mut cleanup = None;
+        let staged = crate::media_repack::prepare_media_stage(&sources, &img_mode, &vid_mode, &aud_mode, &emit_bg);
+        let src = if let Some((stage_dir, _)) = staged {
+            cleanup = Some(stage_dir.clone());
+            stage_dir.to_string_lossy().to_string()
+        } else if sources.len() > 1 {
+            let stage = std::env::temp_dir().join("prism_studio").join(format!("pack_{}", unique_tag()));
+            let _ = std::fs::create_dir_all(&stage);
+            for s in &sources {
+                let sp = Path::new(s);
+                if let Some(name) = sp.file_name() {
+                    stage_copy(sp, &stage.join(name));
+                }
+            }
+            cleanup = Some(stage.clone());
+            stage.to_string_lossy().to_string()
+        } else {
+            sources[0].clone()
+        };
+
+        let mut cli = vec![
+            "c".to_string(), src, out_path.clone(),
+            "--level".into(), level.to_string(),
+            "--threads".into(), threads.to_string(),
+            if overwrite == "skip" { "-n".into() } else { "-y".into() },
+        ];
+        if embed_meta {
+            cli.push("--meta".into());
+        }
+        if !enable_ptns {
+            cli.push("--no-ptns".into());
+        }
+
+        run_prism_task(
+            state,
+            emit_bg,
+            cancel,
+            TaskSpec {
+                task: "compress".into(),
+                args: cli,
+                orig_bytes,
+                archive_bytes: 0,
+                level,
+                output_path: out_path,
+                on_done: Some(on_done),
+                cleanup,
+            },
+        );
+    });
     json!({ "ok": true })
 }
 
-/// args: archive_path, out_dir, entries=null|[..], overwrite_mode, create_subfolder,
-/// restore_images, restore_videos
 pub fn start_extract(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Vec<Value>) -> Value {
     let archive = arg_str(&args, 0);
     let out_dir = arg_str(&args, 1);

@@ -170,20 +170,29 @@ def main() -> None:
     parser.add_argument("--toolchain", help="Directory containing gcc, g++, ar")
     parser.add_argument("--skip-fetch", action="store_true", help="Use already-downloaded deps/ archives")
     parser.add_argument("--portable", action="store_true", help="Build with -msse4.2 instead of -march=native -mavx2 -mbmi2")
+    parser.add_argument("--pgo-gen", action="store_true", help="Generate PGO profile data")
+    parser.add_argument("--pgo-use", action="store_true", help="Use PGO profile data")
     args = parser.parse_args()
 
     gcc = resolve_tool("gcc", args.toolchain)
     gpp = resolve_tool("g++", args.toolchain)
-    ar = resolve_tool("ar", args.toolchain)
+    try:
+        ar = resolve_tool("gcc-ar", args.toolchain)
+    except FileNotFoundError:
+        ar = resolve_tool("ar", args.toolchain)
 
     paths = fetch_and_extract_deps(args.skip_fetch)
     os.makedirs(BUILD_DIR, exist_ok=True)
 
-    opt_flags = ["-O3", "-funroll-loops"]
+    opt_flags = ["-O3", "-DNDEBUG", "-fno-math-errno", "-funroll-loops"]
     if args.portable:
         opt_flags.append("-msse4.2")
     else:
         opt_flags.extend(["-march=native", "-mavx2", "-mbmi2"])
+    if args.pgo_gen:
+        opt_flags.append("-fprofile-generate")
+    elif args.pgo_use:
+        opt_flags.extend(["-fprofile-use", "-fprofile-correction", "-Wno-missing-profile"])
 
     libz = os.path.join(BUILD_DIR, "libz.a")
     libbsc = os.path.join(BUILD_DIR, "libbsc.a")
