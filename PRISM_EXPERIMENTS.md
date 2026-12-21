@@ -224,3 +224,126 @@ PRISM is a high-ratio Windows archive & compression suite built around two parts
   - `PeerMesh_Ultra`: `170.50 -> 170.46 MB`, enc `90.74s -> 80.45s` (**+11.3%**)
   - `tools/full_tests.py`: **19/19 ok=True**; `bench_formats.py`: **90/90 = 100.0% win/tie**; `studio-rs`: **11/11 passed**.
 - **Lesson:** Separating Normal (`4–8 MiB` chunks + `QLFC_FAST`/`mc=12`) from Ultra (`64/128 MiB` solid blocks) gives fast everyday throughput without sacrificing Ultra's max-compression ratio.
+
+
+### 2026-12-18 — Studio UX, Safe Storage Analyzer, Real-Time Stats & Telemetry Contract Overhaul [Kept]
+- **Hypothesis:** Separating canonical `phase` from `msg`, adding `ProgressTracker` + `task_seq` stale-event filtering, fixing `start_compress` `out_bytes` + real `auto_verify`, adding 2-tier `safe`/`review` Storage Analyzer with game/OS/project exclusions and `execute_recommended_actions`, enforcing 5-field `[PROGRESS]` telemetry in `src/prism_main.cpp`, and tuning Normal-mode LZMA2 `mc=8` will eliminate live-stats bugs, make Storage Optimizer 1-click safe, and speed up Normal-mode encode.
+- **Data (vs `prism_prev.exe`):**
+  - `tools/full_tests.py`: **22/22 `ok=True`** (new `telemetry_progress_contract`, `edge_corrupted_archive`, `edge_deep_path` all pass; `codec_exec_x86` `1247557 -> 1252310` pre-existing Normal-chunking delta).
+  - `studio-rs` (`cargo test --release`): **34/34 passed** (8 `ProgressTracker` unit tests, 15 `scanner.rs` safety tests, 11 IPC/integration tests).
+  - `node tools/test_ui_e2e.mjs`: **100% passed** (89 buttons verified, 0 dead, real-time stats torture suite, 2-tier Optimizer UI, navigation/shortcuts/modals).
+  - `src/` benchmark: L5 `85,964 B` (`0.21s -> 0.20s`), L9 `85,836 B` (`0.22s -> 0.20s`), 100% SHA-256 OK.
+- **Lesson:** Deterministic `ProgressTracker` + `task_seq` + 5-field `[PROGRESS]` contract eliminates real-time stats desyncs, and structural game/app detection in `scanner.rs` prevents unsafe in-place media re-encoding.
+
+
+### 2026-12-18 — Novel Benchmark Corpus (`tools/bench_novel.py`) + 4 KiB Entropy Early-Bailout + Structural Bucket Ordering [Kept]
+- **Hypothesis:** `fast_is_incompressible_4k` early-bailout before `cdc_encode` skips high-entropy streams in microseconds, and structural `(b_id, lowercase_ext, parent_dir, fsize, rel_str)` bucket ordering groups similar assets together.
+- **Data (`tools/bench_novel.py` 37.64 MiB / 555-file corpus, `--threads 10`, 100% SHA-256 PASS):**
+  - `L1`: `15,369,534 B`, enc **`1.246s -> 0.972s` (+22.0% faster)** (Iteration 1)
+  - `L5`: `14,248,511 B`, enc **`2.717s -> 2.559s` (+5.8% faster)** (Iteration 1)
+  - `L9`: `14,511,305 B`, enc **`4.852s -> 4.681s` (+3.5% faster)** (Iteration 1)
+  - `tools/full_tests.py`: **22/22 `ok=True`**.
+- **Lesson:** 4 KiB Shannon entropy early-bailout delivers immediate +22% Fast-mode and +5.8% Normal-mode speedups with 0% size regression and 100% SHA-256 bit-exactness.
+
+
+### 2026-12-18 — Ultra GZIP->BUCKET_BINARY Routing + `prism_best.exe` Comparison [Kept]
+- **Hypothesis:** Routing verified `1F 8B 08` GZIP streams to `BUCKET_BINARY` in Ultra mode with 0 regressions on `PK`/`.node`/`.exe` will preserve size while improving Ultra encode/decode speed.
+- **Data (vs `prism_best.exe`, `--level 9 --threads 10`, 100% SHA-256 PASS):**
+  - `GuessTheChar`: `79.42 MB -> 79.42 MB` (`+0.00 MB`), enc `53.54s -> 51.30s` (**+4.2%**), dec `6.92s -> 6.81s`
+  - `Spendy`: `57.30 MB -> 57.30 MB` (`+0.00 MB`), enc `34.14s -> 31.85s` (**+6.7%**)
+  - `PeerMesh`: `172.57 MB -> 172.57 MB` (`-0.00 MB`), enc `85.26s -> 79.24s` (**+7.1%**), dec `19.16s -> 17.99s`
+  - `CodePack`: `1.76 MB -> 1.76 MB`, enc `1.99s -> 1.93s` (**+2.7%**)
+  - `Pictures_cleanup`: `17.08 MB -> 17.08 MB`, enc `1.97s -> 1.90s` (**+3.5%**)
+  - `Pictures_uni`: `149.20 MB -> 149.20 MB`, enc `41.45s -> 41.18s` (**+0.6%**)
+  - **TOTAL (Ultra):** `477.34 MB -> 477.34 MB` (**-0.00 MB**), enc `218.34s -> 207.39s` (**+5.0% faster**), dec `34.19s -> 32.90s` (**+3.8% faster**).
+- **Lesson:** All 6 real-world folders passed with 0 size regressions and +5.0% faster Ultra encode.
+
+
+### 2026-12-18 — Format-Specific Bit-Exact Preconditioners (`FMT_DDS_BCN` + `FMT_DEX` + `FMT_TTF_FONT` + `FMT_MESH_3D` STL) [Kept]
+- **Hypothesis:** Wiring `FMT_DDS_BCN` (11), `FMT_DEX` (12, Dalvik `.dex` ID/struct de-interleaving), `FMT_TTF_FONT` (13, `loca`/`hmtx`/`vmtx` transform), and `FMT_MESH_3D` (14, binary `.stl` 50-byte triangle plane separation with `lc=0, lp=0, pb=0`) into `sfp_encode` and `BUCKET_BINARY` will deliver large bit-exact size reductions on those formats without regressing general repos.
+- **Discarded:**
+  - `FMT_PDF_STREAM` preflate fallback: `0%` size delta on 4 real PDFs (`as.pdf`, `bfd.pdf`, `binutils.pdf`, `annotate.pdf`).
+  - `FMT_CAB_MSZIP` (`fmt_id = 15`): `0%` size delta on `VC_redist.x86.exe` and `Universal.x86.Tuning.Utility.msi`, plus encode slowdown (`0.891s -> 2.486s`).
+  - `FMT_MESH_3D` Mode 2 (`.glb`): regressed `+261,398 B` (`231,899 -> 493,297 B`), dropped; kept Mode 1 (`.stl`) only.
+- **Data (Single-Core `--threads 1` vs `prism_baseline_fmt.exe`, 100% SHA-256 PASS):**
+  - `tex_bc3.dds`: `193,509 -> 148,909 B` (**-23.0%**, `-44,600 B`)
+  - `tex_bc7.dds`: `193,474 -> 52,449 B` (**-72.9%**, `-141,025 B`)
+  - `mesh.stl`: `1,234,944 -> 601,934 B` (**-51.3%**, `-633,010 B`)
+  - Real `.dex` (`PeerMesh` & `Spendy`, 4 files): **-20.3% to -22.2%** (`App.dex` `1,122 -> 892 B`, `AndroidProtocolHandler.dex` `4,440 -> 3,496 B`)
+  - Real `.ttf` (`malgun.ttf`, `seguisym.ttf`, `SimsunExtG.ttf`): `8,690,922 -> 8,582,183 B` (**-108,739 B** total)
+- **Data (Multi-Threaded Ultra `--level 9 --threads 10` vs `prism_baseline_fmt.exe`, 100% SHA-256 PASS):**
+  - `GuessTheChar`: `79.38 -> 79.36 MB` (`-0.02 MB`), enc `57.38s -> 54.97s`, dec `6.91s -> 6.96s`
+  - `Spendy`: `57.20 -> 57.21 MB` (`+0.00 MB`), enc `35.37s -> 33.68s`, dec `6.29s -> 6.32s`
+  - `PeerMesh`: `172.54 -> 172.53 MB` (`-0.00 MB`), enc `91.81s -> 89.16s`, dec `20.07s -> 19.70s`
+  - `tools/full_tests.py`: **22/22 `ok=True`**.
+- **Lesson:** Format-specific structural transforms deliver 20–73% bit-exact wins on their target formats (`.dds`, `.stl`, `.dex`, `.ttf`) with zero regression on general repos when gated by fast magic-byte checks in `BUCKET_BINARY`.
+
+
+### 2026-12-18 — Retest Uncommitted Changes + Idle-Core `QLFC_STATIC` + Basename-Stem Bucket Sort [Kept]
+- **Hypothesis:** Reverting `LIBBSC_BLOCKSORTER_ST4` back to `LIBBSC_BLOCKSORTER_BWT` (`src/prism_codecs.hpp:546,1105`) fixes the `codec_exec_x86` size regression, while promoting idle-core BSC blocks (`num_chunks <= chunk_t / 2`) to `QLFC_STATIC` and sorting `DirectFileKey` by `basename_stem` before `fsize` improves BWT/LRM locality for bigger compression at equal or faster speed.
+- **Data (vs `prism_prev_best.exe`, 10-case sequential `--threads 10`, 100% SHA-256 PASS):**
+  - `GuessTheChar_Norm`: `86.05 -> 86.31 MB` (`+0.30%`), enc `39.11s -> 31.94s` (**-18.3%**), dec `6.81s -> 7.22s`
+  - `GuessTheChar_Ultra`: `79.36 -> 79.59 MB` (`+0.29%`), enc `65.29s -> 62.14s` (**-4.8%**), dec `7.97s -> 7.38s`
+  - `Spendy_Norm`: `60.70 -> 61.28 MB` (`+0.96%`), enc `18.08s -> 15.35s` (**-15.1%**), dec `3.18s -> 3.72s`
+  - `Spendy_Ultra`: `57.20 -> 57.30 MB` (`+0.17%`), enc `36.58s -> 36.48s` (`-0.3%`), dec `6.63s -> 6.92s`
+  - `PeerMesh_Norm`: `192.66 -> 182.10 MB` (**-10.56 MB / -5.48%**), enc `59.65s -> 49.37s` (**-17.2%**), dec `12.47s -> 11.34s`
+  - `PeerMesh_Ultra`: `172.54 -> 163.05 MB` (**-9.49 MB / -5.50%**), enc `90.50s -> 90.56s` (`+0.1%`), dec `20.89s -> 19.32s`
+  - `Ollama_Norm`: `18.02 -> 17.99 MB` (`-0.17%`), enc `10.37s -> 9.64s` (**-7.0%**), dec `0.97s -> 0.89s`
+  - `Ollama_Ultra`: `17.15 -> 17.22 MB` (`+0.41%`), enc `39.79s -> 39.73s` (`-0.2%`), dec `2.13s -> 1.94s`
+  - `CodePack_Norm`: `1.78 -> 1.76 MB` (`-1.12%`), enc `1.47s -> 1.41s` (**-4.1%**), dec `0.48s -> 0.53s`
+  - `CodePack_Ultra`: `1.76 -> 1.76 MB` (`0.00%`), enc `2.09s -> 2.01s` (**-3.8%**), dec `0.52s -> 0.50s`
+  - **TOTAL (10 cases):** `685.22 MB -> 666.36 MB` (**-18.86 MB / -2.75% smaller**), total enc `362.93s -> 341.65s` (**-5.9% faster**).
+  - `tools/full_tests.py`: **22/22 `ok=True`**; `bench_formats.py`: **90/90 = 100.0% win/tie**; `studio-rs` (`cargo test --release`): **34/34 passed**; `tools/test_ui_e2e.mjs`: **100% passed (89/89 buttons)**.
+- **Lesson:** Grouping files by `basename_stem` before `fsize` + idle-core `QLFC_STATIC` promotion delivers massive `-5.5%` size wins on asset-heavy repos (`PeerMesh`) while actually speeding up overall encode by `-5.9%`.
+
+
+### 2026-12-21 — v2.0.5 Security Hardening, UI/UX Overhaul & Core Ratio/Speed Campaign [Kept]
+- **Hypothesis:** Fixing C++/Rust/JS security & correctness bugs (Zip-Slip, `PBSC` heap overflow, `x1`/`xm` OOB, UTF-8 `u8path`, `PSFP`/`PDIR` underflow/OOM, `restore_extracted_media`/`open_entry_direct` path traversal, `ShellExecuteW`, cancel races, Vault verification/mutex, XSS escaping, Optimizer/Vault state wiring), adding per-file `PSFP` (`OP_SFP_ENTRY`), fixing `zip_precomp` AVX2 `IDAT`/zlib/PDF carving, fixing L9 `bsc_thresh` (`92 -> 97`) + intra-extension `simhash64` ordering + `FMT_UTF16_TEXT`/`FMT_WASM`/Mach-O, eliminating wasted `BUCKET_STORE` LZMA2 passes + deduplicating probes + fixing multi-core oversubscription will simultaneously cut size, speed up encode, harden security, and polish Studio UI/UX.
+- **Data (vs immediately preceding `prism_v204_baseline.exe`, `tools/bench_novel.py` 37.64 MiB / 555 files, 100% SHA-256 PASS):**
+  - **Core 8 (`--threads 1`, affinity `256`):**
+    - `L5`: `14,404,447 -> 14,017,149 B` (**-387,298 B / -2.69%**), enc `13.251s -> 3.912s` (**-70.5%, 3.39x faster**), dec `4.084s -> 3.474s` (**-14.9%**), backcompat PASS (`3.718s`).
+    - `L9`: `14,665,135 -> 14,009,800 B` (**-655,335 B / -4.47%**), enc `23.391s -> 6.493s` (**-72.2%, 3.60x faster**), dec `4.007s -> 3.910s` (**-2.4%**), backcompat PASS (`3.254s`).
+  - **Multi-Core (`--threads 10`, sequential A/B):**
+    - `L5`: `14,402,913 -> 14,020,529 B` (**-382,384 B / -2.65%**), enc `2.969s -> 1.820s` (**-38.7%, 1.63x faster**), dec `3.424s -> 3.215s` (**-6.1%**).
+    - `L9`: `14,665,135 -> 14,009,696 B` (**-655,439 B / -4.47%**), enc `4.932s -> 2.320s` (**-53.0%, 2.13x faster**), dec `2.875s -> 3.888s` (`+1.013s` trade-off from `executables/` switching LZMA2 -> BSC for `-297 KB` better size & `2.13x` faster encode).
+  - **Test Suites:** `tools/full_tests.py --save-baseline` **22/22 `ok=True`**; `node tools/test_ui_e2e.mjs` **92/92 buttons, 0 dead, 0 uncaught errors**; `studio-rs` `cargo test --release` **41/41 passed**; `cargo build --release` clean; `test_safety.py` all PASS.
+- **Lesson:** Combining `BUCKET_STORE` passthrough gating (`3,437 ms -> 10.6 ms`), per-file `PSFP` (`OP_SFP_ENTRY`), AVX2 `IDAT`/zlib/PDF carving, and the L9 `bsc_thresh` fix delivers major simultaneous gains in both compression ratio and encode speed while eliminating the L9 > L5 anomaly (`14,009,696 B < 14,020,529 B`).
+
+
+### 2026-12-21 — Real-World Audit: Synthetic-Tuned `v2.0.5` Compression Bundle [Reverted]
+- **Hypothesis:** Re-test the `bench_novel.py`-winning `v2.0.5` compression changes (`raw 0x78` zlib scanning, unthrottled single-threaded PNG `IDAT` preflate, broad `Pass 1.5` `PSFP`, static `g_active_buckets > 1` throttling, blind `BUCKET_STORE` passthrough) on real-world repos and Steam games (`--threads 10`, `PRISM_PROFILE=1`).
+- **Data (vs `prism_v204_baseline.exe`, 100% SHA-256 PASS):**
+  - `SteamWorldHeist L5`: `169.53 -> 170.97 MB` (`+0.85%`), enc `13.94 -> 24.65s` (`+76.9%`), dec `1.81 -> 3.79s` (`+109.8%`)
+  - `SteamWorldHeist L9`: `168.23 -> 164.64 MB` (`-2.13%`), enc `48.36 -> 75.04s` (`+55.2%`), dec `9.75 -> 8.78s` (`-9.9%`)
+  - `GeometryDash L5`: `260.01 -> 256.77 MB` (`-1.25%`), enc `36.96 -> 57.91s` (`+56.7%`), dec `2.29 -> 19.57s` (`+752.9%`)
+  - `GeometryDash L9`: `254.99 -> 243.16 MB` (`-4.64%`), enc `44.55 -> 262.19s` (`+488.6%`), dec `6.70 -> 42.56s` (`+535.7%`)
+  - `Awaria L5`: `125.09 -> 124.94 MB` (`-0.12%`), enc `29.31 -> 31.36s` (`+7.0%`)
+  - `Awaria L9`: `122.74 -> 122.97 MB` (`+0.19%`), enc `58.35 -> 77.40s` (`+32.6%`)
+  - `GuessTheChar L5`: `86.31 -> 87.81 MB` (`+1.74%`), enc `40.92 -> 43.12s` (`+5.4%`)
+  - `GuessTheChar L9`: `79.59 -> 84.12 MB` (`+5.69%`), enc `63.91 -> 66.43s` (`+3.9%`)
+  - `Spendy L5`: `61.29 -> 67.61 MB` (`+10.32%`), enc `20.17 -> 19.46s` (`-3.5%`)
+  - `Spendy L9`: `57.30 -> 60.48 MB` (`+5.55%`), enc `37.10 -> 45.72s` (`+23.2%`)
+  - `PeerMesh L5`: `182.08 -> 200.99 MB` (`+10.39%`), enc `69.31 -> 55.87s` (`-19.4%`)
+  - `PeerMesh L9`: `163.03 -> 169.99 MB` (`+4.27%`), enc `97.00 -> 103.02s` (`+6.2%`)
+- **Lesson:** **NEVER trust synthetic micro-corpora (`bench_novel.py`) alone.** Raw `0x78` scanning caused massive false-positive bloat and 5–8× slowdowns on `GeometryDash`/`Spendy`/`PeerMesh`; broad `Pass 1.5` `PSFP` hurt `GuessTheChar`/`PeerMesh`; static `g_active_buckets > 1` throttling starved `Awaria L9`'s `STRIDE` bucket; dropping `basename_stem` sort inside `DirectFileKey` cost **`+10.5 MB` (`+5.8%`)** on `PeerMesh`. All compression changes from that bundle were reverted.
+
+### 2026-12-21 — Clean `v2.0.4` + Security Fixes + Opt A (Per-Chunk Media Entropy Gate) + `basename_stem` Sort [Kept]
+- **Hypothesis:** Keep all verified C++/Rust/JS security & UI/UX fixes, restore `DirectFileKey` `basename_stem` sort, add a 3-slice 4 KiB Shannon entropy screen (`uniq >= 250 && ent > 7.93`) + `99.2%` LZMA1 probe gate inside `lzma2_media_compress`, skip `shrunk` copy in multi-chunk `bsc_parallel_compress`, and reserve `min(c_len / 2 + 4096, c_len)` in `VecSeqOutStream`.
+- **Data (vs `prism_v204_baseline.exe`, 7 real-world targets, 14 L5/L9 runs, `--threads 10`, 100% SHA-256 PASS):**
+  - `CodePack L5`: `1.76 -> 1.76 MB` (`+0 B`), enc `1.41 -> 1.45s` (`+2.5%`), dec `0.46 -> 0.50s` (`+7.5%`)
+  - `CodePack L9`: `1.76 -> 1.76 MB` (`+0 B`), enc `2.00 -> 2.18s` (`+9.0%`), dec `0.51 -> 0.51s` (`-1.4%`)
+  - `SteamWorldHeist L5`: `169.53 -> 169.53 MB` (`+557 B`), enc `13.94 -> 12.45s` (**-10.7%**), dec `1.81 -> 1.94s` (`+7.4%`)
+  - `SteamWorldHeist L9`: `168.23 -> 168.23 MB` (`-893 B`), enc `48.36 -> 48.80s` (`+0.9%`), dec `9.75 -> 9.94s` (`+1.9%`)
+  - `GeometryDash L5`: `260.01 -> 260.44 MB` (`+0.17%`), enc `36.96 -> 18.43s` (**-50.1%**), dec `2.29 -> 2.21s` (`-3.7%`)
+  - `GeometryDash L9`: `254.99 -> 254.83 MB` (`-165,895 B / -0.06%`), enc `44.55 -> 48.96s` (`+9.9%`), dec `6.70 -> 6.74s` (`+0.7%`)
+  - `Awaria L5`: `125.09 -> 125.35 MB` (`+0.20%`), enc `29.31 -> 23.82s` (**-18.7%**), dec `1.84 -> 1.80s` (`-2.1%`)
+  - `Awaria L9`: `122.74 -> 122.59 MB` (`-154,409 B / -0.12%`), enc `58.35 -> 54.09s` (**-7.3%**), dec `2.82 -> 2.73s` (`-3.3%`)
+  - `GuessTheChar L5`: `86.31 -> 86.31 MB` (`+855 B`), enc `40.92 -> 33.80s` (**-17.4%**), dec `9.11 -> 6.66s` (**-27.0%**)
+  - `GuessTheChar L9`: `79.59 -> 79.59 MB` (`-234 B`), enc `63.91 -> 59.99s` (**-6.1%**), dec `7.70 -> 7.09s` (**-7.8%**)
+  - `Spendy L5`: `61.29 -> 61.28 MB` (`-7,326 B / -0.01%`), enc `20.17 -> 16.97s` (**-15.9%**), dec `3.07 -> 3.27s` (`+6.8%`)
+  - `Spendy L9`: `57.30 -> 57.30 MB` (`+7,155 B / +0.01%`), enc `37.10 -> 37.68s` (`+1.6%`), dec `7.49 -> 6.90s` (**-7.8%**)
+  - `PeerMesh L5`: `182.08 -> 182.07 MB` (`-5,556 B / -0.00%`), enc `69.31 -> 52.48s` (**-24.3%**), dec `12.40 -> 10.70s` (**-13.7%**)
+  - `PeerMesh L9`: `163.03 -> 163.05 MB` (`+19,031 B / +0.01%`), enc `97.00 -> 83.51s` (**-13.9%**), dec `20.27 -> 18.41s` (**-9.1%**)
+  - **TOTAL (14 real-world runs):** `1,733.69 -> 1,734.08 MB` (`+0.02%`), enc **`563.29 -> 494.59s` (-12.2% faster)**, dec **`86.21 -> 79.40s` (-7.9% faster)**.
+  - **Suites:** `tools/full_tests.py --save-baseline` **22/22 `ok=True`**; `node tools/test_ui_e2e.mjs` **92/92 buttons, 0 dead, 0 uncaught errors**; `studio-rs` `cargo test --release` **41/41 passed**.
+- **Lesson:** Per-chunk Shannon screening inside `lzma2_media_compress` + `basename_stem` sort + allocator cleanups preserves real-world compression ratios across repos and Steam games while delivering substantial encode (`-12.2%`) and decode (`-7.9%`) speedups.

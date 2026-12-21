@@ -3,9 +3,15 @@ use serde_json::{json, Value};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn vault_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn vault_json_path() -> PathBuf {
     let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
@@ -22,11 +28,23 @@ fn read_vault_items() -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn write_vault_items(items: &[Value]) {
+fn write_vault_items(items: &[Value]) -> Result<(), String> {
     let p = vault_json_path();
-    if let Ok(s) = serde_json::to_string_pretty(items) {
-        let _ = std::fs::write(p, s);
+    let s = serde_json::to_string_pretty(items)
+        .map_err(|e| format!("Failed to serialize vault metadata: {}", e))?;
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, s)
+        .map_err(|e| format!("Failed to write vault metadata temp file: {}", e))?;
+    std::fs::rename(&tmp, &p)
+        .map_err(|e| format!("Failed to commit vault metadata: {}", e))
+}
+
+pub fn normalize_src_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 3 && trimmed.as_bytes().get(1) == Some(&b':') {
+        return trimmed.to_string();
     }
+    trimmed.trim_end_matches(['\\', '/']).to_string()
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -55,27 +73,43 @@ fn make_item_id(src: &str) -> String {
     format!("v-{:x}-{:x}", ts, hash)
 }
 
-fn delete_original(path: &Path, recycle: bool, permanent: bool) {
+fn delete_original(path: &Path, recycle: bool, permanent: bool) -> Result<(), String> {
     if permanent {
         if path.is_dir() {
-            let _ = std::fs::remove_dir_all(path);
+            std::fs::remove_dir_all(path)
+                .map_err(|e| format!("Failed to delete folder '{}': {}", path.display(), e))?;
         } else {
-            let _ = std::fs::remove_file(path);
+            std::fs::remove_file(path)
+                .map_err(|e| format!("Failed to delete file '{}': {}", path.display(), e))?;
         }
+        Ok(())
     } else if recycle {
         let p_str = path.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "Add-Type -AssemblyName Microsoft.VisualBasic; if (Test-Path -LiteralPath '{p}' -PathType Container) {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{p}', 'OnlyErrorDialogs', 'SendToRecycleBin') }} else {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{p}', 'OnlyErrorDialogs', 'SendToRecycleBin') }}",
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; if (Test-Path -LiteralPath '{p}' -PathType Container) {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{p}', 'OnlyErrorDialogs', 'SendToRecycleBin') }} else {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{p}', 'OnlyErrorDialogs', 'SendToRecycleBin') }}",
             p = p_str
         );
-        let _ = Command::new("powershell")
+        let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+            .map_err(|e| format!("Failed to launch recycle helper for '{}': {}", path.display(), e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "Failed to recycle '{}': {}",
+                path.display(),
+                if err.is_empty() { "unknown error".to_string() } else { err }
+            ));
+        }
+        Ok(())
+    } else {
+        Ok(())
     }
 }
 
 pub fn vault_list() -> Value {
+    let _g = vault_lock().lock().unwrap();
     Value::Array(read_vault_items())
 }
 
@@ -96,11 +130,12 @@ pub fn vault_add(args: Vec<Value>) -> Value {
         return json!({ "ok": false, "error": "prism.exe not found" });
     };
 
-    let mut items = read_vault_items();
     let mut added = Vec::new();
+    let mut errors = Vec::new();
     let lvl_str = level.to_string();
 
-    for src in paths {
+    for raw_src in paths {
+        let src = normalize_src_path(&raw_src);
         if src.is_empty() {
             continue;
         }
@@ -117,36 +152,94 @@ pub fn vault_add(args: Vec<Value>) -> Value {
             .args(["c", &src, &archive_path, "-l", &lvl_str])
             .output();
 
-        if let Ok(o) = out {
-            if o.status.success() {
-                let comp_bytes = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
-                let saved_bytes = orig_bytes.saturating_sub(comp_bytes);
-                let item = json!({
-                    "id": make_item_id(&src),
-                    "name": name,
-                    "original_path": src,
-                    "archive_path": archive_path,
-                    "orig_bytes": orig_bytes,
-                    "comp_bytes": comp_bytes,
-                    "saved_bytes": saved_bytes
-                });
-                items.push(item.clone());
-                added.push(item);
-                if permanent_delete || recycle_originals {
-                    delete_original(src_path, recycle_originals, permanent_delete);
-                }
+        let comp_ok = match out {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                errors.push(format!(
+                    "Compression failed for '{}': {}",
+                    src,
+                    if err.is_empty() { "unknown error".to_string() } else { err }
+                ));
+                false
+            }
+            Err(e) => {
+                errors.push(format!("Compression failed for '{}': {}", src, e));
+                false
+            }
+        };
+
+        if !comp_ok {
+            let _ = std::fs::remove_file(&archive_path);
+            continue;
+        }
+
+        // Verify SHA-256 before deleting originals or adding to vault
+        let verify_ok = match new_command_no_window(&prism_exe)
+            .args(["t", &archive_path, "--sha256"])
+            .output()
+        {
+            Ok(o) => o.status.success(),
+            Err(_) => false,
+        };
+        if !verify_ok {
+            let _ = std::fs::remove_file(&archive_path);
+            errors.push(format!(
+                "SHA-256 verification failed for '{}'; original preserved",
+                archive_path
+            ));
+            continue;
+        }
+
+        let comp_bytes = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+        let saved_bytes = orig_bytes.saturating_sub(comp_bytes);
+        let item = json!({
+            "id": make_item_id(&src),
+            "name": name,
+            "original_path": src,
+            "archive_path": archive_path,
+            "orig_bytes": orig_bytes,
+            "comp_bytes": comp_bytes,
+            "saved_bytes": saved_bytes,
+            "verified": true
+        });
+        {
+            let _g = vault_lock().lock().unwrap();
+            let mut items = read_vault_items();
+            items.push(item.clone());
+            if let Err(e) = write_vault_items(&items) {
+                errors.push(e);
+                continue;
+            }
+        }
+        added.push(item);
+
+        if permanent_delete || recycle_originals {
+            if let Err(e) = delete_original(src_path, recycle_originals, permanent_delete) {
+                errors.push(e);
             }
         }
     }
 
-    write_vault_items(&items);
-    json!({ "ok": true, "added": added })
+    if errors.is_empty() {
+        json!({ "ok": true, "added": added, "errors": [] })
+    } else {
+        json!({
+            "ok": false,
+            "added": added,
+            "errors": errors,
+            "error": errors.join("; ")
+        })
+    }
 }
 
 pub fn vault_open(args: Vec<Value>) -> Value {
     let item_id = args.first().and_then(|v| v.as_str()).unwrap_or("");
     let _launch = args.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
-    let items = read_vault_items();
+    let items = {
+        let _g = vault_lock().lock().unwrap();
+        read_vault_items()
+    };
     let Some(item) = items.iter().find(|it| it["id"].as_str() == Some(item_id)) else {
         return json!({ "ok": false, "error": "Vault item not found" });
     };
@@ -163,8 +256,11 @@ pub fn vault_open(args: Vec<Value>) -> Value {
 
 pub fn vault_restore(args: Vec<Value>) -> Value {
     let item_id = args.first().and_then(|v| v.as_str()).unwrap_or("");
-    let _overwrite = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-    let items = read_vault_items();
+    let overwrite = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+    let items = {
+        let _g = vault_lock().lock().unwrap();
+        read_vault_items()
+    };
     let Some(item) = items.iter().find(|it| it["id"].as_str() == Some(item_id)) else {
         return json!({ "ok": false, "error": "Vault item not found" });
     };
@@ -185,8 +281,9 @@ pub fn vault_restore(args: Vec<Value>) -> Value {
         .unwrap_or(Path::new("."))
         .to_string_lossy()
         .to_string();
+    let ow_flag = if overwrite { "-y" } else { "-n" };
     let out = new_command_no_window(&prism_exe)
-        .args(["d", archive, &out_dir])
+        .args(["d", archive, &out_dir, ow_flag])
         .output();
     match out {
         Ok(o) if o.status.success() => json!({ "ok": true }),
@@ -197,15 +294,43 @@ pub fn vault_restore(args: Vec<Value>) -> Value {
 
 pub fn vault_remove(args: Vec<Value>) -> Value {
     let item_id = args.first().and_then(|v| v.as_str()).unwrap_or("");
+    let _g = vault_lock().lock().unwrap();
     let mut items = read_vault_items();
     if let Some(pos) = items.iter().position(|it| it["id"].as_str() == Some(item_id)) {
         let removed = items.remove(pos);
         if let Some(archive) = removed["archive_path"].as_str().or_else(|| removed["archive"].as_str()) {
-            let _ = std::fs::remove_file(archive);
+            let p = Path::new(archive);
+            if p.exists() {
+                if let Err(e) = std::fs::remove_file(p) {
+                    return json!({ "ok": false, "error": format!("Failed to delete archive '{}': {}", archive, e) });
+                }
+            }
         }
-        write_vault_items(&items);
+        if let Err(e) = write_vault_items(&items) {
+            return json!({ "ok": false, "error": e });
+        }
         json!({ "ok": true })
     } else {
         json!({ "ok": false, "error": "Vault item not found" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_src_path_strips_trailing_separators() {
+        assert_eq!(normalize_src_path(r"C:\data\folder\"), r"C:\data\folder");
+        assert_eq!(normalize_src_path("C:/data/folder///"), "C:/data/folder");
+        assert_eq!(normalize_src_path(r"C:\"), r"C:\");
+        assert_eq!(normalize_src_path("  D:\\photos\\  "), r"D:\photos");
+    }
+
+    #[test]
+    fn delete_original_reports_missing_file_error() {
+        let missing = std::env::temp_dir().join("prism_vault_nonexistent_file_12345.tmp");
+        let res = delete_original(&missing, false, true);
+        assert!(res.is_err());
     }
 }

@@ -244,16 +244,37 @@ pub fn fs_open_in_explorer(args: Vec<Value>) -> Value {
     json!({ "ok": true })
 }
 
+pub fn shell_open_path(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut target: Vec<u16> = path.as_os_str().encode_wide().collect();
+    target.push(0);
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res as isize) > 32
+}
+
 pub fn fs_open_os(args: Vec<Value>) -> Value {
     let path = args.first().and_then(|v| v.as_str()).unwrap_or("");
     if path.is_empty() || !Path::new(path).exists() {
         return json!({ "ok": false, "error": "Not found" });
     }
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", path])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    json!({ "ok": true })
+    if shell_open_path(Path::new(path)) {
+        json!({ "ok": true })
+    } else {
+        json!({ "ok": false, "error": "Failed to open path" })
+    }
 }
 
 pub fn fs_folder_sizes(emit: EventEmitter, args: Vec<Value>) -> Value {
@@ -405,10 +426,10 @@ pub fn check_extract_conflicts(args: Vec<Value>) -> Value {
     let mut conflicts = Vec::new();
     let mut total: usize = 0;
     for rel_raw in &entries {
-        let rel = rel_raw.trim_start_matches(['/', '\\']).replace('/', "\\");
-        if rel.is_empty() {
+        let trimmed = rel_raw.trim_start_matches(['/', '\\']);
+        let Some(rel) = crate::prism_cli::safe_rel_subpath(trimmed) else {
             continue;
-        }
+        };
         let target = target_root.join(&rel);
         if target.is_file() {
             total += 1;
@@ -474,4 +495,31 @@ pub fn pick_save_archive(args: Vec<Value>) -> Value {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     Value::String(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_extract_conflicts_ignores_traversal_entries() {
+        let base = std::env::temp_dir().join(format!("prism_conflict_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let outside = base.join("secret.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let inside = out_dir.join("normal.txt");
+        std::fs::write(&inside, b"ok").unwrap();
+
+        let res = check_extract_conflicts(vec![
+            json!("archive.prism"),
+            json!(out_dir.to_string_lossy()),
+            json!(["../secret.txt", "C:\\Windows\\win.ini", "normal.txt"]),
+            json!(false),
+        ]);
+        assert_eq!(res["total_conflicts"], json!(1), "{}", res);
+        assert_eq!(res["conflicts"][0]["rel"], json!("normal.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

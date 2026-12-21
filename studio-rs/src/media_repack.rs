@@ -446,7 +446,7 @@ pub fn prepare_media_stage(
     }
 
     emit("log", json!({ "line": format!("Optimizing media (images={}, videos={}, audio={})...", img_mode, vid_mode, aud_mode) }));
-    emit("task_progress", json!({ "task": "compress", "pct": 5, "msg": "Staging and optimizing media..." }));
+    emit("task_progress", json!({ "task": "compress", "pct": 5, "phase": "Media", "msg": "Staging and optimizing media...", "processed_bytes": 0, "orig_bytes": 0, "out_bytes": 0, "speed_bps": 0, "avg_speed_bps": 0, "eta_sec": 0 }));
 
     let manifest_entries: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let mut vid_jobs: Vec<(PathBuf, String)> = Vec::new();
@@ -634,18 +634,21 @@ pub fn restore_extracted_media(
     let do_img = restore_img != "keep" && restore_img != "off";
     let do_vid = restore_vid != "keep" && restore_vid != "off";
 
-    emit("progress", json!({ "pct": 92, "msg": "Restoring media..." }));
+    emit("task_progress", json!({ "pct": 92, "msg": "Restoring media..." }));
 
     for e in entries {
         let kind = e.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let codec = e.get("codec").and_then(|v| v.as_str()).unwrap_or("");
         let orig_rel = e.get("orig_rel").and_then(|v| v.as_str()).unwrap_or("");
         let new_rel = e.get("new_rel").and_then(|v| v.as_str()).unwrap_or("");
-        if orig_rel.is_empty() || new_rel.is_empty() {
+        let (Some(orig_sub), Some(new_sub)) = (
+            crate::prism_cli::safe_rel_subpath(orig_rel),
+            crate::prism_cli::safe_rel_subpath(new_rel),
+        ) else {
             continue;
-        }
-        let new_p = out_dir.join(new_rel.replace('/', "\\"));
-        let orig_p = out_dir.join(orig_rel.replace('/', "\\"));
+        };
+        let new_p = out_dir.join(new_sub);
+        let orig_p = out_dir.join(orig_sub);
         if !new_p.is_file() {
             continue;
         }
@@ -753,26 +756,30 @@ pub fn start_media_reencode(emit: EventEmitter, args: Vec<Value>) -> Value {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
+        emit("task_start", json!({ "task": "media_reencode", "orig_bytes": 0, "level": 0 }));
+        let t_all = std::time::Instant::now();
         let img_mode = args.get(1).and_then(|v| v.as_str()).unwrap_or("native").to_string();
         let vid_mode = args.get(2).and_then(|v| v.as_str()).unwrap_or("native").to_string();
         let aud_mode = args.get(3).and_then(|v| v.as_str()).unwrap_or("native").to_string();
         if let Some((stage, _)) = prepare_media_stage(&sources, &img_mode, &vid_mode, &aud_mode, &emit) {
             let _ = fs::remove_dir_all(stage);
         }
-        emit("task_done", json!({ "ok": true, "task": "media_reencode" }));
+        emit("task_done", json!({ "ok": true, "task": "media_reencode", "pct": 100, "elapsed": t_all.elapsed().as_secs_f64(), "orig_bytes": 0, "out_bytes": 0, "ratio_pct": 0, "savings_pct": 0, "avg_speed_bps": 0, "error": "" }));
     });
     json!({ "ok": true })
 }
 
 pub fn start_media_restore(emit: EventEmitter, args: Vec<Value>) -> Value {
     std::thread::spawn(move || {
+        emit("task_start", json!({ "task": "media_restore", "orig_bytes": 0, "level": 0 }));
+        let t_all = std::time::Instant::now();
         let out_dir = args.first().and_then(|v| v.as_str()).unwrap_or("");
         let restore_img = args.get(1).and_then(|v| v.as_str()).unwrap_or("restore");
         let restore_vid = args.get(2).and_then(|v| v.as_str()).unwrap_or("modern");
         if !out_dir.is_empty() {
             restore_extracted_media(Path::new(out_dir), restore_img, restore_vid, &emit);
         }
-        emit("task_done", json!({ "ok": true, "task": "media_restore" }));
+        emit("task_done", json!({ "ok": true, "task": "media_restore", "pct": 100, "elapsed": t_all.elapsed().as_secs_f64(), "orig_bytes": 0, "out_bytes": 0, "ratio_pct": 0, "savings_pct": 0, "avg_speed_bps": 0, "error": "" }));
     });
     json!({ "ok": true })
 }
@@ -860,6 +867,8 @@ pub fn inspect_repack_archive(args: Vec<Value>) -> Value {
 
 pub fn start_repack_archive(emit: EventEmitter, args: Vec<Value>) -> Value {
     std::thread::spawn(move || {
+        emit("task_start", json!({ "task": "repack_archive", "orig_bytes": 0, "level": 5 }));
+        let t_all = std::time::Instant::now();
         let archive_path = args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
         let out_path = args.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let sz_exe = find_7z_exe();
@@ -870,7 +879,7 @@ pub fn start_repack_archive(emit: EventEmitter, args: Vec<Value>) -> Value {
         let tmp_dir = std::env::temp_dir().join(format!("prism_repack_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         let _ = fs::create_dir_all(&tmp_dir);
-        emit("progress", json!({ "pct": 10, "msg": "Extracting archive for repack..." }));
+        emit("task_progress", json!({ "task": "repack_archive", "pct": 10, "phase": "Extracting", "msg": "Extracting archive for repack...", "processed_bytes": 0, "orig_bytes": 0, "out_bytes": 0, "speed_bps": 0, "avg_speed_bps": 0, "eta_sec": 0 }));
         let ext_ok = run_cmd_quiet(&sz_exe, &["x", &archive_path, &format!("-o{}", tmp_dir.to_string_lossy()), "-y"]);
         if !ext_ok {
             let _ = fs::remove_dir_all(&tmp_dir);
@@ -882,16 +891,70 @@ pub fn start_repack_archive(emit: EventEmitter, args: Vec<Value>) -> Value {
         } else {
             out_path
         };
-        emit("progress", json!({ "pct": 50, "msg": "Compressing to PRISM..." }));
+        emit("task_progress", json!({ "task": "repack_archive", "pct": 50, "phase": "Compressing", "msg": "Compressing to PRISM...", "processed_bytes": 0, "orig_bytes": 0, "out_bytes": 0, "speed_bps": 0, "avg_speed_bps": 0, "eta_sec": 0 }));
+        let mut repack_ok = false;
         if let Some(prism_exe) = crate::prism_cli::find_prism_exe() {
-            let _ = crate::prism_cli::new_command_no_window(&prism_exe)
+            repack_ok = crate::prism_cli::new_command_no_window(&prism_exe)
                 .args(["c", &tmp_dir.to_string_lossy(), &target_out])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
         }
         let _ = fs::remove_dir_all(&tmp_dir);
-        emit("task_done", json!({ "ok": true, "task": "repack_archive", "output": target_out }));
+        let orig = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+        let outb = crate::prism_cli::archive_total_size(&target_out);
+        let (ratio, savings) = crate::prism_cli::ratio_and_savings(orig, outb);
+        emit("task_done", json!({ "ok": repack_ok, "task": "repack_archive", "output": target_out, "output_archive": target_out, "pct": if repack_ok { 100 } else { 0 }, "elapsed": t_all.elapsed().as_secs_f64(), "orig_bytes": orig, "out_bytes": outb, "ratio_pct": ratio, "savings_pct": savings, "avg_speed_bps": 0, "error": if repack_ok { "" } else { "prism compression failed" } }));
     });
     json!({ "ok": true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn restore_extracted_media_ignores_traversal_and_emits_task_progress() {
+        let base = std::env::temp_dir().join(format!("prism_repack_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let out_dir = base.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let outside = base.join("outside.txt");
+        fs::write(&outside, b"keep-me").unwrap();
+
+        let manifest = json!({
+            "entries": [
+                {
+                    "kind": "image",
+                    "codec": "jxl",
+                    "orig_rel": "../outside.txt",
+                    "new_rel": "../outside.jxl"
+                },
+                {
+                    "kind": "video",
+                    "codec": "av1",
+                    "orig_rel": "C:\\Windows\\System32\\evil.mp4",
+                    "new_rel": "foo.mp4"
+                }
+            ]
+        });
+        fs::write(out_dir.join(MANIFEST_NAME), manifest.to_string()).unwrap();
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = events.clone();
+        let emit: EventEmitter = Arc::new(move |ev: &str, _| {
+            ev_clone.lock().unwrap().push(ev.to_string());
+        });
+        restore_extracted_media(&out_dir, "restore", "restore", &emit);
+
+        assert!(outside.is_file());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.contains(&"task_progress".to_string()), "events: {:?}", seen);
+        assert!(!seen.contains(&"progress".to_string()), "events: {:?}", seen);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

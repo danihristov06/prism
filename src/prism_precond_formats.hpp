@@ -27,6 +27,10 @@ enum FormatId : uint8_t {
     FMT_PARQUET       = 7,
     FMT_GIT_OBJ       = 8,
     FMT_GZIP_PREFLATE = 9,
+    FMT_DDS_BCN = 11,
+    FMT_DEX = 12,
+    FMT_TTF_FONT = 13,
+    FMT_MESH_3D = 14,
 };
 
 struct SfpResult {
@@ -85,7 +89,7 @@ inline size_t fast_probe_comp_size(const uint8_t* data, size_t len, bool use_bsc
         codecs::bsc_init_once();
         ByteVec out(s_len + LIBBSC_HEADER_SIZE + 64);
         int res = bsc_compress(s_ptr, out.data(), static_cast<int>(s_len),
-                               15, 72, LIBBSC_BLOCKSORTER_BWT, LIBBSC_CODER_QLFC_FAST, LIBBSC_FEATURE_FASTMODE);
+                               15, 72, LIBBSC_BLOCKSORTER_ST4, LIBBSC_CODER_QLFC_FAST, LIBBSC_FEATURE_FASTMODE);
         return (res > 0) ? static_cast<size_t>(res) : s_len;
     } else {
         CLzmaEncProps props;
@@ -257,11 +261,18 @@ inline bool decode_wav_lpc(const uint8_t* src, size_t len, ByteVec& out) {
     uint64_t n_frames = rd_le64(src + 5);
     uint32_t tail_len = rd_le32(src + 13);
     constexpr size_t BLK = 4096;
+    if (n_frames > (len / (2 * channels))) return false;
     size_t n_blks = (static_cast<size_t>(n_frames) + BLK - 1) / BLK;
     size_t ord_sz = n_blks * channels;
     size_t tot_samples = static_cast<size_t>(n_frames) * channels;
-    size_t need = 17 + static_cast<size_t>(data_off) + ord_sz + tot_samples * 2 + static_cast<size_t>(tail_len);
-    if (len != need) return false;
+    size_t rem = len - 17;
+    if (data_off > rem) return false;
+    rem -= data_off;
+    if (ord_sz > rem) return false;
+    rem -= ord_sz;
+    if (tot_samples > rem / 2) return false;
+    rem -= tot_samples * 2;
+    if (tail_len != rem) return false;
 
     const uint8_t* hdr = src + 17;
     const uint8_t* orders = hdr + data_off;
@@ -452,21 +463,23 @@ inline bool decode_csv_col(const uint8_t* src, size_t len, uint64_t expected_ori
     uint32_t n_rows = rd_le32(src + 5);
     uint32_t n_fb = rd_le32(src + 9);
     size_t pos = 13;
-    if (pos + n_rows > len || n_cols == 0) return false;
+    if (pos + n_rows > len || n_cols == 0 || n_fb > n_rows) return false;
     const uint8_t* row_eols = src + pos;
     pos += n_rows;
 
+    if (n_fb > (len - pos) / 4) return false;
     std::vector<std::pair<size_t, size_t>> fb_spans(n_fb);
     for (uint32_t i = 0; i < n_fb; ++i) {
         if (pos + 4 > len) return false;
         uint32_t fl = rd_le32(src + pos);
         pos += 4;
-        if (pos + fl > len) return false;
+        if (fl > len - pos) return false;
         fb_spans[i] = {pos, fl};
         pos += fl;
     }
 
     uint32_t n_reg = n_rows - n_fb;
+    if (n_reg > 0 && n_cols > (len - pos) / n_reg) return false;
     std::vector<std::vector<std::pair<size_t, size_t>>> cols(n_cols);
     for (uint32_t ci = 0; ci < n_cols; ++ci) {
         cols[ci].resize(n_reg);
@@ -1326,10 +1339,32 @@ inline bool decode_gzip_preflate(const uint8_t* src, size_t len, uint64_t expect
 // Unified Dispatcher
 // ============================================================================
 // ============================================================================
+// Forward declarations for formats defined below sfp_encode
+// ============================================================================
+inline bool encode_dds_bcn(const uint8_t* data, size_t len, SfpResult& res);
+inline SfpResult encode_dex(const uint8_t* data, size_t len);
+inline SfpResult encode_ttf_font(const uint8_t* data, size_t len);
+inline bool encode_mesh_3d(const uint8_t* data, size_t len, SfpResult& res);
+
+// ============================================================================
 // Unified Dispatcher
 // ============================================================================
 inline SfpResult sfp_encode(const uint8_t* data, size_t len, bool /*ultra_mode*/) {
     if (!data || len < 1024) return SfpResult{};
+    if (len >= 128 + 256 * 8 && std::memcmp(data, "DDS ", 4) == 0) {
+        SfpResult r;
+        if (encode_dds_bcn(data, len, r)) return r;
+    }
+    if (len >= 112 && std::memcmp(data, "dex\n03", 6) == 0) {
+        if (auto r = encode_dex(data, len); r.applied) return r;
+    }
+    if (rd_be32(data) == 0x00010000u || rd_be32(data) == 0x4F54544Fu) {
+        if (auto r = encode_ttf_font(data, len); r.applied) return r;
+    }
+    if (len >= 84 + 256 * 50 && 84ULL + static_cast<uint64_t>(rd_le32(data + 80)) * 50ULL == len) {
+        SfpResult r;
+        if (encode_mesh_3d(data, len, r)) return r;
+    }
     if (len >= 16 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0) {
         if (auto r = encode_wav_lpc(data, len); r.applied) return r;
     }
@@ -1361,6 +1396,541 @@ inline SfpResult sfp_encode(const uint8_t* data, size_t len, bool /*ultra_mode*/
     return SfpResult{};
 }
 
+// 11. DDS BC1/BC3/BC7 GPU Texture Plane Separation (FMT_DDS_BCN)
+inline bool encode_dds_bcn(const uint8_t* data, size_t len, SfpResult& res) {
+    if (!data || len < 128 + 256 * 8) return false;
+    if (data[0] != 'D' || data[1] != 'D' || data[2] != 'S' || data[3] != ' ') return false;
+    if (rd_le32(data + 4) != 124) return false;
+    uint32_t fourcc = rd_le32(data + 84);
+    size_t hdr_len = 128;
+    uint8_t mode = 0;
+    size_t block_sz = 0;
+    if (fourcc == 0x31545844u) { // DXT1
+        mode = 1; block_sz = 8;
+    } else if (fourcc == 0x35545844u) { // DXT5
+        mode = 3; block_sz = 16;
+    } else if (fourcc == 0x30315844u) { // DX10
+        if (len < 148 + 256 * 8) return false;
+        hdr_len = 148;
+        uint32_t dxgi = rd_le32(data + 128);
+        if (dxgi == 71 || dxgi == 72) { mode = 1; block_sz = 8; }
+        else if (dxgi == 77 || dxgi == 78) { mode = 3; block_sz = 16; }
+        else if (dxgi == 98 || dxgi == 99) { mode = 7; block_sz = 16; }
+        else return false;
+    } else {
+        return false;
+    }
+    if ((len - hdr_len) % block_sz != 0) return false;
+    size_t n_blocks = (len - hdr_len) / block_sz;
+    if (n_blocks < 256) return false;
+
+    ByteVec tr(5 + hdr_len + n_blocks * block_sz);
+    uint32_t h32 = static_cast<uint32_t>(hdr_len);
+    std::memcpy(tr.data(), &h32, 4);
+    tr[4] = mode;
+    std::memcpy(tr.data() + 5, data, hdr_len);
+    const uint8_t* src = data + hdr_len;
+    uint8_t* dst = tr.data() + 5 + hdr_len;
+    if (mode == 1) {
+        uint8_t* ep = dst;
+        uint8_t* ix = dst + n_blocks * 4;
+        for (size_t b = 0; b < n_blocks; ++b) {
+            std::memcpy(ep + b * 4, src + b * 8, 4);
+            std::memcpy(ix + b * 4, src + b * 8 + 4, 4);
+        }
+    } else if (mode == 3) {
+        uint8_t* aep = dst;
+        uint8_t* aix = dst + n_blocks * 2;
+        uint8_t* cep = aix + n_blocks * 6;
+        uint8_t* cix = cep + n_blocks * 4;
+        for (size_t b = 0; b < n_blocks; ++b) {
+            std::memcpy(aep + b * 2, src + b * 16, 2);
+            std::memcpy(aix + b * 6, src + b * 16 + 2, 6);
+            std::memcpy(cep + b * 4, src + b * 16 + 8, 4);
+            std::memcpy(cix + b * 4, src + b * 16 + 12, 4);
+        }
+    } else {
+        for (size_t p = 0; p < 16; ++p) {
+            uint8_t* pl = dst + p * n_blocks;
+            for (size_t b = 0; b < n_blocks; ++b) pl[b] = src[b * 16 + p];
+        }
+    }
+    if (!probe_prefers_transform(data, len, tr.data(), tr.size(), false)) return false;
+    res.applied = true;
+    res.fmt_id = FMT_DDS_BCN;
+    res.inner_codec = 1; // LZMA2
+    res.data = std::move(tr);
+    return true;
+}
+
+inline bool decode_dds_bcn(const uint8_t* data, size_t len, size_t expected_orig, ByteVec& out) {
+    if (!data || len < 5) return false;
+    uint32_t hdr_len = rd_le32(data);
+    uint8_t mode = data[4];
+    size_t block_sz = (mode == 1) ? 8 : ((mode == 3 || mode == 7) ? 16 : 0);
+    if (block_sz == 0 || hdr_len < 128 || len < 5 + hdr_len) return false;
+    if (expected_orig < hdr_len || (expected_orig - hdr_len) % block_sz != 0) return false;
+    size_t n_blocks = (expected_orig - hdr_len) / block_sz;
+    if (len != 5 + hdr_len + n_blocks * block_sz) return false;
+    out.resize(expected_orig);
+    std::memcpy(out.data(), data + 5, hdr_len);
+    const uint8_t* src = data + 5 + hdr_len;
+    uint8_t* dst = out.data() + hdr_len;
+    if (mode == 1) {
+        const uint8_t* ep = src;
+        const uint8_t* ix = src + n_blocks * 4;
+        for (size_t b = 0; b < n_blocks; ++b) {
+            std::memcpy(dst + b * 8, ep + b * 4, 4);
+            std::memcpy(dst + b * 8 + 4, ix + b * 4, 4);
+        }
+    } else if (mode == 3) {
+        const uint8_t* aep = src;
+        const uint8_t* aix = src + n_blocks * 2;
+        const uint8_t* cep = aix + n_blocks * 6;
+        const uint8_t* cix = cep + n_blocks * 4;
+        for (size_t b = 0; b < n_blocks; ++b) {
+            std::memcpy(dst + b * 16, aep + b * 2, 2);
+            std::memcpy(dst + b * 16 + 2, aix + b * 6, 6);
+            std::memcpy(dst + b * 16 + 8, cep + b * 4, 4);
+            std::memcpy(dst + b * 16 + 12, cix + b * 4, 4);
+        }
+    } else {
+        for (size_t p = 0; p < 16; ++p) {
+            const uint8_t* pl = src + p * n_blocks;
+            for (size_t b = 0; b < n_blocks; ++b) dst[b * 16 + p] = pl[b];
+        }
+    }
+    return true;
+}
+
+
+// ============================================================================
+// 12. Android Dalvik .dex Structural Transform (FMT_DEX)
+// ============================================================================
+inline void dex_delta_u32_encode(uint8_t* p, uint32_t count) {
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t v = rd_le32(p + i * 4);
+        uint32_t d = v - prev;
+        std::memcpy(p + i * 4, &d, 4);
+        prev = v;
+    }
+}
+
+inline void dex_delta_u32_decode(uint8_t* p, uint32_t count) {
+    uint32_t acc = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        acc += rd_le32(p + i * 4);
+        std::memcpy(p + i * 4, &acc, 4);
+    }
+}
+
+inline SfpResult encode_dex(const uint8_t* data, size_t len) {
+    SfpResult res;
+    if (len < 112 || std::memcmp(data, "dex\n03", 6) != 0) return res;
+    if (rd_le32(data + 36) != 0x70 || rd_le32(data + 32) != static_cast<uint32_t>(len)) return res;
+
+    ByteVec tr(data, data + len);
+    auto valid_span = [&](uint32_t off, uint32_t count, uint64_t elem_sz) -> bool {
+        return count > 0 && off >= 0x70 &&
+               static_cast<uint64_t>(off) + static_cast<uint64_t>(count) * elem_sz <= len;
+    };
+
+    uint32_t str_cnt = rd_le32(data + 56), str_off = rd_le32(data + 60);
+    if (valid_span(str_off, str_cnt, 4)) dex_delta_u32_encode(tr.data() + str_off, str_cnt);
+
+    uint32_t type_cnt = rd_le32(data + 64), type_off = rd_le32(data + 68);
+    if (valid_span(type_off, type_cnt, 4)) dex_delta_u32_encode(tr.data() + type_off, type_cnt);
+
+    uint32_t proto_cnt = rd_le32(data + 72), proto_off = rd_le32(data + 76);
+    if (valid_span(proto_off, proto_cnt, 12)) {
+        ByteVec tmp(static_cast<size_t>(proto_cnt) * 12);
+        const uint8_t* src = tr.data() + proto_off;
+        for (uint32_t i = 0; i < proto_cnt; ++i) {
+            std::memcpy(tmp.data() + (0 * proto_cnt + i) * 4, src + i * 12 + 0, 4);
+            std::memcpy(tmp.data() + (1 * proto_cnt + i) * 4, src + i * 12 + 4, 4);
+            std::memcpy(tmp.data() + (2 * proto_cnt + i) * 4, src + i * 12 + 8, 4);
+        }
+        std::memcpy(tr.data() + proto_off, tmp.data(), tmp.size());
+    }
+
+    uint32_t fld_cnt = rd_le32(data + 80), fld_off = rd_le32(data + 84);
+    if (valid_span(fld_off, fld_cnt, 8)) {
+        ByteVec tmp(static_cast<size_t>(fld_cnt) * 8);
+        const uint8_t* src = tr.data() + fld_off;
+        uint8_t* p0 = tmp.data();
+        uint8_t* p1 = tmp.data() + static_cast<size_t>(fld_cnt) * 2;
+        uint8_t* p2 = tmp.data() + static_cast<size_t>(fld_cnt) * 4;
+        uint16_t prev_cls = 0;
+        for (uint32_t i = 0; i < fld_cnt; ++i) {
+            uint16_t cls = rd_le16(src + i * 8 + 0);
+            uint16_t dcls = static_cast<uint16_t>(cls - prev_cls);
+            prev_cls = cls;
+            std::memcpy(p0 + i * 2, &dcls, 2);
+            std::memcpy(p1 + i * 2, src + i * 8 + 2, 2);
+            std::memcpy(p2 + i * 4, src + i * 8 + 4, 4);
+        }
+        std::memcpy(tr.data() + fld_off, tmp.data(), tmp.size());
+    }
+
+    uint32_t mth_cnt = rd_le32(data + 88), mth_off = rd_le32(data + 92);
+    if (valid_span(mth_off, mth_cnt, 8)) {
+        ByteVec tmp(static_cast<size_t>(mth_cnt) * 8);
+        const uint8_t* src = tr.data() + mth_off;
+        uint8_t* p0 = tmp.data();
+        uint8_t* p1 = tmp.data() + static_cast<size_t>(mth_cnt) * 2;
+        uint8_t* p2 = tmp.data() + static_cast<size_t>(mth_cnt) * 4;
+        uint16_t prev_cls = 0;
+        for (uint32_t i = 0; i < mth_cnt; ++i) {
+            uint16_t cls = rd_le16(src + i * 8 + 0);
+            uint16_t dcls = static_cast<uint16_t>(cls - prev_cls);
+            prev_cls = cls;
+            std::memcpy(p0 + i * 2, &dcls, 2);
+            std::memcpy(p1 + i * 2, src + i * 8 + 2, 2);
+            std::memcpy(p2 + i * 4, src + i * 8 + 4, 4);
+        }
+        std::memcpy(tr.data() + mth_off, tmp.data(), tmp.size());
+    }
+
+    uint32_t cls_cnt = rd_le32(data + 96), cls_off = rd_le32(data + 100);
+    if (valid_span(cls_off, cls_cnt, 32)) {
+        ByteVec tmp(static_cast<size_t>(cls_cnt) * 32);
+        const uint8_t* src = tr.data() + cls_off;
+        for (uint32_t i = 0; i < cls_cnt; ++i) {
+            for (uint32_t f = 0; f < 8; ++f) {
+                std::memcpy(tmp.data() + (static_cast<size_t>(f) * cls_cnt + i) * 4,
+                            src + i * 32 + f * 4, 4);
+            }
+        }
+        std::memcpy(tr.data() + cls_off, tmp.data(), tmp.size());
+    }
+
+    if (!probe_prefers_transform(data, len, tr.data(), tr.size(), false)) return res;
+
+    res.applied = true;
+    res.fmt_id = FMT_DEX;
+    res.inner_codec = 5;
+    res.data = std::move(tr);
+    return res;
+}
+
+inline bool decode_dex(const uint8_t* data, size_t len, uint64_t expected_orig, ByteVec& out) {
+    if (len != expected_orig || len < 112 || std::memcmp(data, "dex\n03", 6) != 0) return false;
+    if (rd_le32(data + 36) != 0x70 || rd_le32(data + 32) != static_cast<uint32_t>(len)) return false;
+
+    out.assign(data, data + len);
+    auto valid_span = [&](uint32_t off, uint32_t count, uint64_t elem_sz) -> bool {
+        return count > 0 && off >= 0x70 &&
+               static_cast<uint64_t>(off) + static_cast<uint64_t>(count) * elem_sz <= len;
+    };
+
+    uint32_t cls_cnt = rd_le32(out.data() + 96), cls_off = rd_le32(out.data() + 100);
+    if (valid_span(cls_off, cls_cnt, 32)) {
+        ByteVec tmp(static_cast<size_t>(cls_cnt) * 32);
+        const uint8_t* src = out.data() + cls_off;
+        for (uint32_t i = 0; i < cls_cnt; ++i) {
+            for (uint32_t f = 0; f < 8; ++f) {
+                std::memcpy(tmp.data() + i * 32 + f * 4,
+                            src + (static_cast<size_t>(f) * cls_cnt + i) * 4, 4);
+            }
+        }
+        std::memcpy(out.data() + cls_off, tmp.data(), tmp.size());
+    }
+
+    uint32_t mth_cnt = rd_le32(out.data() + 88), mth_off = rd_le32(out.data() + 92);
+    if (valid_span(mth_off, mth_cnt, 8)) {
+        ByteVec tmp(static_cast<size_t>(mth_cnt) * 8);
+        const uint8_t* p0 = out.data() + mth_off;
+        const uint8_t* p1 = p0 + static_cast<size_t>(mth_cnt) * 2;
+        const uint8_t* p2 = p0 + static_cast<size_t>(mth_cnt) * 4;
+        uint16_t acc_cls = 0;
+        for (uint32_t i = 0; i < mth_cnt; ++i) {
+            acc_cls = static_cast<uint16_t>(acc_cls + rd_le16(p0 + i * 2));
+            std::memcpy(tmp.data() + i * 8 + 0, &acc_cls, 2);
+            std::memcpy(tmp.data() + i * 8 + 2, p1 + i * 2, 2);
+            std::memcpy(tmp.data() + i * 8 + 4, p2 + i * 4, 4);
+        }
+        std::memcpy(out.data() + mth_off, tmp.data(), tmp.size());
+    }
+
+    uint32_t fld_cnt = rd_le32(out.data() + 80), fld_off = rd_le32(out.data() + 84);
+    if (valid_span(fld_off, fld_cnt, 8)) {
+        ByteVec tmp(static_cast<size_t>(fld_cnt) * 8);
+        const uint8_t* p0 = out.data() + fld_off;
+        const uint8_t* p1 = p0 + static_cast<size_t>(fld_cnt) * 2;
+        const uint8_t* p2 = p0 + static_cast<size_t>(fld_cnt) * 4;
+        uint16_t acc_cls = 0;
+        for (uint32_t i = 0; i < fld_cnt; ++i) {
+            acc_cls = static_cast<uint16_t>(acc_cls + rd_le16(p0 + i * 2));
+            std::memcpy(tmp.data() + i * 8 + 0, &acc_cls, 2);
+            std::memcpy(tmp.data() + i * 8 + 2, p1 + i * 2, 2);
+            std::memcpy(tmp.data() + i * 8 + 4, p2 + i * 4, 4);
+        }
+        std::memcpy(out.data() + fld_off, tmp.data(), tmp.size());
+    }
+
+    uint32_t proto_cnt = rd_le32(out.data() + 72), proto_off = rd_le32(out.data() + 76);
+    if (valid_span(proto_off, proto_cnt, 12)) {
+        ByteVec tmp(static_cast<size_t>(proto_cnt) * 12);
+        const uint8_t* src = out.data() + proto_off;
+        for (uint32_t i = 0; i < proto_cnt; ++i) {
+            std::memcpy(tmp.data() + i * 12 + 0, src + (0 * proto_cnt + i) * 4, 4);
+            std::memcpy(tmp.data() + i * 12 + 4, src + (1 * proto_cnt + i) * 4, 4);
+            std::memcpy(tmp.data() + i * 12 + 8, src + (2 * proto_cnt + i) * 4, 4);
+        }
+        std::memcpy(out.data() + proto_off, tmp.data(), tmp.size());
+    }
+
+    uint32_t type_cnt = rd_le32(out.data() + 64), type_off = rd_le32(out.data() + 68);
+    if (valid_span(type_off, type_cnt, 4)) dex_delta_u32_decode(out.data() + type_off, type_cnt);
+
+    uint32_t str_cnt = rd_le32(out.data() + 56), str_off = rd_le32(out.data() + 60);
+    if (valid_span(str_off, str_cnt, 4)) dex_delta_u32_decode(out.data() + str_off, str_cnt);
+
+    return true;
+}
+
+// ============================================================================
+// 13. TrueType / OpenType Font Transform (FMT_TTF_FONT)
+// ============================================================================
+inline void wr_be16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v >> 8);
+    p[1] = static_cast<uint8_t>(v);
+}
+inline void wr_be32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v >> 24);
+    p[1] = static_cast<uint8_t>(v >> 16);
+    p[2] = static_cast<uint8_t>(v >> 8);
+    p[3] = static_cast<uint8_t>(v);
+}
+
+inline SfpResult encode_ttf_font(const uint8_t* data, size_t len) {
+    if (!data || len < 1024) return SfpResult{};
+    uint32_t sfnt_ver = rd_be32(data);
+    if (sfnt_ver != 0x00010000u && sfnt_ver != 0x4F54544Fu) return SfpResult{};
+    uint16_t num_tables = rd_be16(data + 4);
+    if (num_tables < 4 || num_tables > 64) return SfpResult{};
+    size_t dir_end = 12 + static_cast<size_t>(num_tables) * 16;
+    if (dir_end > len) return SfpResult{};
+
+    int16_t index_to_loc_fmt = -1;
+    uint32_t loca_off = 0, loca_len = 0;
+    uint32_t hmtx_off = 0, hmtx_len = 0;
+    uint32_t vmtx_off = 0, vmtx_len = 0;
+
+    for (uint16_t i = 0; i < num_tables; ++i) {
+        const uint8_t* rec = data + 12 + static_cast<size_t>(i) * 16;
+        uint32_t off = rd_be32(rec + 8);
+        uint32_t tlen = rd_be32(rec + 12);
+        if (static_cast<uint64_t>(off) + tlen > len) return SfpResult{};
+        if (std::memcmp(rec, "head", 4) == 0 && tlen >= 54) {
+            index_to_loc_fmt = static_cast<int16_t>(rd_be16(data + off + 50));
+        } else if (std::memcmp(rec, "loca", 4) == 0 && off >= dir_end) {
+            loca_off = off; loca_len = tlen;
+        } else if (std::memcmp(rec, "hmtx", 4) == 0 && off >= dir_end) {
+            hmtx_off = off; hmtx_len = tlen;
+        } else if (std::memcmp(rec, "vmtx", 4) == 0 && off >= dir_end) {
+            vmtx_off = off; vmtx_len = tlen;
+        }
+    }
+
+    bool can_loca = (loca_len >= 8) &&
+                    ((index_to_loc_fmt == 0 && (loca_len % 2) == 0) ||
+                     (index_to_loc_fmt == 1 && (loca_len % 4) == 0));
+    bool can_hmtx = (hmtx_len >= 16);
+    bool can_vmtx = (vmtx_len >= 16);
+    if (!can_loca && !can_hmtx && !can_vmtx) return SfpResult{};
+
+    ByteVec tr(data, data + len);
+
+    if (can_loca) {
+        uint8_t* p = tr.data() + loca_off;
+        if (index_to_loc_fmt == 0) {
+            size_t n = loca_len / 2;
+            uint16_t prev = 0;
+            for (size_t i = 0; i < n; ++i) {
+                uint16_t v = rd_be16(p + i * 2);
+                wr_be16(p + i * 2, static_cast<uint16_t>(v - prev));
+                prev = v;
+            }
+        } else {
+            size_t n = loca_len / 4;
+            uint32_t prev = 0;
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t v = rd_be32(p + i * 4);
+                wr_be32(p + i * 4, v - prev);
+                prev = v;
+            }
+        }
+    }
+
+    auto deinterleave_mtx = [&](uint32_t off, uint32_t tlen) {
+        size_t n = tlen / 4;
+        ByteVec tmp(n * 4);
+        const uint8_t* src = data + off;
+        uint8_t* adv = tmp.data();
+        uint8_t* lsb = tmp.data() + n * 2;
+        for (size_t i = 0; i < n; ++i) {
+            adv[i * 2]     = src[i * 4];
+            adv[i * 2 + 1] = src[i * 4 + 1];
+            lsb[i * 2]     = src[i * 4 + 2];
+            lsb[i * 2 + 1] = src[i * 4 + 3];
+        }
+        std::memcpy(tr.data() + off, tmp.data(), n * 4);
+    };
+
+    if (can_hmtx) deinterleave_mtx(hmtx_off, hmtx_len);
+    if (can_vmtx) deinterleave_mtx(vmtx_off, vmtx_len);
+
+    if (!probe_prefers_transform(data, len, tr.data(), tr.size(), false)) {
+        ByteVec orig_tbls, tr_tbls;
+        if (can_loca) {
+            orig_tbls.insert(orig_tbls.end(), data + loca_off, data + loca_off + loca_len);
+            tr_tbls.insert(tr_tbls.end(), tr.data() + loca_off, tr.data() + loca_off + loca_len);
+        }
+        if (can_hmtx) {
+            orig_tbls.insert(orig_tbls.end(), data + hmtx_off, data + hmtx_off + hmtx_len);
+            tr_tbls.insert(tr_tbls.end(), tr.data() + hmtx_off, tr.data() + hmtx_off + hmtx_len);
+        }
+        if (can_vmtx) {
+            orig_tbls.insert(orig_tbls.end(), data + vmtx_off, data + vmtx_off + vmtx_len);
+            tr_tbls.insert(tr_tbls.end(), tr.data() + vmtx_off, tr.data() + vmtx_off + vmtx_len);
+        }
+        if (orig_tbls.size() < 256 || !probe_prefers_transform(orig_tbls.data(), orig_tbls.size(), tr_tbls.data(), tr_tbls.size(), false)) {
+            return SfpResult{};
+        }
+    }
+
+    SfpResult res;
+    res.applied = true;
+    res.fmt_id = FMT_TTF_FONT;
+    res.inner_codec = 1;
+    res.data = std::move(tr);
+    return res;
+}
+
+inline bool decode_ttf_font(const uint8_t* data, size_t len, uint64_t expected_orig, ByteVec& out) {
+    if (!data || len < 1024 || len != expected_orig) return false;
+    uint32_t sfnt_ver = rd_be32(data);
+    if (sfnt_ver != 0x00010000u && sfnt_ver != 0x4F54544Fu) return false;
+    uint16_t num_tables = rd_be16(data + 4);
+    if (num_tables < 4 || num_tables > 64) return false;
+    size_t dir_end = 12 + static_cast<size_t>(num_tables) * 16;
+    if (dir_end > len) return false;
+
+    int16_t index_to_loc_fmt = -1;
+    uint32_t loca_off = 0, loca_len = 0;
+    uint32_t hmtx_off = 0, hmtx_len = 0;
+    uint32_t vmtx_off = 0, vmtx_len = 0;
+
+    for (uint16_t i = 0; i < num_tables; ++i) {
+        const uint8_t* rec = data + 12 + static_cast<size_t>(i) * 16;
+        uint32_t off = rd_be32(rec + 8);
+        uint32_t tlen = rd_be32(rec + 12);
+        if (static_cast<uint64_t>(off) + tlen > len) return false;
+        if (std::memcmp(rec, "head", 4) == 0 && tlen >= 54) {
+            index_to_loc_fmt = static_cast<int16_t>(rd_be16(data + off + 50));
+        } else if (std::memcmp(rec, "loca", 4) == 0 && off >= dir_end) {
+            loca_off = off; loca_len = tlen;
+        } else if (std::memcmp(rec, "hmtx", 4) == 0 && off >= dir_end) {
+            hmtx_off = off; hmtx_len = tlen;
+        } else if (std::memcmp(rec, "vmtx", 4) == 0 && off >= dir_end) {
+            vmtx_off = off; vmtx_len = tlen;
+        }
+    }
+
+    out.assign(data, data + len);
+
+    bool can_loca = (loca_len >= 8) &&
+                    ((index_to_loc_fmt == 0 && (loca_len % 2) == 0) ||
+                     (index_to_loc_fmt == 1 && (loca_len % 4) == 0));
+    if (can_loca) {
+        uint8_t* p = out.data() + loca_off;
+        if (index_to_loc_fmt == 0) {
+            size_t n = loca_len / 2;
+            uint16_t acc = 0;
+            for (size_t i = 0; i < n; ++i) {
+                acc = static_cast<uint16_t>(acc + rd_be16(p + i * 2));
+                wr_be16(p + i * 2, acc);
+            }
+        } else {
+            size_t n = loca_len / 4;
+            uint32_t acc = 0;
+            for (size_t i = 0; i < n; ++i) {
+                acc += rd_be32(p + i * 4);
+                wr_be32(p + i * 4, acc);
+            }
+        }
+    }
+
+    auto reinterleave_mtx = [&](uint32_t off, uint32_t tlen) {
+        size_t n = tlen / 4;
+        ByteVec tmp(n * 4);
+        const uint8_t* adv = data + off;
+        const uint8_t* lsb = data + off + n * 2;
+        uint8_t* dst = tmp.data();
+        for (size_t i = 0; i < n; ++i) {
+            dst[i * 4]     = adv[i * 2];
+            dst[i * 4 + 1] = adv[i * 2 + 1];
+            dst[i * 4 + 2] = lsb[i * 2];
+            dst[i * 4 + 3] = lsb[i * 2 + 1];
+        }
+        std::memcpy(out.data() + off, tmp.data(), n * 4);
+    };
+
+    if (hmtx_len >= 16) reinterleave_mtx(hmtx_off, hmtx_len);
+    if (vmtx_len >= 16) reinterleave_mtx(vmtx_off, vmtx_len);
+
+    return true;
+}
+
+// ============================================================================
+// 14. 3D Mesh Binary STL Plane Separation (FMT_MESH_3D)
+// ============================================================================
+inline bool encode_mesh_3d(const uint8_t* data, size_t len, SfpResult& res) {
+    if (!data || len < 84 + 256 * 50) return false;
+    uint32_t tri_count = rd_le32(data + 80);
+    if (84ULL + static_cast<uint64_t>(tri_count) * 50ULL != len) return false;
+    res.data.resize(1 + len);
+    uint8_t* dst = res.data.data();
+    dst[0] = 1; // mode 1: binary STL
+    std::memcpy(dst + 1, data, 84);
+    uint8_t* planes = dst + 85;
+    size_t tc = tri_count;
+    uint8_t* attr_dst = planes + tc * 48;
+    const uint8_t* tris = data + 84;
+    for (size_t t = 0; t < tc; ++t) {
+        const uint8_t* tri = tris + t * 50;
+        for (size_t p = 0; p < 48; ++p) planes[p * tc + t] = tri[p];
+        attr_dst[t * 2]     = tri[48];
+        attr_dst[t * 2 + 1] = tri[49];
+    }
+    res.fmt_id = FMT_MESH_3D;
+    res.inner_codec = 5;
+    res.applied = true;
+    return true;
+}
+
+inline bool decode_mesh_3d(const uint8_t* data, size_t len, uint64_t expected_orig, ByteVec& out) {
+    if (!data || len < 85 || data[0] != 1) return false;
+    uint32_t tri_count = rd_le32(data + 81);
+    uint64_t orig_sz = 84ULL + static_cast<uint64_t>(tri_count) * 50ULL;
+    if (len != 1ULL + orig_sz || orig_sz != expected_orig) return false;
+    out.resize(static_cast<size_t>(orig_sz));
+    std::memcpy(out.data(), data + 1, 84);
+    const uint8_t* planes = data + 85;
+    size_t tc = tri_count;
+    const uint8_t* attr_src = planes + tc * 48;
+    uint8_t* tris = out.data() + 84;
+    for (size_t t = 0; t < tc; ++t) {
+        uint8_t* tri = tris + t * 50;
+        for (size_t p = 0; p < 48; ++p) tri[p] = planes[p * tc + t];
+        tri[48] = attr_src[t * 2];
+        tri[49] = attr_src[t * 2 + 1];
+    }
+    return true;
+}
+
 inline bool sfp_decode(uint8_t fmt_id, const uint8_t* data, size_t len, uint64_t expected_orig, ByteVec& out) {
     switch (fmt_id) {
         case FMT_WAV_LPC:    return decode_wav_lpc(data, len, out);
@@ -1371,6 +1941,10 @@ inline bool sfp_decode(uint8_t fmt_id, const uint8_t* data, size_t len, uint64_t
         case FMT_PDF_STREAM: return decode_pdf_stream(data, len, expected_orig, out);
         case FMT_PARQUET:    return decode_parquet(data, len, expected_orig, out);
         case FMT_GIT_OBJ:       return decode_git_obj(data, len, expected_orig, out);
+        case FMT_DDS_BCN: return decode_dds_bcn(data, len, expected_orig, out);
+        case FMT_DEX: return decode_dex(data, len, expected_orig, out);
+        case FMT_TTF_FONT: return decode_ttf_font(data, len, expected_orig, out);
+        case FMT_MESH_3D: return decode_mesh_3d(data, len, expected_orig, out);
         case FMT_GZIP_PREFLATE: return decode_gzip_preflate(data, len, expected_orig, out);
         default: return false;
     }

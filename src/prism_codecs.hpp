@@ -506,6 +506,11 @@ inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder =
         }
     }
     if (num_chunks < 1) num_chunks = 1;
+    // Idle-core upgrade: use QLFC_STATIC instead of QLFC_FAST when <= half the threads are busy.
+    if (g_comp_level >= 5 && g_comp_level < 7 && !g_fast_mode &&
+        coder == LIBBSC_CODER_QLFC_FAST && num_chunks <= chunk_t / 2) {
+        coder = LIBBSC_CODER_QLFC_STATIC;
+    }
 
     std::vector<size_t> chunk_sizes(num_chunks);
     std::vector<size_t> chunk_offsets(num_chunks);
@@ -545,7 +550,7 @@ inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder =
         ByteVec out_buf(single_hdr_prefix + cap);
         int res = bsc_compress(src + chunk_off, out_buf.data() + single_hdr_prefix, (int)c_len, lzp_hash, lzp_min, LIBBSC_BLOCKSORTER_BWT, coder, features);
         if (res > 0) {
-            if (static_cast<size_t>(res) < cap * 3 / 4) {
+            if (num_chunks == 1 && static_cast<size_t>(res) < cap * 3 / 4) {
                 ByteVec shrunk(single_hdr_prefix + static_cast<size_t>(res));
                 std::memcpy(shrunk.data() + single_hdr_prefix, out_buf.data() + single_hdr_prefix, static_cast<size_t>(res));
                 out_buf = std::move(shrunk);
@@ -641,16 +646,25 @@ inline ByteVec bsc_parallel_decompress(const uint8_t* src, size_t len) {
 
     size_t current_payload_off = 0;
     size_t current_raw_off = 0;
+    const size_t max_payload = len - header_size;
     for (uint32_t i = 0; i < num_chunks; ++i) {
         std::memcpy(&raw_lens[i], meta_ptr, 4); meta_ptr += 4;
         std::memcpy(&comp_lens[i], meta_ptr, 4); meta_ptr += 4;
+        if (comp_lens[i] > max_payload - current_payload_off) {
+            throw std::runtime_error("Invalid BSC container payload truncated");
+        }
+        if (raw_lens[i] > orig_size - current_raw_off) {
+            throw std::runtime_error("Invalid BSC container raw size overflow");
+        }
         payload_offsets[i] = current_payload_off;
         current_payload_off += comp_lens[i];
         raw_offsets[i] = current_raw_off;
         current_raw_off += raw_lens[i];
     }
 
-    if (header_size + current_payload_off > len) throw std::runtime_error("Invalid BSC container payload truncated");
+    if (current_raw_off != orig_size) {
+        throw std::runtime_error("Invalid BSC container raw size mismatch");
+    }
 
     ByteVec out(orig_size);
     int d_threads = decode_thread_limit();
@@ -1179,7 +1193,7 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                     Lzma2Enc_SetDataSize(enc, (UInt64)c_len);
                     prop_byte = Lzma2Enc_WriteProperties(enc);
                     VecSeqOutStream vstream{{&VecSeqOutStream::Write}, {}, single_hdr_prefix + c_len, false};
-                    vstream.buf.reserve(single_hdr_prefix + std::min<size_t>(c_len / 8 + 4096, 4ULL * 1024 * 1024));
+                    vstream.buf.reserve(single_hdr_prefix + std::min<size_t>(c_len / 2 + 4096, c_len));
                     if (single_hdr_prefix > 0) vstream.buf.resize(single_hdr_prefix, 0);
                     SRes res = Lzma2Enc_Encode2(enc, &vstream.vt, NULL, NULL, NULL, src + chunk_off, c_len, &lz_prog.vt);
                     if (res == SZ_OK && !vstream.overflowed && vstream.buf.size() < single_hdr_prefix + c_len) {
@@ -1318,31 +1332,55 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
 
         bool incomp_media = false;
         if (c_len >= 2ULL * 1024 * 1024) {
-            constexpr size_t SL = 32768;
-            constexpr size_t SAMPLE_SZ = SL * 5;
-            uint8_t sample_buf[SAMPLE_SZ];
-            const size_t offs[5] = { c_len * 10 / 100, c_len * 30 / 100, c_len * 50 / 100, c_len * 70 / 100, c_len * 90 / 100 };
-            for (int s = 0; s < 5; ++s) {
-                size_t so = std::min(offs[s], c_len - SL);
-                std::memcpy(sample_buf + s * SL, src + chunk_off + so, SL);
+            // Fast 3-slice Shannon entropy screen before running LZMA1 probe.
+            constexpr size_t ESL = 4096;
+            const size_t eoffs[3] = { c_len * 20 / 100, c_len * 50 / 100, c_len * 80 / 100 };
+            int hi_slices = 0;
+            for (int es = 0; es < 3; ++es) {
+                size_t eo = std::min(eoffs[es], c_len - ESL);
+                uint32_t freq[256] = {0};
+                const uint8_t* ep = src + chunk_off + eo;
+                for (size_t k = 0; k < ESL; ++k) ++freq[ep[k]];
+                int uniq = 0;
+                double ent = 0.0;
+                for (int b = 0; b < 256; ++b) {
+                    if (freq[b]) {
+                        ++uniq;
+                        double p = static_cast<double>(freq[b]) * (1.0 / static_cast<double>(ESL));
+                        ent -= p * std::log2(p);
+                    }
+                }
+                if (uniq >= 250 && ent > 7.93) ++hi_slices;
             }
-            CLzmaEncProps mp;
-            LzmaEncProps_Init(&mp);
-            mp.level = 1;
-            mp.dictSize = 128 * 1024;
-            mp.fb = 16;
-            mp.btMode = 0;
-            mp.numHashBytes = 4;
-            mp.mc = 8;
-            mp.writeEndMark = 0;
-            mp.numThreads = 1;
-            SizeT dl = SAMPLE_SZ + 128;
-            uint8_t probe_out[SAMPLE_SZ + 128];
-            Byte pe[5];
-            SizeT ps = 5;
-            if (LzmaEncode(probe_out, &dl, sample_buf, SAMPLE_SZ, &mp, pe, &ps, 0, NULL, &g_Alloc, &g_Alloc) == SZ_OK) {
-                if (static_cast<size_t>(dl) >= SAMPLE_SZ * 995ULL / 1000ULL) {
-                    incomp_media = true;
+            if (hi_slices == 3) {
+                incomp_media = true;
+            } else {
+                constexpr size_t SL = 32768;
+                constexpr size_t SAMPLE_SZ = SL * 5;
+                uint8_t sample_buf[SAMPLE_SZ];
+                const size_t offs[5] = { c_len * 10 / 100, c_len * 30 / 100, c_len * 50 / 100, c_len * 70 / 100, c_len * 90 / 100 };
+                for (int s = 0; s < 5; ++s) {
+                    size_t so = std::min(offs[s], c_len - SL);
+                    std::memcpy(sample_buf + s * SL, src + chunk_off + so, SL);
+                }
+                CLzmaEncProps mp;
+                LzmaEncProps_Init(&mp);
+                mp.level = 1;
+                mp.dictSize = 128 * 1024;
+                mp.fb = 16;
+                mp.btMode = 0;
+                mp.numHashBytes = 4;
+                mp.mc = 8;
+                mp.writeEndMark = 0;
+                mp.numThreads = 1;
+                SizeT dl = SAMPLE_SZ + 128;
+                uint8_t probe_out[SAMPLE_SZ + 128];
+                Byte pe[5];
+                SizeT ps = 5;
+                if (LzmaEncode(probe_out, &dl, sample_buf, SAMPLE_SZ, &mp, pe, &ps, 0, NULL, &g_Alloc, &g_Alloc) == SZ_OK) {
+                    if (static_cast<size_t>(dl) >= SAMPLE_SZ * 992ULL / 1000ULL) {
+                        incomp_media = true;
+                    }
                 }
             }
         }

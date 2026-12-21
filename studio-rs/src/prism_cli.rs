@@ -1,10 +1,10 @@
-﻿use serde_json::{json, Map, Value};
+use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
@@ -61,6 +61,30 @@ pub fn new_command_no_window(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.creation_flags(CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS);
     cmd
+}
+
+/// Validates a relative archive/manifest path contains strictly `Component::Normal`
+/// segments (rejecting empty paths, NUL bytes, `.`, `..`, root slashes, and drive/ADS `:`).
+pub fn safe_rel_subpath(rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for seg in rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+            return None;
+        }
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        return None;
+    }
+    for c in out.components() {
+        if !matches!(c, std::path::Component::Normal(_)) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 pub fn cancel_task(state: &Arc<Mutex<TaskState>>) -> Value {
@@ -124,17 +148,212 @@ fn read_metadata(archive: &str) -> Value {
 
 // ---------------------------------------------------------------- task runner
 
-struct Prog {
-    pct: i64,
-    msg: String,
-    phase: String,
-    phase_t0: Instant,
+/// Monotonic task sequence. `task_start` allocates a new value; every other
+/// `task_*` event is stamped with the current one so the UI can drop stale events.
+static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn current_task_seq() -> u64 {
+    TASK_SEQ.load(Ordering::SeqCst)
+}
+
+/// Stamp `task_seq` onto `task_*` events (allocating a new seq on `task_start`).
+pub fn stamp_task_seq(ev: &str, data: &mut Value) {
+    if !ev.starts_with("task_") {
+        return;
+    }
+    let seq = if ev == "task_start" { TASK_SEQ.fetch_add(1, Ordering::SeqCst) + 1 } else { TASK_SEQ.load(Ordering::SeqCst) };
+    if let Some(o) = data.as_object_mut() {
+        o.insert("task_seq".into(), json!(seq));
+    }
+}
+
+/// Canonical phase from a display message; `None` = message does not change phase.
+pub fn canonical_phase(msg: &str) -> Option<&'static str> {
+    let m = msg.to_lowercase();
+    if m.contains("verif") || m.starts_with("test") {
+        Some("Verifying")
+    } else if m.contains("media") {
+        Some("Media")
+    } else if m.contains("precond") {
+        Some("Preconditioning")
+    } else if m.contains("extract") || m.contains("decompress") || m.contains("restor") {
+        Some("Extracting")
+    } else if m.contains("writ") || m.contains("final") {
+        Some("Writing")
+    } else if m.contains("compress") {
+        Some("Compressing")
+    } else if m.contains("scan") || m.contains("pack") {
+        Some("Packing")
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub pct: i64,
+    pub processed: u64,
+    pub total: u64,
+    pub out_bytes: u64,
+    pub speed_bps: f64,
+    pub avg_speed_bps: f64,
+    pub eta_sec: f64,
+}
+
+/// Pure, deterministic progress/telemetry math. The clock is injected (`now_secs`).
+#[derive(Debug, Clone)]
+pub struct ProgressTracker {
+    pub pct: i64,
+    pub msg: String,
+    pub phase: String,
+    phase_t0: f64,
     done: u64,
     total: u64,
     comp: u64,
     has_real: bool,
-    samples: Vec<(Instant, u64)>,
-    last_speed_bps: f64,
+    samples: Vec<(f64, u64)>,
+    ema_bps: f64,
+    last_advance: f64,
+    t0: f64,
+}
+
+const WINDOW_SECS: f64 = 6.0;
+const EMA_ALPHA: f64 = 0.3;
+const STALL_SECS: f64 = 2.0;
+
+impl ProgressTracker {
+    pub fn new(now_secs: f64, total: u64, msg: &str) -> Self {
+        ProgressTracker {
+            pct: 5,
+            msg: msg.to_string(),
+            phase: String::new(),
+            phase_t0: now_secs,
+            done: 0,
+            total,
+            comp: 0,
+            has_real: false,
+            samples: Vec::new(),
+            ema_bps: 0.0,
+            last_advance: now_secs,
+            t0: now_secs,
+        }
+    }
+
+    pub fn phase_elapsed(&self, now_secs: f64) -> f64 {
+        (now_secs - self.phase_t0).max(0.0)
+    }
+
+    /// Feed one parsed `[PROGRESS]` line.
+    pub fn update(&mut self, now_secs: f64, pct: i64, msg: &str, bytes: Option<(u64, u64, Option<u64>)>) {
+        let prev_pct = self.pct;
+        self.pct = pct.clamp(0, 99).max(if pct < 0 { prev_pct } else { 0 });
+        if !msg.is_empty() {
+            self.msg = msg.to_string();
+        }
+        let mut phase_changed = false;
+        if let Some(newp) = canonical_phase(msg) {
+            if newp != self.phase {
+                let prev = std::mem::replace(&mut self.phase, newp.to_string());
+                phase_changed = true;
+                self.phase_t0 = now_secs;
+                self.samples.clear();
+                self.ema_bps = 0.0;
+                self.last_advance = now_secs;
+                if matches!(newp, "Preconditioning" | "Compressing") && matches!(prev.as_str(), "" | "Packing" | "Preconditioning" | "Media") {
+                    self.done = 0;
+                    self.has_real = false;
+                }
+            }
+        }
+        if let Some((d, t, comp)) = bytes {
+            if let Some(c) = comp {
+                self.comp = c;
+            }
+            if t > 0 {
+                self.total = t;
+            }
+            // monotonic within a phase
+            let d = if phase_changed || !self.has_real { d } else { d.max(self.done) };
+            let advanced = d > self.done || !self.has_real;
+            self.done = d;
+            self.has_real = true;
+            if advanced {
+                self.last_advance = now_secs;
+            }
+            self.samples.push((now_secs, d));
+            while self.samples.len() > 2 && now_secs - self.samples[0].0 > WINDOW_SECS {
+                self.samples.remove(0);
+            }
+            // EMA of sliding-window instantaneous speed
+            if let (Some(&(t0, b0)), Some(&(t1, b1))) = (self.samples.first(), self.samples.last()) {
+                let dt = t1 - t0;
+                if dt >= 0.5 && b1 >= b0 {
+                    let inst = (b1 - b0) as f64 / dt;
+                    self.ema_bps = if self.ema_bps > 0.0 { EMA_ALPHA * inst + (1.0 - EMA_ALPHA) * self.ema_bps } else { inst };
+                }
+            }
+        }
+    }
+
+    pub fn snapshot(&self, now_secs: f64, fallback_total: u64, disk_out: u64) -> Snapshot {
+        let total = if self.total > 0 { self.total } else { fallback_total };
+        let processed = if !self.has_real {
+            0
+        } else if total > 0 {
+            self.done.min(total)
+        } else {
+            self.done
+        };
+        let elapsed = (now_secs - self.t0).max(0.0);
+        let avg = if processed > 0 { processed as f64 / elapsed.max(0.5) } else { 0.0 };
+        let stall = now_secs - self.last_advance;
+        let mut speed = self.ema_bps;
+        if stall > STALL_SECS {
+            speed *= (-(stall - STALL_SECS) / 2.0).exp();
+            if speed < 1.0 {
+                speed = 0.0;
+            }
+        }
+        if avg > 0.0 && speed > avg * 10.0 {
+            speed = avg * 10.0;
+        }
+        if !speed.is_finite() || speed < 0.0 {
+            speed = 0.0;
+        }
+        let eta = if speed > 0.0 && total > processed { (total - processed) as f64 / speed } else { 0.0 };
+        Snapshot {
+            pct: self.pct.clamp(0, 99),
+            processed,
+            total,
+            out_bytes: disk_out.max(self.comp),
+            speed_bps: speed,
+            avg_speed_bps: avg,
+            eta_sec: if eta.is_finite() { eta } else { 0.0 },
+        }
+    }
+}
+
+/// Total size of an archive on disk, summing split parts `<out>.001..NNN`.
+pub fn archive_total_size(out: &str) -> u64 {
+    let mut total = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    let mut i = 1u32;
+    loop {
+        match std::fs::metadata(format!("{}.{:03}", out, i)) {
+            Ok(m) => total += m.len(),
+            Err(_) => break,
+        }
+        i += 1;
+    }
+    total
+}
+
+/// (ratio_pct, savings_pct), both finite and savings clamped 0..100.
+pub fn ratio_and_savings(orig: u64, out: u64) -> (f64, f64) {
+    if orig == 0 || out == 0 {
+        return (0.0, 0.0);
+    }
+    let ratio = out as f64 / orig as f64 * 100.0;
+    (r2(ratio), r2((100.0 - ratio).clamp(0.0, 100.0)))
 }
 
 struct TaskCtx {
@@ -147,82 +366,124 @@ struct TaskCtx {
     output_path: String,
 }
 
-fn emit_progress(c: &TaskCtx, p: &mut Prog) {
-    let now = Instant::now();
-    let elapsed = now.duration_since(c.t0).as_secs_f64().max(0.01);
-    let pct = p.pct.clamp(0, 99);
-    let total = if p.total > 0 { p.total } else { c.orig_bytes };
-    let processed = if p.has_real {
-        if total > 0 { p.done.min(total) } else { p.done }
-    } else {
-        0
-    };
-    while p.samples.len() > 1 && now.duration_since(p.samples[0].0).as_secs_f64() > 6.0 {
-        p.samples.remove(0);
-    }
-    let avg_speed_bps = if processed > 0 {
-        processed as f64 / now.duration_since(c.t0).as_secs_f64().max(0.5)
-    } else {
-        0.0
-    };
-    let ph_low = p.phase.to_lowercase();
-    let finalizing = ph_low.contains("final") || ph_low.contains("writ") || ph_low.contains("verif") || p.pct >= 99 || (total > 0 && processed >= total);
-    let mut speed = if finalizing {
-        if p.last_speed_bps > 0.0 { p.last_speed_bps } else { avg_speed_bps }
-    } else if p.samples.len() >= 2 && p.has_real {
-        if let Some(&(ot, ob)) = p.samples.iter().rev().find(|s| now.duration_since(s.0).as_secs_f64() >= 0.5) {
-            let dt = now.duration_since(ot).as_secs_f64();
-            if dt >= 0.5 && processed >= ob {
-                (processed - ob) as f64 / dt
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    if speed <= 0.0 {
-        speed = avg_speed_bps;
-    }
-    if avg_speed_bps > 0.0 && speed > avg_speed_bps * 10.0 {
-        speed = avg_speed_bps * 10.0;
-    }
-    if speed > 0.0 && !finalizing {
-        p.last_speed_bps = speed;
-    }
-    let eta = if speed > 0.0 && total > processed { (total - processed) as f64 / speed } else { 0.0 };
-    let disk_out = if c.output_path.is_empty() {
-        0
-    } else {
-        std::fs::metadata(&c.output_path).map(|m| m.len()).unwrap_or(0)
-    };
-    let mut out_bytes = disk_out.max(p.comp);
+fn emit_progress(c: &TaskCtx, p: &mut ProgressTracker) {
+    let now = c.t0.elapsed().as_secs_f64();
+    let disk_out = if c.output_path.is_empty() || c.task != "compress" { 0 } else { archive_total_size(&c.output_path) };
+    let s = p.snapshot(now, c.orig_bytes, disk_out);
+    let mut out_bytes = s.out_bytes;
     let ratio;
-    if c.task == "extract" && out_bytes == 0 && processed > 0 {
-        out_bytes = processed;
-        ratio = if c.archive_bytes > 0 && total > 0 {
-            r2((c.archive_bytes as f64 / total as f64 * 100.0).max(0.01))
-        } else {
-            100.0
-        };
+    if c.task == "extract" && out_bytes == 0 && s.processed > 0 {
+        out_bytes = s.processed;
+        ratio = if c.archive_bytes > 0 && s.total > 0 { r2((c.archive_bytes as f64 / s.total as f64 * 100.0).max(0.01)) } else { 100.0 };
     } else {
-        ratio = if processed > 0 && out_bytes > 0 {
-            r2((out_bytes as f64 / processed as f64 * 100.0).max(0.01))
-        } else {
-            0.0
-        };
+        ratio = if s.processed > 0 && out_bytes > 0 { r2((out_bytes as f64 / s.processed as f64 * 100.0).max(0.01)) } else { 0.0 };
     }
     (c.emit)(
         "task_progress",
         json!({
-            "task": c.task, "pct": pct, "msg": p.msg, "elapsed": r2(elapsed),
-            "orig_bytes": total, "processed_bytes": processed, "out_bytes": out_bytes,
-            "ratio_pct": ratio, "speed_bps": speed, "avg_speed_bps": avg_speed_bps, "eta_sec": (eta * 10.0).round() / 10.0,
-            "level": c.level,
+            "task": c.task, "pct": s.pct, "phase": p.phase, "msg": p.msg, "elapsed": r2(now.max(0.01)),
+            "orig_bytes": s.total, "processed_bytes": s.processed, "out_bytes": out_bytes,
+            "ratio_pct": ratio, "speed_bps": s.speed_bps, "avg_speed_bps": s.avg_speed_bps,
+            "eta_sec": (s.eta_sec * 10.0).round() / 10.0, "level": c.level,
         }),
     );
+}
+
+#[cfg(test)]
+mod tracker_tests {
+    use super::*;
+
+    #[test]
+    fn phase_mapping() {
+        assert_eq!(canonical_phase("Compressing"), Some("Compressing"));
+        assert_eq!(canonical_phase("Scanning/Packing"), Some("Packing"));
+        assert_eq!(canonical_phase("Verifying SHA-256"), Some("Verifying"));
+        assert_eq!(canonical_phase("hello"), None);
+    }
+
+    #[test]
+    fn minor_msg_keeps_samples() {
+        let mut t = ProgressTracker::new(0.0, 1000, "compress");
+        t.update(1.0, 10, "Compressing", Some((100, 1000, None)));
+        t.update(2.0, 20, "Compressing", Some((200, 1000, None)));
+        t.update(2.5, 21, "Compressing block 3", Some((250, 1000, None)));
+        assert_eq!(t.phase, "Compressing");
+        assert!(t.samples.len() >= 3);
+        assert_eq!(t.msg, "Compressing block 3");
+    }
+
+    #[test]
+    fn monotonic_and_clamped() {
+        let mut t = ProgressTracker::new(0.0, 1000, "x");
+        t.update(1.0, 150, "Compressing", Some((500, 1000, None)));
+        t.update(2.0, 50, "Compressing", Some((400, 1000, None)));
+        let s = t.snapshot(2.0, 1000, 0);
+        assert_eq!(s.processed, 500);
+        assert_eq!(s.pct, 50);
+        t.update(3.0, 100, "Compressing", Some((5000, 1000, None)));
+        let s = t.snapshot(3.0, 1000, 0);
+        assert_eq!(s.pct, 99);
+        assert_eq!(s.processed, 1000);
+    }
+
+    #[test]
+    fn speed_and_stall_decay() {
+        let mut t = ProgressTracker::new(0.0, 10_000_000, "x");
+        for i in 0..=6 {
+            t.update(i as f64, 10, "Compressing", Some((i * 1_000_000, 10_000_000, None)));
+        }
+        let s = t.snapshot(6.0, 0, 0);
+        assert!((s.speed_bps - 1_000_000.0).abs() < 1.0, "{}", s.speed_bps);
+        assert!((s.eta_sec - 4.0).abs() < 0.01);
+        let s2 = t.snapshot(12.0, 0, 0);
+        assert!(s2.speed_bps < s.speed_bps * 0.2);
+        let s3 = t.snapshot(60.0, 0, 0);
+        assert_eq!(s3.speed_bps, 0.0);
+        assert_eq!(s3.eta_sec, 0.0);
+    }
+
+    #[test]
+    fn no_nan_when_empty() {
+        let t = ProgressTracker::new(0.0, 0, "x");
+        let s = t.snapshot(0.0, 0, 0);
+        assert_eq!(s.speed_bps, 0.0);
+        assert_eq!(s.avg_speed_bps, 0.0);
+        assert!(s.eta_sec.is_finite());
+    }
+
+    #[test]
+    fn ratio_savings() {
+        assert_eq!(ratio_and_savings(1000, 250), (25.0, 75.0));
+        assert_eq!(ratio_and_savings(1000, 2000), (200.0, 0.0));
+        assert_eq!(ratio_and_savings(0, 5), (0.0, 0.0));
+    }
+
+    #[test]
+    fn split_parts_summed() {
+        let d = std::env::temp_dir().join(format!("prism_ut_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let base = d.join("a.prism");
+        std::fs::write(format!("{}.001", base.display()), vec![0u8; 10]).unwrap();
+        std::fs::write(format!("{}.002", base.display()), vec![0u8; 7]).unwrap();
+        assert_eq!(archive_total_size(&base.to_string_lossy()), 17);
+        std::fs::write(&base, vec![0u8; 5]).unwrap();
+        assert_eq!(archive_total_size(&base.to_string_lossy()), 22);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn seq_stamp() {
+        let mut a = json!({});
+        stamp_task_seq("task_start", &mut a);
+        let s1 = a["task_seq"].as_u64().unwrap();
+        let mut b = json!({});
+        stamp_task_seq("task_progress", &mut b);
+        assert_eq!(b["task_seq"].as_u64().unwrap(), current_task_seq());
+        assert!(current_task_seq() >= s1);
+        let mut c = json!({});
+        stamp_task_seq("log", &mut c);
+        assert!(c.get("task_seq").is_none());
+    }
 }
 
 /// Parse `[PROGRESS] <pct> <msg...> [done total [comp]]`
@@ -278,17 +539,28 @@ struct TaskSpec {
 fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<AtomicBool>, spec: TaskSpec) {
     let t0 = Instant::now();
     let task = spec.task.clone();
-    let finish_err = |state: &Arc<Mutex<TaskState>>, emit: &EventEmitter, msg: String| {
+    let finish_err = |state: &Arc<Mutex<TaskState>>, emit: &EventEmitter, msg: String, cancelled: bool| {
         {
             let mut st = state.lock().unwrap();
             st.running = false;
             st.child_pid = None;
         }
-        emit("task_done", json!({ "task": task, "ok": false, "error": msg, "elapsed": r2(t0.elapsed().as_secs_f64()) }));
+        emit("task_done", json!({ "task": task, "ok": false, "cancelled": cancelled, "error": msg, "elapsed": r2(t0.elapsed().as_secs_f64()) }));
     };
+    if cancel.load(Ordering::SeqCst) {
+        if let Some(d) = &spec.cleanup {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        return finish_err(&state, &emit, "Cancelled".into(), true);
+    }
     let exe = match find_prism_exe() {
         Some(p) => p,
-        None => return finish_err(&state, &emit, "prism.exe not found".into()),
+        None => {
+            if let Some(d) = &spec.cleanup {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return finish_err(&state, &emit, "prism.exe not found".into(), false);
+        }
     };
 
     emit("task_start", json!({ "task": spec.task, "orig_bytes": spec.orig_bytes, "level": spec.level }));
@@ -301,7 +573,7 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
             if let Some(d) = &spec.cleanup {
                 let _ = std::fs::remove_dir_all(d);
             }
-            return finish_err(&state, &emit, e.to_string());
+            return finish_err(&state, &emit, e.to_string(), false);
         }
     };
     state.lock().unwrap().child_pid = Some(child.id());
@@ -331,18 +603,7 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
         level: spec.level,
         output_path: spec.output_path.clone(),
     });
-    let prog = Arc::new(Mutex::new(Prog {
-        pct: 5,
-        msg: spec.task.clone(),
-        phase: String::new(),
-        phase_t0: t0,
-        done: 0,
-        total: spec.orig_bytes,
-        comp: 0,
-        has_real: false,
-        samples: Vec::new(),
-        last_speed_bps: 0.0,
-    }));
+    let prog = Arc::new(Mutex::new(ProgressTracker::new(0.0, spec.orig_bytes, &spec.task)));
     let stop_hb = Arc::new(AtomicBool::new(false));
     let hb = {
         let (c, p, stop) = (ctx.clone(), prog.clone(), stop_hb.clone());
@@ -363,34 +624,7 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
             if s.starts_with("[PROGRESS]") {
                 if let Some((pct, msg, bytes)) = parse_progress(s) {
                     let mut p = prog.lock().unwrap();
-                    let msg = if msg.is_empty() { spec.task.clone() } else { msg };
-                    p.pct = pct;
-                    if msg != p.phase {
-                        let prev = std::mem::replace(&mut p.phase, msg.clone());
-                        p.phase_t0 = Instant::now();
-                        p.samples.clear();
-                        if (msg == "Preconditioning" || msg == "Compressing")
-                            && matches!(prev.as_str(), "" | "Scanning/Packing" | "Packing" | "Preconditioning")
-                        {
-                            p.done = 0;
-                            p.has_real = false;
-                        }
-                    }
-                    p.msg = msg;
-                    if let Some((d, t, comp)) = bytes {
-                        if let Some(c) = comp {
-                            p.comp = c;
-                        }
-                        p.done = d;
-                        if t > 0 {
-                            p.total = t;
-                        }
-                        p.has_real = true;
-                        p.samples.push((Instant::now(), d));
-                        while p.samples.len() > 2 && p.samples[0].0.elapsed().as_secs_f64() > 6.0 {
-                            p.samples.remove(0);
-                        }
-                    }
+                    p.update(t0.elapsed().as_secs_f64(), pct, &msg, bytes);
                     emit_progress(&ctx, &mut p);
                 }
             } else if !s.is_empty() {
@@ -407,15 +641,25 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
         let _ = h.join();
     }
 
-    let cancelled = cancel.load(Ordering::SeqCst);
+    let mut cancelled = cancel.load(Ordering::SeqCst);
     let rc_ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
-    let ok = rc_ok && !cancelled;
-    let elapsed = r2(t0.elapsed().as_secs_f64().max(0.01));
-
+    let mut ok = rc_ok && !cancelled;
     let mut extra = Map::new();
     if ok {
         if let Some(h) = spec.on_done {
             extra = h();
+        }
+    }
+    if cancel.load(Ordering::SeqCst) || extra.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
+        cancelled = true;
+        ok = false;
+    }
+    let elapsed = r2(t0.elapsed().as_secs_f64().max(0.01));
+    let verify_failed = extra.get("ok").and_then(|v| v.as_bool()) == Some(false);
+    if cancelled && spec.task == "compress" && !spec.output_path.is_empty() {
+        let out_p = Path::new(&spec.output_path);
+        if out_p.is_file() {
+            let _ = std::fs::remove_file(out_p);
         }
     }
     if let Some(d) = &spec.cleanup {
@@ -427,18 +671,22 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
         st.child_pid = None;
     }
 
-    let out_bytes = extra
+    let mut out_bytes = extra
         .get("out_bytes")
         .or_else(|| extra.get("archive_bytes"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let ratio = extra
-        .get("ratio_pct")
-        .and_then(|v| v.as_f64())
-        .unwrap_or_else(|| if spec.orig_bytes > 0 && out_bytes > 0 { out_bytes as f64 / spec.orig_bytes as f64 * 100.0 } else { 0.0 });
-    let savings = if ratio > 0.0 { 100.0 - ratio } else { 0.0 };
+    if out_bytes == 0 && spec.task == "compress" && !spec.output_path.is_empty() {
+        out_bytes = archive_total_size(&spec.output_path);
+    }
+    let (ratio, savings) = ratio_and_savings(spec.orig_bytes, out_bytes);
     let avg = if spec.orig_bytes > 0 { spec.orig_bytes as f64 / elapsed } else { 0.0 };
-    let error = if ok {
+    if verify_failed {
+        ok = false;
+    }
+    let error = if let Some(e) = extra.get("error").and_then(|v| v.as_str()).filter(|_| verify_failed) {
+        e.to_string()
+    } else if ok {
         String::new()
     } else if cancelled {
         "Cancelled".to_string()
@@ -454,6 +702,8 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
 
     let mut payload = Map::new();
     payload.insert("task".into(), json!(spec.task));
+    payload.insert("phase".into(), json!(if ok { "Done" } else { "Failed" }));
+    payload.insert("pct".into(), json!(if ok { 100 } else { 0 }));
     payload.insert("ok".into(), json!(ok));
     payload.insert("cancelled".into(), json!(cancelled));
     payload.insert("elapsed".into(), json!(elapsed));
@@ -475,16 +725,23 @@ fn spawn_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<Atom
 
 // ---------------------------------------------------------------- start_*
 
-fn stage_copy(src: &Path, dst: &Path) {
+fn stage_copy(src: &Path, dst: &Path) -> Result<(), String> {
     if src.is_dir() {
-        let _ = std::fs::create_dir_all(dst);
-        if let Ok(rd) = std::fs::read_dir(src) {
-            for e in rd.flatten() {
-                stage_copy(&e.path(), &dst.join(e.file_name()));
-            }
+        std::fs::create_dir_all(dst)
+            .map_err(|e| format!("Failed to create staging dir '{}': {}", dst.display(), e))?;
+        let rd = std::fs::read_dir(src)
+            .map_err(|e| format!("Failed to read dir '{}': {}", src.display(), e))?;
+        for e in rd {
+            let entry = e.map_err(|err| format!("Failed to read dir entry in '{}': {}", src.display(), err))?;
+            stage_copy(&entry.path(), &dst.join(entry.file_name()))?;
         }
+        Ok(())
     } else if std::fs::hard_link(src, dst).is_err() {
-        let _ = std::fs::copy(src, dst);
+        std::fs::copy(src, dst)
+            .map(|_| ())
+            .map_err(|e| format!("Failed to copy '{}' to '{}': {}", src.display(), dst.display(), e))
+    } else {
+        Ok(())
     }
 }
 
@@ -537,11 +794,51 @@ pub fn start_compress(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Ve
     let on_done: DoneHook = {
         let out = out_path.clone();
         let em = emit.clone();
+        let st_v = state.clone();
+        let cancel_v = cancel.clone();
         Box::new(move || {
             let mut m = Map::new();
             m.insert("output_archive".into(), json!(out));
+            m.insert("out_bytes".into(), json!(archive_total_size(&out)));
             if auto_verify {
-                em("log", json!({ "line": format!("[PRISM] Auto-verifying {} ...", out) }));
+                if cancel_v.load(Ordering::SeqCst) {
+                    m.insert("ok".into(), json!(false));
+                    m.insert("cancelled".into(), json!(true));
+                    m.insert("error".into(), json!("Cancelled"));
+                    return m;
+                }
+                em("log", json!({ "line": format!("[PRISM] Verifying SHA-256: {} ...", out) }));
+                em("task_progress", json!({ "task": "compress", "pct": 99, "phase": "Verifying", "msg": "Verifying SHA-256", "orig_bytes": orig_bytes, "processed_bytes": orig_bytes, "out_bytes": archive_total_size(&out) }));
+                let vok = match find_prism_exe() {
+                    Some(exe) => {
+                        match new_command_no_window(&exe)
+                            .args(["t", out.as_str(), "--sha256"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            Ok(mut child) => {
+                                st_v.lock().unwrap().child_pid = Some(child.id());
+                                let res = child.wait().map(|s| s.success()).unwrap_or(false);
+                                st_v.lock().unwrap().child_pid = None;
+                                res
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
+                if cancel_v.load(Ordering::SeqCst) {
+                    m.insert("ok".into(), json!(false));
+                    m.insert("cancelled".into(), json!(true));
+                    m.insert("error".into(), json!("Cancelled"));
+                    return m;
+                }
+                m.insert("verified".into(), json!(vok));
+                if !vok {
+                    m.insert("ok".into(), json!(false));
+                    m.insert("error".into(), json!("SHA-256 verification FAILED - archive may be corrupt"));
+                }
             }
             m
         })
@@ -555,12 +852,44 @@ pub fn start_compress(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Ve
             cleanup = Some(stage_dir.clone());
             stage_dir.to_string_lossy().to_string()
         } else if sources.len() > 1 {
+            if cancel.load(Ordering::SeqCst) {
+                let mut st = state.lock().unwrap();
+                st.running = false;
+                st.child_pid = None;
+                drop(st);
+                emit_bg("task_done", json!({ "task": "compress", "ok": false, "cancelled": true, "error": "Cancelled", "elapsed": 0.0 }));
+                return;
+            }
             let stage = std::env::temp_dir().join("prism_studio").join(format!("pack_{}", unique_tag()));
-            let _ = std::fs::create_dir_all(&stage);
+            if let Err(e) = std::fs::create_dir_all(&stage) {
+                let mut st = state.lock().unwrap();
+                st.running = false;
+                st.child_pid = None;
+                drop(st);
+                emit_bg("task_done", json!({ "task": "compress", "ok": false, "error": format!("Failed to create staging dir: {}", e), "elapsed": 0.0 }));
+                return;
+            }
             for s in &sources {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_dir_all(&stage);
+                    let mut st = state.lock().unwrap();
+                    st.running = false;
+                    st.child_pid = None;
+                    drop(st);
+                    emit_bg("task_done", json!({ "task": "compress", "ok": false, "cancelled": true, "error": "Cancelled", "elapsed": 0.0 }));
+                    return;
+                }
                 let sp = Path::new(s);
                 if let Some(name) = sp.file_name() {
-                    stage_copy(sp, &stage.join(name));
+                    if let Err(e) = stage_copy(sp, &stage.join(name)) {
+                        let _ = std::fs::remove_dir_all(&stage);
+                        let mut st = state.lock().unwrap();
+                        st.running = false;
+                        st.child_pid = None;
+                        drop(st);
+                        emit_bg("task_done", json!({ "task": "compress", "ok": false, "error": e, "elapsed": 0.0 }));
+                        return;
+                    }
                 }
             }
             cleanup = Some(stage.clone());
@@ -874,8 +1203,15 @@ pub fn open_entry_direct(args: Vec<Value>) -> Value {
         Some(p) => p,
         None => return json!({ "ok": false, "error": "prism.exe not found" }),
     };
-    let clean = entry_path.trim_start_matches(['/', '\\']).replace('/', "\\");
-    let out_file = std::env::temp_dir().join("prism_studio").join("view").join(&clean);
+    let trimmed = entry_path.trim_start_matches(['/', '\\']);
+    let Some(clean) = safe_rel_subpath(trimmed) else {
+        return json!({ "ok": false, "error": "Invalid archive entry path" });
+    };
+    let view_root = std::env::temp_dir().join("prism_studio").join("view");
+    let out_file = view_root.join(&clean);
+    if !out_file.starts_with(&view_root) {
+        return json!({ "ok": false, "error": "Invalid archive entry path" });
+    }
     if let Some(parent) = out_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -884,11 +1220,8 @@ pub fn open_entry_direct(args: Vec<Value>) -> Value {
         .output();
     match out {
         Ok(o) if o.status.success() => {
-            if launch {
-                let _ = Command::new("cmd")
-                    .args(["/C", "start", "", out_file.to_string_lossy().as_ref()])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+            if launch && !crate::fs_api::shell_open_path(&out_file) {
+                return json!({ "ok": false, "error": "Failed to open extracted file", "path": out_file.to_string_lossy() });
             }
             json!({ "ok": true, "path": out_file.to_string_lossy() })
         }
@@ -898,5 +1231,60 @@ pub fn open_entry_direct(args: Vec<Value>) -> Value {
             json!({ "ok": false, "error": if e.trim().is_empty() { "Extraction failed".to_string() } else { e } })
         }
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_rel_subpath_rejects_traversal_and_prefixes() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.exe",
+            "..\\evil.exe",
+            "a/../../evil.exe",
+            "a\\..\\b.txt",
+            "/etc/passwd",
+            "\\Windows\\System32\\cmd.exe",
+            "C:\\Windows\\win.ini",
+            "C:evil.txt",
+            "stream:ads",
+            "a//b",
+            "a/./b",
+            "bad\0name.txt",
+        ] {
+            assert!(safe_rel_subpath(bad).is_none(), "expected reject for {:?}", bad);
+        }
+        assert_eq!(safe_rel_subpath("file.txt"), Some(PathBuf::from("file.txt")));
+        assert_eq!(
+            safe_rel_subpath("dir/sub/file.txt"),
+            Some(PathBuf::from("dir").join("sub").join("file.txt"))
+        );
+        assert_eq!(
+            safe_rel_subpath("dir\\sub\\file.txt"),
+            Some(PathBuf::from("dir").join("sub").join("file.txt"))
+        );
+    }
+
+    #[test]
+    fn open_entry_direct_rejects_traversal_path() {
+        if find_prism_exe().is_none() {
+            return;
+        }
+        let res = open_entry_direct(vec![json!("dummy.prism"), json!("../../evil.exe"), json!(false)]);
+        assert_eq!(res["ok"], json!(false));
+        assert!(res["error"].as_str().unwrap_or("").contains("Invalid archive entry path"));
+    }
+
+    #[test]
+    fn stage_copy_propagates_missing_source_error() {
+        let missing = std::env::temp_dir().join("prism_missing_stage_src_12345.bin");
+        let dst = std::env::temp_dir().join("prism_missing_stage_dst_12345.bin");
+        let _ = std::fs::remove_file(&dst);
+        assert!(stage_copy(&missing, &dst).is_err());
     }
 }

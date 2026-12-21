@@ -116,30 +116,39 @@ function getUnitSpec() {
   return { base: 1024, units: ["B", "KB", "MB", "GB", "TB"], speed: "MB/s", mDiv: 1048576 };
 }
 
+function num(x, d = 0) {
+  const n = Number(x);
+  return Number.isFinite(n) ? n : d;
+}
+
 function fmtBytes(b) {
-  if (b === null || b === undefined || b < 0) return "—";
-  if (!b) return "0 B";
+  if (b === null || b === undefined || b === "") return "—";
+  const n = Number(b);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n === 0) return "0 B";
   const { base, units } = getUnitSpec();
-  let i = 0, v = Number(b);
+  let i = 0, v = n;
   while (v >= base && i < units.length - 1) { v /= base; i++; }
   return `${v.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
 }
 
 function fmtSpeed(bps) {
   const { mDiv, speed } = getUnitSpec();
-  if (!bps || bps <= 0) return `0.00 ${speed}`;
-  return `${(Number(bps) / mDiv).toFixed(2)} ${speed}`;
+  const n = Number(bps);
+  if (!Number.isFinite(n) || n <= 0) return `0.00 ${speed}`;
+  return `${(n / mDiv).toFixed(2)} ${speed}`;
 }
 
 function fmtSpeedMibs(mibs) {
   const { mDiv, speed } = getUnitSpec();
-  if (!mibs || mibs <= 0) return `0.00 ${speed}`;
-  const val = (Number(mibs) * 1048576) / mDiv;
+  const m = Number(mibs);
+  if (!Number.isFinite(m) || m <= 0) return `0.00 ${speed}`;
+  const val = (m * 1048576) / mDiv;
   return `${val.toFixed(2)} ${speed}`;
 }
 
 function fmtDuration(sec) {
-  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const s = Math.max(0, Math.round(num(sec)));
   if (s >= 3600) {
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
@@ -162,24 +171,41 @@ function appendLog(line) {
   el.scrollTop = el.scrollHeight;
 }
 
+function setText(id, v) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = v;
+}
+
+let _lastSpeedBps = 0, _lastPct = 0;
 function setStatus(text, pct = null, stats = null) {
-  document.getElementById("status-text").textContent = text;
+  document.getElementById("status-text").textContent = String(text == null ? "" : text).replace(/\b(NaN|undefined|Infinity)\b/g, "—");
   const track = document.getElementById("progress-track");
   const fill = document.getElementById("progress-fill");
   const pctEl = document.getElementById("status-pct");
   const cancelBtn = document.getElementById("btn-cancel-task");
+  const spd = document.getElementById("status-speed");
   if (pct === null) {
     track.classList.add("hidden");
     cancelBtn.classList.add("hidden");
     pctEl.textContent = "";
+    if (spd) spd.classList.add("hidden");
+    fill.classList.remove("indeterminate");
+    _lastSpeedBps = 0;
   } else {
+    if (spd) spd.classList.remove("hidden");
     track.classList.remove("hidden");
     cancelBtn.classList.remove("hidden");
-    fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-    pctEl.textContent = `${pct}%`;
+    const pp = Math.min(100, Math.max(0, Math.round(num(pct))));
+    fill.style.width = `${pp}%`;
+    pctEl.textContent = `${pp}%`;
+    _lastPct = pp;
+    if (stats && stats.speed_bps !== undefined) _lastSpeedBps = num(stats.speed_bps);
+    fill.classList.toggle("indeterminate", pp <= 5 || _lastSpeedBps === 0);
   }
   if (stats) {
-    if (stats.task !== undefined) document.getElementById("stat-task").textContent = stats.task;
+    if (stats.task !== undefined) setText("stat-task", stats.phase ? `${stats.task} · ${stats.phase}` : String(stats.task));
+    const pill = document.getElementById("phase-pill");
+    if (pill) { pill.textContent = stats.phase || ""; pill.classList.toggle("hidden", !stats.phase); }
     if (stats.speed_bps !== undefined) {
       const sp = fmtSpeed(stats.speed_bps);
       document.getElementById("status-speed").textContent = sp;
@@ -192,40 +218,56 @@ function setStatus(text, pct = null, stats = null) {
     if (stats.elapsed !== undefined) {
       const totEl = stats.total_elapsed !== undefined ? stats.total_elapsed : stats.elapsed;
       const totEta = stats.total_eta_sec !== undefined ? stats.total_eta_sec : stats.eta_sec;
-      const etaStr = totEta > 0 ? ` / ETA ${fmtDuration(totEta)}` : "";
+      const etaStr = num(totEta) > 0 ? ` / ETA ${fmtDuration(totEta)}` : "";
       document.getElementById("status-elapsed").textContent = `${fmtDuration(totEl)}${etaStr}`;
-      if (stats.step_elapsed !== undefined && stats.step_elapsed > 0) {
-        const sEta = stats.step_eta_sec > 0 ? ` (ETA ${fmtDuration(stats.step_eta_sec)})` : "";
+      if (num(stats.step_elapsed) > 0) {
+        const sEta = num(stats.step_eta_sec) > 0 ? ` (ETA ${fmtDuration(stats.step_eta_sec)})` : "";
         document.getElementById("stat-elapsed").textContent = `Step ${fmtDuration(stats.step_elapsed)}${sEta} · Total ${fmtDuration(totEl)}${etaStr}`;
       } else {
         document.getElementById("stat-elapsed").textContent = `${fmtDuration(totEl)}${etaStr}`;
       }
     }
     if (stats.orig_bytes !== undefined) {
-      document.getElementById("stat-processed").textContent = stats.orig_bytes > 0
-        ? `${fmtBytes(stats.processed_bytes || 0)} / ${fmtBytes(stats.orig_bytes)}`
+      document.getElementById("stat-processed").textContent = num(stats.orig_bytes) > 0
+        ? `${fmtBytes(Math.min(num(stats.processed_bytes), num(stats.orig_bytes)))} / ${fmtBytes(stats.orig_bytes)}`
         : "—";
     }
     if (stats.out_bytes !== undefined) {
-      const rat = stats.ratio_pct ? ` (${stats.ratio_pct}%)` : "";
-      document.getElementById("stat-output").textContent = stats.out_bytes > 0 ? `${fmtBytes(stats.out_bytes)}${rat}` : "—";
+      const rat = num(stats.ratio_pct) > 0 ? ` (${num(stats.ratio_pct).toFixed(1)}%)` : "";
+      document.getElementById("stat-output").textContent = num(stats.out_bytes) > 0 ? `${fmtBytes(stats.out_bytes)}${rat}` : "—";
     }
   }
 }
 
+state.activeSeq = null;
+state.lastSeq = null;
+state.taskFinished = false;
+
 window.__prismEvent = (event, data) => {
+  data = data || {};
+  const seq = data.task_seq !== undefined && Number.isFinite(Number(data.task_seq)) ? Number(data.task_seq) : null;
+  if (event === "task_progress") {
+    if (state.taskFinished) return;
+    if (state.activeSeq !== null && seq !== null && seq !== state.activeSeq) return;
+  }
   if (event === "log") {
     appendLog(data.line || "");
   } else if (event === "task_start") {
+    state.activeSeq = seq;
+    state.lastSeq = seq;
+    state.taskFinished = false;
+    hideDoneBanner();
     appendLog(`Started ${data.task}`);
     setStatus(`Running ${data.task}...`, 5, {
       task: data.task, speed_bps: 0, avg_speed_bps: 0, elapsed: 0, eta_sec: 0,
       orig_bytes: data.orig_bytes || 0, processed_bytes: 0, out_bytes: 0,
     });
   } else if (event === "task_progress") {
-    setStatus(`${data.msg || data.task} (${data.elapsed}s)`, data.pct, data);
+    setStatus(`${data.msg || data.task} (${num(data.elapsed).toFixed(1)}s)`, data.pct, data);
   } else if (event === "task_done") {
-    const msg = data.ok ? `Done (${data.elapsed}s)` : `Failed: ${data.error || "Cancelled"}`;
+    state.activeSeq = null;
+    state.taskFinished = true;
+    const msg = data.ok ? `Done (${num(data.elapsed).toFixed(1)}s)` : `Failed: ${data.error || (data.cancelled ? "Cancelled" : "Unknown error")}`;
     appendLog(`${data.task}: ${msg}`);
     setStatus(msg, null, {
       task: data.ok ? "Idle" : "Failed",
@@ -238,6 +280,7 @@ window.__prismEvent = (event, data) => {
       out_bytes: data.out_bytes || 0,
       ratio_pct: data.ratio_pct || 0,
     });
+    showDoneBanner(data);
     if (data.task === "compress" && data.ok && data.output_archive) {
       loadArchive(data.output_archive);
     } else if ((data.task === "extract" || data.task === "repack") && data.ok && state.mode === "fs") {
@@ -298,7 +341,7 @@ window.__prismEvent = (event, data) => {
   } else if (event === "bench_done") {
     document.getElementById("btn-bench-run").disabled = false;
     loadCustomBenchmarks();
-    if (!data.ok && data.error) alert(data.error);
+    if (!data.ok && data.error) notify(data.error);
   }
 };
 
@@ -309,7 +352,7 @@ function switchView(name) {
   if (name === "benchmarks") { loadBenchmarks(); loadCustomBenchmarks(); }
   if (name === "settings") loadSettings();
   if (name === "compress") renderCompQueue();
-  if (name === "media") renderMediaQueue();
+  if (name === "media" && typeof renderMediaQueue === "function") renderMediaQueue();
   if (name === "optimizer" && !state.optQuickLoaded) loadOptQuickFolders();
 }
 
@@ -320,6 +363,7 @@ function updateNavButtons() {
 
 async function loadFsFolder(path = "", pushHistory = true) {
   state.mode = "fs";
+  setArchiveActionsVisible(false);
   state.fsPath = path;
   state.fsSelected.clear();
   if (pushHistory && state.fsHistory[state.fsHistIdx] !== path) {
@@ -361,7 +405,8 @@ function sortFsItems(items) {
 function renderFsTable() {
   const items = sortFsItems(state.fsItems);
   const tbody = document.getElementById("exp-tbody");
-  tbody.innerHTML = items.map((it) => {
+  setExpCount(items.length);
+  tbody.innerHTML = !items.length ? emptyRow(5, "\u{1F4C2}", "This folder is empty", "Nothing matches here. Drop files anywhere to add them to the Compress queue.", [["btn-comp-add-files", "+ Add Files to Compress"]]) : items.map((it) => {
     const sizeText = it.is_dir && state.fsPath
       ? (it.size >= 0 ? fmtBytes(it.size) : "...")
       : fmtBytes(it.size);
@@ -383,11 +428,11 @@ function renderFsTable() {
     }
     return `
       <tr>
-        <td><input type="checkbox" class="fs-cb" data-path="${it.path}" ${state.fsSelected.has(it.path) ? "checked" : ""} /></td>
-        <td class="row-link" data-dir="${it.is_dir}" data-prism="${it.is_prism}" data-path="${it.path}">
-          ${it.is_dir ? "📁" : (it.is_prism ? "📦" : "📄")} ${it.name}
+        <td><input type="checkbox" class="fs-cb" data-path="${escHtml(it.path)}" ${state.fsSelected.has(it.path) ? "checked" : ""} /></td>
+        <td class="row-link" data-dir="${it.is_dir}" data-prism="${it.is_prism}" data-path="${escHtml(it.path)}">
+          ${it.is_dir ? "📁" : (it.is_prism ? "📦" : "📄")} ${escHtml(it.name)}
         </td>
-        <td class="fs-size-cell" data-path="${it.path}" title="${it.size_source || ""}">${sizeText}</td>
+        <td class="fs-size-cell" data-path="${escHtml(it.path)}" title="${escHtml(it.size_source || "")}">${sizeText}</td>
         <td>${it.is_dir ? "Folder" : (it.is_prism ? "PRISM Archive" : "File")}</td>
         <td><div class="action-cell">${actions}</div></td>
       </tr>
@@ -424,8 +469,11 @@ function renderFsTable() {
       document.getElementById("btn-exp-repack").disabled = !hasRepackArc;
       document.getElementById("btn-exp-compress-sel").disabled = dis;
       document.getElementById("btn-exp-compress-tog").disabled = dis;
+      updateSelBar();
     };
   });
+  bindEmptyCtas(tbody);
+  updateSelBar();
 }
 
 async function refreshFsFolder() {
@@ -489,9 +537,10 @@ async function loadArchive(path) {
   setStatus("Loading archive...", 15);
   const res = await api().open_archive(path);
   setStatus("Ready", null);
-  if (!res.ok) return alert(res.error);
+  if (!res.ok) return notify(res.error);
 
   state.mode = "archive";
+  setArchiveActionsVisible(true);
   state.archive = path;
   state.prefix = "";
   state.selectedEntries.clear();
@@ -515,8 +564,10 @@ async function loadArchive(path) {
   document.getElementById("exp-meta-kv").innerHTML = `
     <div class="kv-row"><span>Original</span><strong>${fmtBytes(m.orig_bytes)}</strong></div>
     <div class="kv-row"><span>Archive</span><strong>${fmtBytes(m.archive_bytes)}</strong></div>
-    <div class="kv-row"><span>Entries</span><strong>${res.total_entries}</strong></div>
-    <div class="kv-row"><span>Algorithm</span><strong>${m.algorithm}</strong></div>
+    <div class="kv-row"><span>Saved Bytes</span><strong>${fmtBytes(Math.max(0, num(m.orig_bytes) - num(m.archive_bytes)))}</strong></div>
+    <div class="kv-row"><span>Compression Ratio</span><strong>${num(m.archive_bytes) > 0 ? (num(m.orig_bytes) / num(m.archive_bytes)).toFixed(2) + "\u00d7" : "\u2014"}</strong></div>
+    <div class="kv-row"><span>Entries</span><strong>${escHtml(res.total_entries)}</strong></div>
+    <div class="kv-row"><span>Algorithm</span><strong>${escHtml(m.algorithm)}</strong></div>
   `;
   await refreshFolder();
 }
@@ -532,7 +583,7 @@ async function refreshFolder() {
   let acc = "";
   for (const p of parts) {
     acc += `${p}/`;
-    html += ` / <span class="crumb" data-prefix="${acc}">${p}</span>`;
+    html += ` / <span class="crumb" data-prefix="${escHtml(acc)}">${escHtml(p)}</span>`;
   }
   bc.innerHTML = html;
   bc.querySelectorAll(".crumb").forEach((el) => {
@@ -540,15 +591,16 @@ async function refreshFolder() {
   });
 
   const tbody = document.getElementById("exp-tbody");
-  tbody.innerHTML = state.arcItems.map((it) => `
+  setExpCount(state.arcItems.length);
+  tbody.innerHTML = !state.arcItems.length ? emptyRow(5, "\u{1F4ED}", "No entries here", "This folder has no entries matching your filter.", []) : state.arcItems.map((it) => `
     <tr>
-      <td><input type="checkbox" class="exp-cb" data-path="${it.path}" ${state.selectedEntries.has(it.path) ? "checked" : ""} /></td>
-      <td class="row-link" data-dir="${it.is_dir}" data-path="${it.path}">${it.is_dir ? "📁" : "📄"} ${it.name}</td>
+      <td><input type="checkbox" class="exp-cb" data-path="${escHtml(it.path)}" ${state.selectedEntries.has(it.path) ? "checked" : ""} /></td>
+      <td class="row-link" data-dir="${it.is_dir}" data-path="${escHtml(it.path)}">${it.is_dir ? "📁" : "📄"} ${escHtml(it.name)}</td>
       <td>${fmtBytes(it.size)}</td>
-      <td>${it.is_dir ? "Folder" : (it.kind || "File")}</td>
+      <td>${escHtml(it.is_dir ? "Folder" : (it.kind || "File"))}</td>
       <td><div class="action-cell">${it.is_dir
-        ? `<button class="btn-secondary btn-sm btn-arc-dir" data-path="${it.path}">Open</button>`
-        : `<button class="btn-secondary btn-sm btn-open-direct" data-path="${it.path}">Open</button>`}</div></td>
+        ? `<button class="btn-secondary btn-sm btn-arc-dir" data-path="${escHtml(it.path)}">Open</button>`
+        : `<button class="btn-secondary btn-sm btn-open-direct" data-path="${escHtml(it.path)}">Open</button>`}</div></td>
     </tr>
   `).join("");
 
@@ -565,8 +617,10 @@ async function refreshFolder() {
       if (cb.checked) state.selectedEntries.add(cb.dataset.path);
       else state.selectedEntries.delete(cb.dataset.path);
       document.getElementById("btn-exp-extract-sel").disabled = state.selectedEntries.size === 0;
+      updateSelBar();
     };
   });
+  updateSelBar();
 }
 
 function askOverwriteModal(conflicts, totalCount) {
@@ -575,7 +629,7 @@ function askOverwriteModal(conflicts, totalCount) {
     const cnt = totalCount || conflicts.length;
     document.getElementById("modal-ow-msg").textContent = `${cnt} existing file(s) would be overwritten. Review below:`;
     document.getElementById("modal-ow-list").innerHTML = conflicts.map((c) =>
-      typeof c === "string" ? `<div>${c}</div>` : `<div>${c.rel} (existing: ${fmtBytes(c.existing_bytes)} &rarr; archive: ${fmtBytes(c.archive_bytes)})</div>`
+      typeof c === "string" ? `<div>${escHtml(c)}</div>` : `<div>${escHtml(c.rel)} (existing: ${fmtBytes(c.existing_bytes)} &rarr; archive: ${fmtBytes(c.archive_bytes)})</div>`
     ).join("");
     modal.classList.remove("hidden");
     const done = (val) => { modal.classList.add("hidden"); resolve(val); };
@@ -672,13 +726,13 @@ async function openRepackModal(archivePath, opts = {}) {
         const msg = `Repack failed: ${(r && r.error) || "Unknown error"}`;
         appendLog(msg);
         setStatus(msg, null);
-        alert(msg);
+        notify(msg);
       }
     } catch (err) {
       const msg = `Repack error: ${err}`;
       appendLog(msg);
       setStatus(msg, null);
-      alert(msg);
+      notify(msg);
     }
   };
   document.getElementById("rp-go").onclick = () => {
@@ -756,7 +810,7 @@ function openExtractModal(archivePath, entries = null) {
 
   const runExtract = async (useSub) => {
     const dest = destEl.value.trim();
-    if (!dest) return alert("Choose a destination folder.");
+    if (!dest) return notify("Choose a destination folder.");
     const restoreImg = !imgRow.classList.contains("hidden") && document.getElementById("ext-restore-img").value === "restore";
     const restoreVid = !vidRow.classList.contains("hidden") && document.getElementById("ext-restore-vid").value === "restore";
     modal.classList.add("hidden");
@@ -782,15 +836,9 @@ async function addPathsToQueue(paths) {
     else needInspect.push(p);
   }
   const inspected = needInspect.length ? await api().inspect_paths(needInspect) : [];
-  const added = [...fromFs, ...inspected];
+  const added = [...fromFs, ...(Array.isArray(inspected) ? inspected : [])];
   state.compQueue.push(...added);
-  const outEl = document.getElementById("comp-out");
-  if (!outEl.value && state.compQueue.length) {
-    const defDir = state.settings.default_output_dir;
-    const baseName = `${state.compQueue[0].name}.prism`;
-    outEl.value = defDir ? `${defDir.replace(/[\\/]+$/, "")}\\${baseName}` : `${state.compQueue[0].path}.prism`;
-  }
-  renderCompQueue();
+  renderCompQueue(); // output auto-naming is handled solely by afterCompQueueRender
   setStatus(`Added ${added.length} item(s) to Compress Queue`, null);
   const unresolved = added.filter((x) => x.is_dir && x.size < 0).map((x) => x.path);
   if (unresolved.length) {
@@ -820,17 +868,18 @@ function renderCompQueue() {
   const totalBytes = state.compQueue.reduce((a, x) => a + (x.size || 0), 0);
   document.getElementById("comp-queue-summary").textContent = `${state.compQueue.length} item(s) · ${fmtBytes(totalBytes)}`;
   const isArcItem = (it) => !it.is_dir && /\.(7z|zip|tar|gz|tgz|xz|rar|prism)$/i.test(it.path);
-  document.getElementById("comp-tbody").innerHTML = state.compQueue.map((it, idx) => `
+  document.getElementById("comp-tbody").innerHTML = !state.compQueue.length ? emptyRow(4, "\u{1F5DC}", "Compress queue is empty", "Drop files or folders anywhere in this window, or add them below.", [["btn-comp-add-files", "+ Add Files"], ["btn-comp-add-folder", "+ Add Folder"]]) : state.compQueue.map((it, idx) => `
     <tr>
-      <td title="${it.path}">${it.name}<br><small style="color:var(--text-muted)">${it.path}</small></td>
+      <td title="${escHtml(it.path)}">${escHtml(it.name)}<br><small style="color:var(--text-muted)">${escHtml(it.path)}</small></td>
       <td>${it.is_dir ? "Folder" : (isArcItem(it) ? "Archive" : "File")}</td>
       <td>${fmtBytes(it.size)}</td>
       <td class="action-cell">
-        ${isArcItem(it) ? `<button class="btn-secondary btn-sm btn-comp-repack" data-path="${it.path}">Recompress</button>` : ""}
+        ${isArcItem(it) ? `<button class="btn-secondary btn-sm btn-comp-repack" data-path="${escHtml(it.path)}">Recompress</button>` : ""}
         <button class="btn-ghost btn-sm btn-comp-rm" data-idx="${idx}">&times; Remove</button>
       </td>
     </tr>
   `).join("");
+  bindEmptyCtas(document.getElementById("comp-tbody"));
   const startBtn = document.getElementById("btn-comp-start");
   if (startBtn) {
     const allArcs = state.compQueue.length > 0 && state.compQueue.every(isArcItem);
@@ -849,7 +898,7 @@ function renderCompQueue() {
 
 function updateOptActionButtons() {
   const dis = state.selectedScan.size === 0;
-  ["btn-opt-reencode", "btn-opt-compress", "btn-opt-compress-together", "btn-opt-vault"].forEach((id) => {
+  ["btn-opt-reencode", "btn-opt-compress", "btn-opt-compress-together", "btn-opt-vault", "btn-opt-run-recommended"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.disabled = dis;
   });
@@ -979,7 +1028,7 @@ async function showOptPreview(c) {
 function renderOptTable() {
   const filtered = getFilteredOptCandidates();
   const tbody = document.getElementById("opt-tbody");
-  tbody.innerHTML = filtered.map((c) => {
+  tbody.innerHTML = !filtered.length ? emptyRow(6, "\u{1F50D}", state.scanCandidates.length ? "No results match this filter" : "No scan results yet", state.scanCandidates.length ? "Try another category tab or clear the filter box." : "Pick folders on the left and scan to find reclaimable space.", state.scanCandidates.length ? [] : [["btn-opt-scan", "Scan Now"]]) : filtered.map((c) => {
     let badge = "";
     if (c.source_kind === "media_folder") {
       const mc = c.media_counts || {};
@@ -1021,6 +1070,7 @@ function renderOptTable() {
     `;
   }).join("");
 
+  bindEmptyCtas(tbody);
   const selAll = document.getElementById("opt-select-all");
   if (selAll) {
     selAll.checked = filtered.length > 0 && filtered.every((c) => state.selectedScan.has(c.path));
@@ -1101,13 +1151,22 @@ function renderScanResults(data) {
   document.getElementById("opt-cnt-folder").textContent = String(cntFolder);
   document.getElementById("opt-cnt-archive").textContent = String(cntArc);
   document.getElementById("opt-cnt-file").textContent = String(cntFile);
+  const cntSafe = (state.scanCandidates || []).filter((it) => it.safety_tier === "safe").length;
+  const cntReview = (state.scanCandidates || []).filter((it) => it.safety_tier === "review").length;
+  const elCntSafe = document.getElementById("opt-cnt-safe");
+  if (elCntSafe) elCntSafe.textContent = String(cntSafe);
+  const elCntRev = document.getElementById("opt-cnt-review");
+  if (elCntRev) elCntRev.textContent = String(cntReview);
+  const btnSafe = document.getElementById("btn-opt-select-safe");
+  if (btnSafe) btnSafe.disabled = cntSafe === 0;
   document.getElementById("btn-opt-select-media").disabled = cntMedia === 0;
 
   renderOptTable();
 }
 
 async function refreshVault() {
-  const items = await api().vault_list();
+  const rawItems = await api().vault_list();
+  const items = Array.isArray(rawItems) ? rawItems : [];
   const orig = items.reduce((a, x) => a + x.orig_bytes, 0);
   const comp = items.reduce((a, x) => a + x.comp_bytes, 0);
   document.getElementById("vault-kpis").innerHTML = `
@@ -1115,24 +1174,33 @@ async function refreshVault() {
     <div class="kpi-card"><small>Original Size</small><strong>${fmtBytes(orig)}</strong></div>
     <div class="kpi-card"><small>Space Saved</small><strong>${fmtBytes(orig - comp)}</strong></div>
   `;
-  document.getElementById("vault-tbody").innerHTML = items.map((it) => `
+  const vq = ((document.getElementById("vault-search") || {}).value || "").trim().toLowerCase();
+  const shown = vq ? items.filter((it) => `${it.name || ""} ${it.original_path || ""}`.toLowerCase().includes(vq)) : items;
+  document.getElementById("vault-tbody").innerHTML = !shown.length ? emptyRow(5, "\u{1F512}", vq ? "No vault items match" : "Your Vault is empty", vq ? "Try a different search term." : "Add files you want kept compressed but openable with one click.", vq ? [] : [["btn-vault-add", "+ Add File to Vault"]]) : shown.map((it) => `
     <tr>
-      <td title="${it.original_path}">${it.name}</td>
+      <td title="${escHtml(it.original_path)}">${escHtml(it.name)}</td>
       <td>${fmtBytes(it.orig_bytes)}</td>
       <td>${fmtBytes(it.comp_bytes)}</td>
       <td>${fmtBytes(it.saved_bytes)}</td>
       <td>
-        <button class="btn-primary btn-sm v-open" data-id="${it.id}">Open</button>
-        <button class="btn-secondary btn-sm v-rest" data-id="${it.id}">Restore</button>
-        <button class="btn-ghost btn-sm v-del" data-id="${it.id}">Remove</button>
+        <button class="btn-primary btn-sm v-open" data-id="${escHtml(it.id)}">Open</button>
+        <button class="btn-secondary btn-sm v-rest" data-id="${escHtml(it.id)}">Restore</button>
+        <button class="btn-ghost btn-sm v-del" data-id="${escHtml(it.id)}">Remove</button>
       </td>
     </tr>
   `).join("");
   document.querySelectorAll(".v-open").forEach((b) => (b.onclick = () => api().vault_open(b.dataset.id, true)));
   document.querySelectorAll(".v-rest").forEach((b) => (b.onclick = async () => {
-    await api().vault_restore(b.dataset.id, true);
-    setStatus("Restored from Vault", null);
+    try {
+      const r = await api().vault_restore(b.dataset.id, true);
+      if (r && r.ok === false) { toast(`Vault restore failed: ${r.error || "unknown error"}`, "error"); return; }
+      setStatus("Restored from Vault", null);
+      toast("Restored from Vault", "success");
+    } catch (err) {
+      toast(`Vault restore failed: ${err && err.message ? err.message : err}`, "error");
+    }
   }));
+  bindEmptyCtas(document.getElementById("vault-tbody"));
   document.querySelectorAll(".v-del").forEach((b) => (b.onclick = async () => {
     await api().vault_remove(b.dataset.id);
     refreshVault();
@@ -1201,16 +1269,17 @@ async function loadBenchmarks() {
 
 async function loadCustomBenchmarks() {
   const items = await api().get_custom_benchmarks();
-  document.getElementById("bench-custom-tbody").innerHTML = (items || []).map((r) => `
+  const _bc = Array.isArray(items) ? items : [];
+  document.getElementById("bench-custom-tbody").innerHTML = !_bc.length ? emptyRow(8, "\u{1F4CA}", "No custom benchmarks yet", "Run a benchmark on a file or folder from Explorer (Benchmark) to compare against LZMA2.", []) : _bc.map((r) => `
     <tr>
-      <td title="${r.path}">${r.target}<br><small style="color:var(--text-muted)">${r.timestamp}</small></td>
-      <td>L${r.level}</td>
+      <td title="${escHtml(r.path)}">${escHtml(r.target)}<br><small style="color:var(--text-muted)">${escHtml(r.timestamp)}</small></td>
+      <td>L${escHtml(r.level)}</td>
       <td>${fmtBytes(r.orig_bytes)}</td>
       <td>${fmtBytes(r.prism_bytes)} (${r.prism_ratio}%)</td>
       <td>${r.lzma2_bytes ? `${fmtBytes(r.lzma2_bytes)} (${r.lzma2_ratio}%)` : "—"}</td>
       <td>${r.lzma2_bytes ? `${r.delta_pct > 0 ? "+" : ""}${r.delta_pct}%` : "—"}</td>
       <td>${fmtSpeedMibs(r.prism_enc_mibs)} / ${fmtSpeedMibs(r.prism_dec_mibs)}</td>
-      <td><button class="btn-ghost btn-sm btn-del-bench" data-id="${r.id}">&times;</button></td>
+      <td><button class="btn-ghost btn-sm btn-del-bench" data-id="${escHtml(r.id)}">&times;</button></td>
     </tr>
   `).join("");
   document.querySelectorAll(".btn-del-bench").forEach((b) => {
@@ -1409,7 +1478,7 @@ window.addEventListener("pywebviewready", async () => {
   document.getElementById("btn-exp-drives").onclick = () => loadFsFolder("");
   const goAddress = async () => {
     const res = await api().fs_resolve_path(document.getElementById("exp-address").value);
-    if (!res.ok) return alert(res.error);
+    if (!res.ok) return notify(res.error);
     if (res.kind === "drives") loadFsFolder("");
     else if (res.kind === "dir") loadFsFolder(res.path);
     else if (res.kind === "prism") loadArchive(res.path);
@@ -1426,10 +1495,10 @@ window.addEventListener("pywebviewready", async () => {
       ? state.archive
       : (state.fsSelected.size === 1 ? Array.from(state.fsSelected)[0] : (state.fsPath || ""));
     const res = await api().fs_open_in_explorer(target);
-    if (!res.ok && res.error) alert(res.error);
+    if (!res.ok && res.error) notify(res.error);
   };
   document.getElementById("btn-exp-new-folder").onclick = () => {
-    if (!state.fsPath || state.mode !== "fs") return alert("Open a local folder first.");
+    if (!state.fsPath || state.mode !== "fs") return notify("Open a local folder first.");
     const modal = document.getElementById("modal-new-folder");
     const inp = document.getElementById("new-folder-name");
     inp.value = "";
@@ -1440,7 +1509,7 @@ window.addEventListener("pywebviewready", async () => {
       if (!name) return;
       modal.classList.add("hidden");
       const res = await api().fs_create_folder(state.fsPath, name);
-      if (!res.ok) return alert(res.error);
+      if (!res.ok) return notify(res.error);
       refreshFsFolder();
     };
     document.getElementById("nf-cancel").onclick = () => modal.classList.add("hidden");
@@ -1559,7 +1628,7 @@ window.addEventListener("pywebviewready", async () => {
       return;
     }
     const out = document.getElementById("comp-out").value.trim();
-    if (!state.compQueue.length || !out) return alert("Select input items and output archive path.");
+    if (!state.compQueue.length || !out) return notify("Select input items and output archive path.");
     const pol = await resolveOverwrite([out], document.getElementById("comp-overwrite").value);
     if (!pol) return;
     const paths = state.compQueue.map((x) => x.path);
@@ -1587,7 +1656,7 @@ window.addEventListener("pywebviewready", async () => {
           const th = Number((document.getElementById("comp-threads") && document.getElementById("comp-threads").value) || (state.settings && state.settings.default_threads) || 0);
           const ptns = !state.settings || state.settings.enable_ptns !== false;
           const res = await api().start_compress(paths, out, lvl, pol, meta, verify, im, vm, th, am, ptns);
-          if (res && !res.ok && res.error) { setStatus("Ready", null); alert(res.error); }
+          if (res && !res.ok && res.error) { setStatus("Ready", null); notify(res.error); }
         };
         const mcNative = document.getElementById("mc-native-img");
         const mcImgSel = document.getElementById("mc-img-mode");
@@ -1625,7 +1694,7 @@ window.addEventListener("pywebviewready", async () => {
     const th = Number((document.getElementById("comp-threads") && document.getElementById("comp-threads").value) || (state.settings && state.settings.default_threads) || 0);
     const ptns = !state.settings || state.settings.enable_ptns !== false;
     const res = await api().start_compress(paths, out, lvl, pol, meta, verify, imgMode, vidMode, th, audMode, ptns);
-    if (res && !res.ok && res.error) { setStatus("Ready", null); alert(res.error); }
+    if (res && !res.ok && res.error) { setStatus("Ready", null); notify(res.error); }
   };
 
   // Storage Optimizer
@@ -1732,6 +1801,26 @@ window.addEventListener("pywebviewready", async () => {
     }
     renderOptTable();
   };
+  const btnSelectSafe = document.getElementById("btn-opt-select-safe");
+  if (btnSelectSafe) {
+    btnSelectSafe.onclick = () => {
+      state.selectedScan.clear();
+      state.scanCandidates.forEach((it) => { if (it.safety_tier === "safe") state.selectedScan.add(it.path); });
+      renderOptTable();
+    };
+  }
+  const btnRunRec = document.getElementById("btn-opt-run-recommended");
+  if (btnRunRec) {
+    btnRunRec.onclick = async () => {
+      const sel = state.scanCandidates.filter((it) => state.selectedScan.has(it.path));
+      if (!sel.length) return;
+      const lvl = parseInt(document.getElementById("opt-comp-level")?.value || "5", 10);
+      const lowStorage = !!document.getElementById("opt-low-storage")?.checked;
+      const imgMode = document.getElementById("opt-img-mode")?.value || "hybrid";
+      const vidMode = document.getElementById("opt-vid-mode")?.value || "visual_lossless";
+      await api().execute_recommended_actions(sel, lvl, !lowStorage, lowStorage, imgMode, vidMode);
+    };
+  }
   document.getElementById("btn-opt-select-media").onclick = () => {
     for (const c of state.scanCandidates) {
       if (c.recommended_action === "reencode") state.selectedScan.add(c.path);
@@ -1845,7 +1934,7 @@ window.addEventListener("pywebviewready", async () => {
       goBtn.onclick = () => {
         const pol = polEl.value;
         const outDir = outDirEl.value.trim();
-        if (actionType === "reencode" && pol === "folder" && !outDir) return alert("Choose an output folder.");
+        if (actionType === "reencode" && pol === "folder" && !outDir) return notify("Choose an output folder.");
         done({ confirmed: true, origPolicy: pol, outDir });
       };
       modal.classList.remove("hidden");
@@ -1885,12 +1974,12 @@ window.addEventListener("pywebviewready", async () => {
     if (donePaths.length > 0) {
       setStatus(`Compressed ${donePaths.length} item(s)`, null);
       if (recFail.length > 0) {
-        alert(`Archive created & verified, but Windows could not move ${recFail.length} original(s) to the Recycle Bin (folder may be open/locked or exceed Recycle Bin size).`);
+        notify(`Archive created & verified, but Windows could not move ${recFail.length} original(s) to the Recycle Bin (folder may be open/locked or exceed Recycle Bin size).`);
       }
     } else {
       const msg = res.summary_error || res.error || "No items were compressed";
       setStatus(`Compression skipped/failed: ${msg}`, null);
-      alert(msg);
+      notify(msg);
     }
   };
   document.getElementById("btn-opt-compress-together").onclick = async () => {
@@ -1946,7 +2035,7 @@ window.addEventListener("pywebviewready", async () => {
   };
   document.getElementById("btn-bench-run").onclick = () => {
     const target = document.getElementById("bench-target").value.trim();
-    if (!target) return alert("Pick a file or folder first.");
+    if (!target) return notify("Pick a file or folder first.");
     document.getElementById("btn-bench-run").disabled = true;
     api().start_custom_benchmark(
       target, Number(document.getElementById("bench-level").value),
@@ -2015,7 +2104,7 @@ window.addEventListener("pywebviewready", async () => {
   if (assocCb) {
     assocCb.onchange = async (e) => {
       const res = await api().set_prism_association(e.target.checked);
-      if (res && !res.ok) alert(res.error || "Failed to update .prism file association");
+      if (res && !res.ok) notify(res.error || "Failed to update .prism file association");
       await loadSettings();
     };
   }
@@ -2037,7 +2126,7 @@ window.addEventListener("pywebviewready", async () => {
     }
     const totalBytes = state.mediaQueue.reduce((a, x) => a + (x.size > 0 ? x.size : 0), 0);
     document.getElementById("media-queue-summary").textContent = `${state.mediaQueue.length} item(s) · ${fmtBytes(totalBytes)}`;
-    document.getElementById("media-tbody").innerHTML = state.mediaQueue.map((it, idx) => `
+    document.getElementById("media-tbody").innerHTML = !state.mediaQueue.length ? emptyRow(4, "\u{1F39E}", "Media queue is empty", "Drop images or videos anywhere in this window, or add them below.", [["btn-media-add-files", "+ Add Files"], ["btn-media-add-folder", "+ Add Folder"]]) : state.mediaQueue.map((it, idx) => `
       <tr>
         <td title="${escHtml(it.path)}">${escHtml(it.name)}<br><small style="color:var(--text-muted)">${escHtml(it.path)}</small></td>
         <td>${it.is_dir ? "Folder" : "File"}</td>
@@ -2045,6 +2134,7 @@ window.addEventListener("pywebviewready", async () => {
         <td><div class="action-cell">${(!it.is_dir && isPreviewableFile(it.path)) ? `<button class="btn-secondary btn-sm btn-media-prev" data-path="${escHtml(it.path)}">Preview</button>` : ""}<button class="btn-ghost btn-sm btn-media-rm" data-idx="${idx}">&times;</button></div></td>
       </tr>
     `).join("");
+    bindEmptyCtas(document.getElementById("media-tbody"));
     document.querySelectorAll(".btn-media-prev").forEach((b) => {
       b.onclick = () => {
         const gallery = state.mediaQueue.filter((x) => !x.is_dir && isPreviewableFile(x.path)).map((x) => x.path);
@@ -2058,13 +2148,14 @@ window.addEventListener("pywebviewready", async () => {
       };
     });
   }
+  window.renderMediaQueue = renderMediaQueue;
 
   async function addPathsToMediaQueue(paths) {
     const existing = new Set(state.mediaQueue.map((x) => x.path));
     const fresh = paths.filter((p) => p && !existing.has(p));
     if (!fresh.length) return;
     const inspected = await api().inspect_paths(fresh);
-    state.mediaQueue.push(...inspected);
+    state.mediaQueue.push(...(Array.isArray(inspected) ? inspected : []));
     const outEl = document.getElementById("media-out-dir");
     if (!outEl.value && state.mediaQueue.length) {
       const op = document.getElementById("media-op-mode").value;
@@ -2077,7 +2168,7 @@ window.addEventListener("pywebviewready", async () => {
       document.getElementById("media-scan-pill").textContent =
         `Detected ${scan.jpg_count} JPG (${fmtBytes(scan.jpg_bytes)}), ${scan.png_count} PNG (${fmtBytes(scan.png_bytes)}), ${scan.video_count} video(s) (${fmtBytes(scan.video_bytes)}).`;
     }
-    const unresolved = inspected.filter((x) => x.is_dir && x.size < 0).map((x) => x.path);
+    const unresolved = (Array.isArray(inspected) ? inspected : []).filter((x) => x.is_dir && x.size < 0).map((x) => x.path);
     if (unresolved.length) {
       state.folderReqId += 1;
       api().fs_folder_sizes(state.folderReqId, unresolved);
@@ -2132,11 +2223,11 @@ window.addEventListener("pywebviewready", async () => {
     document.getElementById("media-copy-non-media-wrap").classList.toggle("hidden", !isFolder);
   };
   document.getElementById("btn-media-start").onclick = async () => {
-    if (!state.mediaQueue.length) return alert("Add files or folders to the Media Re-encode queue first.");
+    if (!state.mediaQueue.length) return notify("Add files or folders to the Media Re-encode queue first.");
     const op = document.getElementById("media-op-mode").value;
     const outMode = document.getElementById("media-out-mode").value;
     const outDir = document.getElementById("media-out-dir").value.trim();
-    if (outMode === "folder" && !outDir) return alert("Choose an output folder.");
+    if (outMode === "folder" && !outDir) return notify("Choose an output folder.");
     if (outMode === "inplace" && !confirm("In-Place mode will replace original files when smaller (or when restoring). Continue?")) return;
     document.getElementById("media-result-box").classList.add("hidden");
     const sources = state.mediaQueue.map((x) => x.path);
@@ -2164,7 +2255,7 @@ window.addEventListener("pywebviewready", async () => {
         natAll ? "native" : (audEl ? audEl.value : "off")
       );
     }
-    if (res && !res.ok && res.error) { setStatus("Ready", null); alert(res.error); }
+    if (res && !res.ok && res.error) { setStatus("Ready", null); notify(res.error); }
   };
 
   // Global Media Preview Lightbox
@@ -2190,4 +2281,378 @@ window.addEventListener("pywebviewready", async () => {
       openMediaLightbox(state.previewGallery[state.previewIdx + 1]);
     }
   });
+});
+
+
+// ======================================================================
+// UX overhaul: completion banner, selection bar, context menu, shortcuts,
+// drag & drop, log filter, smart queue helpers
+// ======================================================================
+function $id(id) { return document.getElementById(id); }
+
+function fmtSavedSummary(d) {
+  const orig = num(d.orig_bytes), out = num(d.out_bytes);
+  const saved = Math.max(0, orig - out);
+  const parts = [];
+  if (orig > 0 && out > 0) parts.push(`Saved ${fmtBytes(saved)} (${num(d.savings_pct).toFixed(1)}%) \u00b7 ${fmtBytes(orig)} \u2192 ${fmtBytes(out)}`);
+  parts.push(`Time ${fmtDuration(d.elapsed)}`);
+  if (num(d.avg_speed_bps) > 0) parts.push(`Avg ${fmtSpeed(d.avg_speed_bps)}`);
+  return parts.join(" \u00b7 ");
+}
+
+function hideDoneBanner() {
+  const b = $id("done-banner");
+  if (b) b.classList.add("hidden");
+}
+
+function showDoneBanner(d) {
+  const b = $id("done-banner");
+  if (!b || !d || d.task === "benchmark" && !d.ok && d.cancelled) return;
+  state.lastDone = d;
+  b.classList.toggle("fail", !d.ok);
+  $id("done-title").textContent = d.ok ? `${d.task} finished` : `${d.task} failed`;
+  $id("done-summary").textContent = d.ok ? fmtSavedSummary(d) : String(d.error || (d.cancelled ? "Cancelled" : "Unknown error")).split("\n").slice(-2).join(" ");
+  const out = d.output_archive || d.output || "";
+  $id("done-open-folder").classList.toggle("hidden", !(out || d.output_dir));
+  $id("done-inspect").classList.toggle("hidden", !(d.ok && out));
+  $id("done-verify").classList.toggle("hidden", !(d.ok && out && /\.prism(\.001)?$/i.test(out)));
+  b.classList.remove("hidden");
+}
+
+function parentDir(p) {
+  const s = String(p || "").replace(/[\\/]+$/, "");
+  const i = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
+  return i > 0 ? s.slice(0, i) : s;
+}
+
+function showToast(msg, level = "info") {
+  const box = document.getElementById("toast-container");
+  if (!box) {
+    if (level === "error" || level === "warn") { try { window.alert(String(msg)); } catch (_) { /* no-op */ } }
+    return;
+  }
+  const el = document.createElement("div");
+  el.className = `toast toast-${level}`;
+  el.textContent = String(msg);
+  const dismiss = () => { try { if (el.remove) el.remove(); } catch (_) { /* gone */ } };
+  el.onclick = dismiss;
+  box.appendChild(el);
+  while (box.children && box.children.length > 5) {
+    const first = box.children[0];
+    if (first && first.remove) first.remove(); else break;
+  }
+  setTimeout(dismiss, level === "error" ? 9000 : (level === "warn" ? 6500 : 3800));
+}
+
+function toast(msg, level = "info") {
+  appendLog(msg);
+  setText("status-text", msg);
+  showToast(msg, level);
+}
+
+// non-blocking replacement for window.alert() validation / error messages
+function notify(msg, level) {
+  const text = String(msg == null ? "" : msg);
+  const lv = level || (/fail|error|could not|cannot|unable/i.test(text) ? "error" : "warn");
+  appendLog(text);
+  showToast(text, lv);
+}
+
+// ---- empty states
+function emptyRow(cols, icon, title, hint, ctas) {
+  const btns = (ctas || []).map(([id, label], i) =>
+    `<button class="${i === 0 ? "btn-primary" : "btn-secondary"} btn-sm empty-cta" data-target="${escHtml(id)}">${escHtml(label)}</button>`).join("");
+  return `<tr class="empty-row"><td colspan="${cols}"><div class="empty-state"><div class="empty-icon">${icon}</div><strong>${escHtml(title)}</strong><span>${escHtml(hint)}</span>${btns ? `<div class="empty-actions">${btns}</div>` : ""}</div></td></tr>`;
+}
+function bindEmptyCtas(root) {
+  if (!root) return;
+  root.querySelectorAll(".empty-cta").forEach((b) => {
+    b.onclick = () => { const o = document.getElementById(b.dataset.target); if (o && !o.disabled) o.click(); };
+  });
+}
+function setExpCount(n) {
+  const el = document.getElementById("exp-count");
+  if (el) el.textContent = `${n} item${n === 1 ? "" : "s"}`;
+}
+function setArchiveActionsVisible(on) {
+  ["btn-exp-verify", "btn-exp-extract-all"].forEach((id) => {
+    const b = document.getElementById(id);
+    if (b) b.classList.toggle("exp-selection-hidden", !on);
+  });
+}
+
+function activeView() {
+  const v = document.querySelector(".view.active");
+  return v ? v.id.replace("view-", "") : "explorer";
+}
+
+// ---- selection bar (Explorer)
+const SEL_ACTIONS = [
+  ["btn-exp-extract-all", "Extract All"], ["btn-exp-extract-sel", "Extract Selected"], ["btn-exp-verify", "Verify SHA-256"],
+  ["btn-exp-compress-tog", "Compress Together"], ["btn-exp-compress-sel", "Compress Selected"],
+  ["btn-exp-extract-fs", "Extract Archive"], ["btn-exp-repack", "Recompress"],
+  ["btn-exp-send-queue", "Add to Queue"], ["btn-exp-send-bench", "Benchmark"],
+];
+
+function selectedPaths() {
+  return state.mode === "fs" ? Array.from(state.fsSelected) : Array.from(state.selectedEntries || []);
+}
+
+function updateSelBar() {
+  const bar = $id("sel-bar");
+  if (!bar) return;
+  const paths = activeView() === "explorer" ? selectedPaths() : [];
+  if (!paths.length) { bar.classList.add("hidden"); return; }
+  let total = 0, known = true;
+  for (const p of paths) {
+    const it = (state.mode === "fs" ? state.fsItems : (state.arcItems || [])).find((x) => x.path === p);
+    if (it && Number.isFinite(Number(it.size))) total += Number(it.size); else known = false;
+  }
+  setText("sel-count", `${paths.length} selected`);
+  setText("sel-size", total > 0 || known ? `\u00b7 ${fmtBytes(total)}${known ? "" : "+"}` : "");
+  const box = $id("sel-actions");
+  const sig = SEL_ACTIONS.map(([id]) => { const b = $id(id); return b && !b.classList.contains("hidden") && !b.disabled ? "1" : "0"; }).join("");
+  if (box.dataset.sig !== sig) {
+    box.dataset.sig = sig;
+    box.innerHTML = "";
+    SEL_ACTIONS.forEach(([id, label], i) => {
+      if (sig[i] !== "1") return;
+      const nb = document.createElement("button");
+      nb.className = id.includes("tog") || id.includes("extract-all") ? "btn-primary btn-sm" : "btn-secondary btn-sm";
+      nb.textContent = label;
+      nb.onclick = () => { const o = $id(id); if (o && !o.disabled) o.click(); };
+      box.appendChild(nb);
+    });
+  }
+  bar.classList.remove("hidden");
+}
+
+function clearSelection() {
+  state.fsSelected && state.fsSelected.clear();
+  state.selectedEntries && state.selectedEntries.clear && state.selectedEntries.clear();
+  document.querySelectorAll("#exp-tbody input[type=checkbox]").forEach((c) => (c.checked = false));
+  document.querySelectorAll("#exp-tbody input[type=checkbox]").forEach((c) => c.dispatchEvent(new Event("change", { bubbles: true })));
+  updateSelBar();
+}
+
+// ---- context menu
+function closeCtxMenu() { const m = $id("ctx-menu"); if (m) m.classList.add("hidden"); }
+
+function openCtxMenu(x, y, items) {
+  const m = $id("ctx-menu");
+  m.innerHTML = "";
+  for (const it of items) {
+    if (it === "-") { m.appendChild(document.createElement("hr")); continue; }
+    const b = document.createElement("button");
+    b.textContent = it.label;
+    b.onclick = () => { closeCtxMenu(); it.run(); };
+    m.appendChild(b);
+  }
+  m.classList.remove("hidden");
+  m.style.left = `${Math.max(4, Math.min(x, window.innerWidth - m.offsetWidth - 6))}px`;
+  m.style.top = `${Math.max(4, Math.min(y, window.innerHeight - m.offsetHeight - 6))}px`;
+}
+
+function wireExplorerContext() {
+  const tb = $id("exp-tbody");
+  if (!tb) return;
+  tb.addEventListener("contextmenu", (e) => {
+    const tr = e.target.closest("tr");
+    const cb = tr && tr.querySelector("input[type=checkbox]");
+    if (!cb) return;
+    e.preventDefault();
+    if (!cb.checked) {
+      clearSelection();
+      cb.checked = true;
+      cb.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    const path = cb.dataset.path;
+    const items = [];
+    SEL_ACTIONS.forEach(([id, label]) => {
+      const b = $id(id);
+      if (b && !b.classList.contains("hidden") && !b.disabled) items.push({ label, run: () => b.click() });
+    });
+    if (state.mode === "fs") {
+      items.push("-");
+      items.push({ label: "Open", run: () => api().fs_open_os(path) });
+      items.push({ label: "Show in Windows Explorer", run: () => api().fs_open_in_explorer(path) });
+    }
+    items.push({ label: "Copy path", run: async () => { try { await api().copy_to_clipboard(path); toast("Path copied"); } catch (_) { /* ignore */ } } });
+    openCtxMenu(e.clientX, e.clientY, items);
+  });
+  document.addEventListener("click", closeCtxMenu);
+  window.addEventListener("blur", closeCtxMenu);
+}
+
+// ---- shortcuts
+function anyModalOpen() { return Array.from(document.querySelectorAll(".modal")).some((m) => !m.classList.contains("hidden")); }
+function closeTopModal() {
+  const open = Array.from(document.querySelectorAll(".modal")).filter((m) => !m.classList.contains("hidden"));
+  if (!open.length) return false;
+  const m = open[open.length - 1];
+  const cancel = m.querySelector('[id*="cancel"], [id*="close"]');
+  if (cancel) cancel.click(); else m.classList.add("hidden");
+  return true;
+}
+
+function wireShortcuts() {
+  const views = ["explorer", "compress", "media", "optimizer", "vault", "benchmarks", "settings"];
+  $id("btn-shortcuts-close").onclick = () => $id("modal-shortcuts").classList.add("hidden");
+  document.addEventListener("keydown", (e) => {
+    const t = e.target;
+    const typing = t && (t.tagName === "INPUT" && !["checkbox", "button", "range"].includes(t.type) || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+    if (e.key === "Escape") {
+      if ($id("ctx-menu") && !$id("ctx-menu").classList.contains("hidden")) { closeCtxMenu(); return; }
+      if (closeTopModal()) return;
+      if (typing && t.blur) t.blur();
+      clearSelection();
+      return;
+    }
+    if (anyModalOpen()) return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && /^[1-7]$/.test(e.key)) { e.preventDefault(); switchView(views[Number(e.key) - 1]); return; }
+    if (ctrl && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      const map = { explorer: "exp-search", vault: "vault-search", optimizer: "opt-filter-search" };
+      const el = $id(map[activeView()] || "exp-search");
+      if (el) { if (activeView() !== "explorer" && !map[activeView()]) switchView("explorer"); el.focus(); el.select && el.select(); }
+      return;
+    }
+    if (e.key === "F5") {
+      e.preventDefault();
+      if (activeView() === "explorer") $id("btn-exp-refresh").click();
+      else if (activeView() === "vault") refreshVault();
+      return;
+    }
+    if (typing) return;
+    if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); $id("btn-exp-hist-back").click(); return; }
+    if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); $id("btn-exp-hist-fwd").click(); return; }
+    if (e.key === "Backspace" && activeView() === "explorer") { e.preventDefault(); $id("btn-exp-up").click(); return; }
+    if (ctrl && e.key.toLowerCase() === "a") {
+      const sa = { explorer: "exp-select-all", optimizer: "opt-select-all" }[activeView()];
+      const el = sa && $id(sa);
+      if (el) { e.preventDefault(); el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); }
+      return;
+    }
+    if (e.key === "?" ) { e.preventDefault(); $id("modal-shortcuts").classList.remove("hidden"); }
+  });
+}
+
+// ---- log tools
+function wireLogTools() {
+  const f = $id("log-errors-only");
+  if (f) f.onchange = () => $id("status-log").classList.toggle("errors-only", f.checked);
+}
+const _appendLogBase = appendLog;
+appendLog = function (line) {
+  _appendLogBase(line);
+  const el = $id("status-log");
+  if (el && el.lastChild && /error|fail|cancel|corrupt|warn|mismatch/i.test(String(line))) el.lastChild.classList.add("err");
+};
+
+// ---- drag & drop (native paths arrive as `os_drop` from the Rust host)
+async function handleOsDrop(paths) {
+  paths = (paths || []).filter(Boolean);
+  if (!paths.length) return;
+  const v = activeView();
+  try {
+    if (v === "compress") { await addPathsToQueue(paths); toast(`Added ${paths.length} item(s) to Compress queue`); }
+    else if (v === "media") { await addPathsToMediaQueue(paths); toast(`Added ${paths.length} item(s) to Media queue`); }
+    else if (v === "vault") { await api().vault_add(paths, 5, false); refreshVault(); toast(`Added ${paths.length} item(s) to Vault`); }
+    else if (v === "explorer") {
+      if (paths.length === 1 && /\.prism(\.001)?$/i.test(paths[0])) await loadArchive(paths[0]);
+      else if (paths.length === 1) { const r = await api().fs_list(paths[0], ""); if (r && r.ok) await loadFsFolder(paths[0]); else await loadFsFolder(parentDir(paths[0])); }
+      else { await addPathsToQueue(paths); switchView("compress"); toast(`Added ${paths.length} item(s) to Compress queue`); }
+    } else toast("Drop files onto Explorer, Compress, Media or Vault");
+  } catch (err) { toast(`Drop failed: ${err && err.message ? err.message : err}`); }
+}
+const _prismEventBase = window.__prismEvent;
+function setDropOverlay(on) {
+  const o = document.getElementById("drop-overlay");
+  if (o) o.classList.toggle("hidden", !on);
+}
+window.__prismEvent = (event, data) => {
+  if (event === "os_drag_enter") return setDropOverlay(true);
+  if (event === "os_drag_leave") return setDropOverlay(false);
+  if (event === "os_drop") { setDropOverlay(false); return handleOsDrop((data || {}).paths); }
+  return _prismEventBase(event, data);
+};
+
+// ---- compress queue helpers: total size, smart output, free space
+let _outAuto = "";
+async function afterCompQueueRender() {
+  const q = state.compQueue || [];
+  const sum = $id("comp-queue-summary");
+  const total = q.reduce((a, x) => a + num(x.size), 0);
+  if (sum) sum.textContent = `${q.length} item${q.length === 1 ? "" : "s"}${total > 0 ? ` \u00b7 ${fmtBytes(total)}` : ""}`;
+  const out = $id("comp-out");
+  if (!out || !q.length) return;
+  if (!String(out.value || "").trim() || out.value === _outAuto) {
+    const first = q[0].path.replace(/[\\/]+$/, "");
+    const base = q.length === 1 ? first.replace(/\.[^.\\/]+$/, (m) => (/\.(prism|zip|7z|tar|gz)$/i.test(m) ? "" : "")) : parentDir(first) + "\\archive";
+    let cand = (q.length === 1 ? (first.replace(/\.[A-Za-z0-9]{1,5}$/, "") || first) : base) + ".prism";
+    const defDir = state.settings && state.settings.default_output_dir;
+    if (defDir) cand = `${String(defDir).replace(/[\\/]+$/, "")}\\${cand.split(/[\\/]/).pop()}`;
+    out.value = cand;
+    _outAuto = cand;
+  }
+  try {
+    const d = await api().get_disk_status(out.value || q[0].path);
+    let w = $id("comp-space-warn");
+    if (!w) { w = document.createElement("div"); w.id = "comp-space-warn"; w.className = "subtitle"; out.parentElement.appendChild(w); }
+    const free = num(d && d.free_bytes, -1);
+    if (free >= 0 && total > 0) {
+      const tight = free < total;
+      w.className = tight ? "subtitle space-warn" : "subtitle";
+      w.textContent = tight ? `\u26a0 Only ${fmtBytes(free)} free on target drive; input is ${fmtBytes(total)}.` : `Free on target drive: ${fmtBytes(free)}`;
+    }
+  } catch (_) { /* disk info optional */ }
+}
+const _renderCompQueueBase = renderCompQueue;
+renderCompQueue = function () { _renderCompQueueBase(); afterCompQueueRender(); };
+
+document.addEventListener("DOMContentLoaded", () => {
+  wireExplorerContext();
+  wireShortcuts();
+  wireLogTools();
+  document.addEventListener("change", updateSelBar);
+  document.addEventListener("click", () => setTimeout(updateSelBar, 0));
+  if (typeof MutationObserver === "function") {
+    const mo = new MutationObserver(() => updateSelBar());
+    SEL_ACTIONS.forEach(([id]) => { const b = $id(id); if (b) mo.observe(b, { attributes: true, attributeFilter: ["disabled", "class"] }); });
+  }
+  $id("sel-clear").onclick = clearSelection;
+  $id("done-close").onclick = hideDoneBanner;
+  $id("done-open-folder").onclick = () => {
+    const d = state.lastDone || {};
+    const p = d.output_dir || d.output_archive || d.output;
+    if (p) api().fs_open_in_explorer(p);
+  };
+  $id("done-inspect").onclick = () => {
+    const d = state.lastDone || {};
+    const p = d.output_archive || d.output;
+    if (!p) return;
+    switchView("explorer");
+    loadArchive(p);
+  };
+  $id("done-verify").onclick = () => {
+    const d = state.lastDone || {};
+    const p = d.output_archive || d.output;
+    if (p) api().start_verify(p);
+  };
+  // header clutter: selection-dependent buttons live in the contextual bar
+  ["btn-exp-send-queue", "btn-exp-send-bench", "btn-exp-extract-fs", "btn-exp-repack", "btn-exp-compress-sel",
+    "btn-exp-compress-tog", "btn-exp-verify", "btn-exp-extract-sel", "btn-exp-extract-all"].forEach((id) => {
+    const b = $id(id);
+    if (b) {
+      const keep = state.mode === "archive" && (id === "btn-exp-verify" || id === "btn-exp-extract-all");
+      if (!keep) b.classList.add("exp-selection-hidden");
+      if (!b.title) b.title = "Select one or more items first";
+    }
+  });
+  // archive inspector quick actions + shortcuts button + vault search
+  const iex = $id("btn-exp-insp-extract"); if (iex) iex.onclick = () => { if (state.archive) openExtractModal(state.archive, null); };
+  const ive = $id("btn-exp-insp-verify"); if (ive) ive.onclick = () => { if (state.archive) api().start_verify(state.archive); };
+  const sho = $id("btn-shortcuts-open"); if (sho) sho.onclick = () => $id("modal-shortcuts").classList.remove("hidden");
+  const vs = $id("vault-search"); if (vs) vs.oninput = () => refreshVault();
 });

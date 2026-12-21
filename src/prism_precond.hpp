@@ -259,10 +259,165 @@ inline uint64_t hash_bytes(const uint8_t* p, size_t len) {
     return h ^ (h >> 31);
 }
 
+inline ByteVec sourcemap_unescape_encode(const uint8_t* data, size_t len, bool& applied) {
+    applied = false;
+    ByteVec out;
+    if (!data || len < 65536) return out;
+    const char* key = "\"sourcesContent\":[";
+    const size_t klen = 18;
+    size_t pos = 0;
+    size_t transformed_bytes = 0;
+    while (pos + klen < len) {
+        const uint8_t* found = std::search(data + pos, data + len,
+            reinterpret_cast<const uint8_t*>(key), reinterpret_cast<const uint8_t*>(key) + klen);
+        if (found == data + len) break;
+        size_t foff = static_cast<size_t>(found - data) + klen;
+        if (!applied) {
+            out.reserve(len);
+            applied = true;
+        }
+        out.insert(out.end(), data + pos, data + foff);
+        size_t i = foff;
+        // Process JSON array of strings until ']'
+        while (i < len) {
+            if (data[i] == ']') {
+                out.push_back(']');
+                ++i;
+                break;
+            }
+            if (data[i] != '"') {
+                out.push_back(data[i++]);
+                continue;
+            }
+            out.push_back('"');
+            ++i;
+            size_t str_start = i;
+            while (i < len) {
+                uint8_t c = data[i];
+                if (c == '"') {
+                    out.push_back(0x01);
+                    out.push_back(0x02); // end-of-string marker
+                    ++i;
+                    break;
+                } else if (c == '\\' && i + 1 < len) {
+                    uint8_t n = data[i + 1];
+                    if (n == 'n') { out.push_back('\n'); i += 2; continue; }
+                    if (n == 't') { out.push_back('\t'); i += 2; continue; }
+                    if (n == '"') { out.push_back('"'); i += 2; continue; }
+                    if (n == '\\') { out.push_back('\\'); i += 2; continue; }
+                    out.push_back(0x01);
+                    out.push_back('\\');
+                    ++i;
+                } else if (c == 0x01 || c == '\n' || c == '\t' || c == '\\') {
+                    out.push_back(0x01);
+                    out.push_back(c);
+                    ++i;
+                } else {
+                    out.push_back(c);
+                    ++i;
+                }
+            }
+            transformed_bytes += (i - str_start);
+        }
+        pos = i;
+    }
+    if (!applied || transformed_bytes < 65536) {
+        applied = false;
+        ByteVec().swap(out);
+        return out;
+    }
+    if (pos < len) out.insert(out.end(), data + pos, data + len);
+    return out;
+}
+
+inline bool sourcemap_unescape_decode(const uint8_t* data, size_t len, size_t expected_orig, ByteVec& out) {
+    if (!data) return false;
+    out.clear();
+    out.reserve(expected_orig);
+    const char* key = "\"sourcesContent\":[";
+    const size_t klen = 18;
+    size_t pos = 0;
+    while (pos < len) {
+        const uint8_t* found = (len - pos >= klen)
+            ? std::search(data + pos, data + len,
+                reinterpret_cast<const uint8_t*>(key), reinterpret_cast<const uint8_t*>(key) + klen)
+            : (data + len);
+        if (found == data + len) {
+            out.insert(out.end(), data + pos, data + len);
+            break;
+        }
+        size_t foff = static_cast<size_t>(found - data) + klen;
+        out.insert(out.end(), data + pos, data + foff);
+        size_t i = foff;
+        while (i < len) {
+            if (data[i] == ']') {
+                out.push_back(']');
+                ++i;
+                break;
+            }
+            if (data[i] != '"') {
+                out.push_back(data[i++]);
+                continue;
+            }
+            out.push_back('"');
+            ++i;
+            while (i < len) {
+                uint8_t c = data[i];
+                if (c == 0x01) {
+                    if (i + 1 >= len) return false;
+                    uint8_t n = data[i + 1];
+                    if (n == 0x02) {
+                        out.push_back('"');
+                        i += 2;
+                        break;
+                    }
+                    out.push_back(n);
+                    i += 2;
+                } else if (c == '\n') {
+                    out.push_back('\\'); out.push_back('n'); ++i;
+                } else if (c == '\t') {
+                    out.push_back('\\'); out.push_back('t'); ++i;
+                } else if (c == '"') {
+                    out.push_back('\\'); out.push_back('"'); ++i;
+                } else if (c == '\\') {
+                    out.push_back('\\'); out.push_back('\\'); ++i;
+                } else {
+                    out.push_back(c);
+                    ++i;
+                }
+            }
+        }
+        pos = i;
+    }
+    return out.size() == expected_orig;
+}
+
+inline bool fast_is_incompressible_4k(const uint8_t* p, size_t len) {
+    if (!p || len < 65536) return false;
+    uint32_t hist[256] = {};
+    const size_t n = 4096;
+    const size_t step = (len - n) / 4;
+    for (size_t s = 0; s < 4; ++s) {
+        const uint8_t* q = p + s * step;
+        for (size_t i = 0; i < 1024; ++i) hist[q[i]]++;
+    }
+    int uniq = 0;
+    double ent = 0.0;
+    const double inv_n = 1.0 / 4096.0;
+    for (int i = 0; i < 256; ++i) {
+        if (hist[i] > 0) {
+            uniq++;
+            double pr = hist[i] * inv_n;
+            ent -= pr * std::log2(pr);
+        }
+    }
+    return (uniq >= 250 && ent > 7.92);
+}
+
 inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
     CdcResult res;
     res.orig_size = len;
-    if (!data || len < 2048) {
+    if (!data || len < 2048 || fast_is_incompressible_4k(data, len)) {
         res.applied = false;
         return res;
     }
@@ -1448,7 +1603,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
     std::vector<Candidate> candidates;
     size_t pos = 0;
     constexpr size_t MAX_TOTAL_INFLATED_NORM = 256ULL * 1024 * 1024;
-    const size_t MAX_TOTAL_INFLATED = all_levels ? (512ULL * 1024 * 1024) : MAX_TOTAL_INFLATED_NORM;
+    const size_t MAX_TOTAL_INFLATED = all_levels ? (768ULL * 1024 * 1024) : MAX_TOTAL_INFLATED_NORM;
     size_t total_inflated_bytes = 0;
 #ifdef __AVX2__
     const __m256i vP = _mm256_set1_epi8('P');
@@ -1480,7 +1635,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
             size_t data_off = pos + 30 + fnlen + exlen;
 
             if (method == 8 && (flags & 8) == 0 && csize >= 16 && usize > csize &&
-                usize <= 16 * 1024 * 1024 && data_off + csize <= len) {
+                usize <= (all_levels ? (64ULL * 1024 * 1024) : (16ULL * 1024 * 1024)) && data_off + csize <= len) {
                 if (total_inflated_bytes + usize > MAX_TOTAL_INFLATED) break;
                 total_inflated_bytes += usize;
                 candidates.push_back(Candidate{data_off, csize, usize, crc, {}, false, {}});
@@ -1689,7 +1844,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                 else if (flevel == 3) lvl_order = kLevelsF3;
             }
             static constexpr int kStrats[3] = {Z_DEFAULT_STRATEGY, Z_FILTERED, Z_RLE};
-            int n_levels = all_levels ? 6 : 5;
+            int n_levels = (cand.usize > 4ULL * 1024 * 1024) ? 2 : (all_levels ? 6 : 5);
             int n_strats = cand.is_zlib ? 3 : 1;
             int wbits = cand.is_zlib ? 15 : -15;
             ByteVec expected_idat;
@@ -1764,7 +1919,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                     }
                 }
             }
-            if (!verified[i].valid && !cand.is_zlib && cand.idat_chunk_lens.empty() && cand.usize <= 8ULL * 1024 * 1024) {
+            if (!verified[i].valid && !cand.is_zlib && cand.idat_chunk_lens.empty() && cand.usize <= (all_levels ? (128ULL * 1024 * 1024) : (8ULL * 1024 * 1024))) {
                 std::vector<unsigned char> comp_in(data + cand.data_off, data + cand.data_off + cand.csize);
                 std::vector<unsigned char> unpacked, recon_meta;
                 if (preflate_decode(unpacked, recon_meta, comp_in) &&
@@ -1781,7 +1936,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                         verified[i].valid = true;
                     }
                 }
-            } else if (!verified[i].valid && cand.is_zlib && cand.idat_chunk_lens.empty() && cand.csize > 6 && cand.usize <= 8ULL * 1024 * 1024) {
+            } else if (!verified[i].valid && cand.is_zlib && cand.idat_chunk_lens.empty() && cand.csize > 6 && cand.usize <= (all_levels ? (64ULL * 1024 * 1024) : (8ULL * 1024 * 1024))) {
                 std::vector<unsigned char> comp_in(data + cand.data_off + 2, data + cand.data_off + cand.csize - 4);
                 std::vector<unsigned char> unpacked, recon_meta;
                 if (preflate_decode(unpacked, recon_meta, comp_in) &&

@@ -135,6 +135,89 @@ def _suite_a_cli_edge_cases(td: str) -> dict:
     return results
 
 
+def _suite_e_telemetry_and_corruption(td: str) -> dict:
+    """Verify [PROGRESS] stdout contract, corrupted archive rejection, and deep paths."""
+    results = {}
+    import re
+
+    # 1. [PROGRESS] stdout contract
+    t0 = time.perf_counter()
+    src = os.path.join(td, "telemetry_src.bin")
+    arc = os.path.join(td, "telemetry_src.prism")
+    with open(src, "wb") as f:
+        f.write((b"PRISM_TELEMETRY_CONTRACT_LINE_0123456789\n") * 8000)
+    rc, out, enc_ms = _run_prism_affined(["c", "-5", "--threads", "1", "-y", src, arc])
+    assert rc == 0, f"telemetry compress failed: {out}"
+    prog_lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("[PROGRESS]")]
+    assert len(prog_lines) >= 1, f"Expected [PROGRESS] lines in stdout, got:\n{out}"
+    last_pct = -1
+    for ln in prog_lines:
+        m = re.match(r"^\[PROGRESS\]\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)$", ln)
+        assert m is not None, f"Invalid 5-field [PROGRESS] format: {ln!r}"
+        pct, _phase, done, total, comp = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+        assert 0 <= pct <= 100, f"pct out of range: {pct}"
+        assert pct >= last_pct, f"Non-monotonic pct: {last_pct} -> {pct}"
+        if _phase == "Done":
+            assert total > 0 or done >= 0, f"Invalid Done line {ln!r}"
+        assert done >= 0 and comp >= 0, f"Negative byte count in {ln!r}"
+        last_pct = pct
+    results["telemetry_progress_contract"] = {
+        "ok": True,
+        "orig_bytes": os.path.getsize(src),
+        "comp_bytes": os.path.getsize(arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 2. Corrupted archive error handling
+    t0 = time.perf_counter()
+    bad_arc = os.path.join(td, "corrupted.prism")
+    with open(arc, "rb") as f:
+        raw = bytearray(f.read())
+    if len(raw) > 32:
+        for i in range(16, min(len(raw), 48)):
+            raw[i] ^= 0xFF
+    with open(bad_arc, "wb") as f:
+        f.write(raw)
+    rc_t, out_t, _ = _run_prism_affined(["t", bad_arc])
+    assert rc_t != 0, f"Expected non-zero exit code for corrupted archive test, got 0:\n{out_t}"
+    bad_out_dir = os.path.join(td, "corrupted_out")
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", bad_arc, bad_out_dir])
+    assert rc_x != 0, f"Expected non-zero exit code for corrupted archive extract, got 0:\n{out_x}"
+    results["edge_corrupted_archive"] = {
+        "ok": True,
+        "orig_bytes": len(raw),
+        "comp_bytes": len(raw),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 3. Deep-path edge case
+    t0 = time.perf_counter()
+    deep_root = os.path.join(td, "deep_src")
+    nested = os.path.join(deep_root, "a", "b", "c", "d", "e", "f", "g", "h")
+    os.makedirs(nested, exist_ok=True)
+    deep_file = os.path.join(nested, "deep_payload.txt")
+    payload = b"Deep path roundtrip verification payload.\n" * 200
+    with open(deep_file, "wb") as f:
+        f.write(payload)
+    deep_arc = os.path.join(td, "deep.prism")
+    deep_out = os.path.join(td, "deep_out")
+    rc_c, out_c, _ = _run_prism_affined(["c", "-5", "--threads", "1", "-y", deep_root, deep_arc])
+    assert rc_c == 0, f"deep path compress failed: {out_c}"
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", deep_arc, deep_out])
+    assert rc_x == 0, f"deep path extract failed: {out_x}"
+    extracted = os.path.join(deep_out, "a", "b", "c", "d", "e", "f", "g", "h", "deep_payload.txt")
+    assert os.path.isfile(extracted), f"Missing extracted deep file: {extracted}"
+    assert _sha256_file(deep_file) == _sha256_file(extracted), "Deep path SHA-256 mismatch"
+    results["edge_deep_path"] = {
+        "ok": True,
+        "orig_bytes": len(payload),
+        "comp_bytes": os.path.getsize(deep_arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    return results
+
+
 def _build_codec_corpus(sc: str) -> list[tuple[str, str]]:
     os.makedirs(sc, exist_ok=True)
     rng = random.Random(12345)
@@ -221,6 +304,89 @@ def _suite_b_single_core_parallel(td: str, workers: int) -> dict:
     return results
 
 
+def _suite_e_telemetry_and_corruption(td: str) -> dict:
+    """Verify [PROGRESS] stdout contract, corrupted archive rejection, and deep paths."""
+    results = {}
+    import re
+
+    # 1. [PROGRESS] stdout contract
+    t0 = time.perf_counter()
+    src = os.path.join(td, "telemetry_src.bin")
+    arc = os.path.join(td, "telemetry_src.prism")
+    with open(src, "wb") as f:
+        f.write((b"PRISM_TELEMETRY_CONTRACT_LINE_0123456789\n") * 8000)
+    rc, out, enc_ms = _run_prism_affined(["c", "-5", "--threads", "1", "-y", src, arc])
+    assert rc == 0, f"telemetry compress failed: {out}"
+    prog_lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("[PROGRESS]")]
+    assert len(prog_lines) >= 1, f"Expected [PROGRESS] lines in stdout, got:\n{out}"
+    last_pct = -1
+    for ln in prog_lines:
+        m = re.match(r"^\[PROGRESS\]\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)$", ln)
+        assert m is not None, f"Invalid 5-field [PROGRESS] format: {ln!r}"
+        pct, _phase, done, total, comp = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+        assert 0 <= pct <= 100, f"pct out of range: {pct}"
+        assert pct >= last_pct, f"Non-monotonic pct: {last_pct} -> {pct}"
+        if _phase == "Done":
+            assert total > 0 or done >= 0, f"Invalid Done line {ln!r}"
+        assert done >= 0 and comp >= 0, f"Negative byte count in {ln!r}"
+        last_pct = pct
+    results["telemetry_progress_contract"] = {
+        "ok": True,
+        "orig_bytes": os.path.getsize(src),
+        "comp_bytes": os.path.getsize(arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 2. Corrupted archive error handling
+    t0 = time.perf_counter()
+    bad_arc = os.path.join(td, "corrupted.prism")
+    with open(arc, "rb") as f:
+        raw = bytearray(f.read())
+    if len(raw) > 32:
+        for i in range(16, min(len(raw), 48)):
+            raw[i] ^= 0xFF
+    with open(bad_arc, "wb") as f:
+        f.write(raw)
+    rc_t, out_t, _ = _run_prism_affined(["t", bad_arc])
+    assert rc_t != 0, f"Expected non-zero exit code for corrupted archive test, got 0:\n{out_t}"
+    bad_out_dir = os.path.join(td, "corrupted_out")
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", bad_arc, bad_out_dir])
+    assert rc_x != 0, f"Expected non-zero exit code for corrupted archive extract, got 0:\n{out_x}"
+    results["edge_corrupted_archive"] = {
+        "ok": True,
+        "orig_bytes": len(raw),
+        "comp_bytes": len(raw),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 3. Deep-path edge case
+    t0 = time.perf_counter()
+    deep_root = os.path.join(td, "deep_src")
+    nested = os.path.join(deep_root, "a", "b", "c", "d", "e", "f", "g", "h")
+    os.makedirs(nested, exist_ok=True)
+    deep_file = os.path.join(nested, "deep_payload.txt")
+    payload = b"Deep path roundtrip verification payload.\n" * 200
+    with open(deep_file, "wb") as f:
+        f.write(payload)
+    deep_arc = os.path.join(td, "deep.prism")
+    deep_out = os.path.join(td, "deep_out")
+    rc_c, out_c, _ = _run_prism_affined(["c", "-5", "--threads", "1", "-y", deep_root, deep_arc])
+    assert rc_c == 0, f"deep path compress failed: {out_c}"
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", deep_arc, deep_out])
+    assert rc_x == 0, f"deep path extract failed: {out_x}"
+    extracted = os.path.join(deep_out, "a", "b", "c", "d", "e", "f", "g", "h", "deep_payload.txt")
+    assert os.path.isfile(extracted), f"Missing extracted deep file: {extracted}"
+    assert _sha256_file(deep_file) == _sha256_file(extracted), "Deep path SHA-256 mismatch"
+    results["edge_deep_path"] = {
+        "ok": True,
+        "orig_bytes": len(payload),
+        "comp_bytes": os.path.getsize(deep_arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    return results
+
+
 def _suite_c_media_throughput(td: str) -> dict:
     sm = os.path.join(td, "suite_c")
     img_dir = os.path.join(sm, "imgs")
@@ -287,6 +453,89 @@ def _suite_c_media_throughput(td: str) -> dict:
     return results
 
 
+def _suite_e_telemetry_and_corruption(td: str) -> dict:
+    """Verify [PROGRESS] stdout contract, corrupted archive rejection, and deep paths."""
+    results = {}
+    import re
+
+    # 1. [PROGRESS] stdout contract
+    t0 = time.perf_counter()
+    src = os.path.join(td, "telemetry_src.bin")
+    arc = os.path.join(td, "telemetry_src.prism")
+    with open(src, "wb") as f:
+        f.write((b"PRISM_TELEMETRY_CONTRACT_LINE_0123456789\n") * 8000)
+    rc, out, enc_ms = _run_prism_affined(["c", "-5", "--threads", "1", "-y", src, arc])
+    assert rc == 0, f"telemetry compress failed: {out}"
+    prog_lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("[PROGRESS]")]
+    assert len(prog_lines) >= 1, f"Expected [PROGRESS] lines in stdout, got:\n{out}"
+    last_pct = -1
+    for ln in prog_lines:
+        m = re.match(r"^\[PROGRESS\]\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)$", ln)
+        assert m is not None, f"Invalid 5-field [PROGRESS] format: {ln!r}"
+        pct, _phase, done, total, comp = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+        assert 0 <= pct <= 100, f"pct out of range: {pct}"
+        assert pct >= last_pct, f"Non-monotonic pct: {last_pct} -> {pct}"
+        if _phase == "Done":
+            assert total > 0 or done >= 0, f"Invalid Done line {ln!r}"
+        assert done >= 0 and comp >= 0, f"Negative byte count in {ln!r}"
+        last_pct = pct
+    results["telemetry_progress_contract"] = {
+        "ok": True,
+        "orig_bytes": os.path.getsize(src),
+        "comp_bytes": os.path.getsize(arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 2. Corrupted archive error handling
+    t0 = time.perf_counter()
+    bad_arc = os.path.join(td, "corrupted.prism")
+    with open(arc, "rb") as f:
+        raw = bytearray(f.read())
+    if len(raw) > 32:
+        for i in range(16, min(len(raw), 48)):
+            raw[i] ^= 0xFF
+    with open(bad_arc, "wb") as f:
+        f.write(raw)
+    rc_t, out_t, _ = _run_prism_affined(["t", bad_arc])
+    assert rc_t != 0, f"Expected non-zero exit code for corrupted archive test, got 0:\n{out_t}"
+    bad_out_dir = os.path.join(td, "corrupted_out")
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", bad_arc, bad_out_dir])
+    assert rc_x != 0, f"Expected non-zero exit code for corrupted archive extract, got 0:\n{out_x}"
+    results["edge_corrupted_archive"] = {
+        "ok": True,
+        "orig_bytes": len(raw),
+        "comp_bytes": len(raw),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 3. Deep-path edge case
+    t0 = time.perf_counter()
+    deep_root = os.path.join(td, "deep_src")
+    nested = os.path.join(deep_root, "a", "b", "c", "d", "e", "f", "g", "h")
+    os.makedirs(nested, exist_ok=True)
+    deep_file = os.path.join(nested, "deep_payload.txt")
+    payload = b"Deep path roundtrip verification payload.\n" * 200
+    with open(deep_file, "wb") as f:
+        f.write(payload)
+    deep_arc = os.path.join(td, "deep.prism")
+    deep_out = os.path.join(td, "deep_out")
+    rc_c, out_c, _ = _run_prism_affined(["c", "-5", "--threads", "1", "-y", deep_root, deep_arc])
+    assert rc_c == 0, f"deep path compress failed: {out_c}"
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", deep_arc, deep_out])
+    assert rc_x == 0, f"deep path extract failed: {out_x}"
+    extracted = os.path.join(deep_out, "a", "b", "c", "d", "e", "f", "g", "h", "deep_payload.txt")
+    assert os.path.isfile(extracted), f"Missing extracted deep file: {extracted}"
+    assert _sha256_file(deep_file) == _sha256_file(extracted), "Deep path SHA-256 mismatch"
+    results["edge_deep_path"] = {
+        "ok": True,
+        "orig_bytes": len(payload),
+        "comp_bytes": os.path.getsize(deep_arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    return results
+
+
 def _suite_d_integration() -> dict:
     results = {}
 
@@ -327,6 +576,89 @@ def _suite_d_integration() -> dict:
     return results
 
 
+def _suite_e_telemetry_and_corruption(td: str) -> dict:
+    """Verify [PROGRESS] stdout contract, corrupted archive rejection, and deep paths."""
+    results = {}
+    import re
+
+    # 1. [PROGRESS] stdout contract
+    t0 = time.perf_counter()
+    src = os.path.join(td, "telemetry_src.bin")
+    arc = os.path.join(td, "telemetry_src.prism")
+    with open(src, "wb") as f:
+        f.write((b"PRISM_TELEMETRY_CONTRACT_LINE_0123456789\n") * 8000)
+    rc, out, enc_ms = _run_prism_affined(["c", "-5", "--threads", "1", "-y", src, arc])
+    assert rc == 0, f"telemetry compress failed: {out}"
+    prog_lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("[PROGRESS]")]
+    assert len(prog_lines) >= 1, f"Expected [PROGRESS] lines in stdout, got:\n{out}"
+    last_pct = -1
+    for ln in prog_lines:
+        m = re.match(r"^\[PROGRESS\]\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)$", ln)
+        assert m is not None, f"Invalid 5-field [PROGRESS] format: {ln!r}"
+        pct, _phase, done, total, comp = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+        assert 0 <= pct <= 100, f"pct out of range: {pct}"
+        assert pct >= last_pct, f"Non-monotonic pct: {last_pct} -> {pct}"
+        if _phase == "Done":
+            assert total > 0 or done >= 0, f"Invalid Done line {ln!r}"
+        assert done >= 0 and comp >= 0, f"Negative byte count in {ln!r}"
+        last_pct = pct
+    results["telemetry_progress_contract"] = {
+        "ok": True,
+        "orig_bytes": os.path.getsize(src),
+        "comp_bytes": os.path.getsize(arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 2. Corrupted archive error handling
+    t0 = time.perf_counter()
+    bad_arc = os.path.join(td, "corrupted.prism")
+    with open(arc, "rb") as f:
+        raw = bytearray(f.read())
+    if len(raw) > 32:
+        for i in range(16, min(len(raw), 48)):
+            raw[i] ^= 0xFF
+    with open(bad_arc, "wb") as f:
+        f.write(raw)
+    rc_t, out_t, _ = _run_prism_affined(["t", bad_arc])
+    assert rc_t != 0, f"Expected non-zero exit code for corrupted archive test, got 0:\n{out_t}"
+    bad_out_dir = os.path.join(td, "corrupted_out")
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", bad_arc, bad_out_dir])
+    assert rc_x != 0, f"Expected non-zero exit code for corrupted archive extract, got 0:\n{out_x}"
+    results["edge_corrupted_archive"] = {
+        "ok": True,
+        "orig_bytes": len(raw),
+        "comp_bytes": len(raw),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 3. Deep-path edge case
+    t0 = time.perf_counter()
+    deep_root = os.path.join(td, "deep_src")
+    nested = os.path.join(deep_root, "a", "b", "c", "d", "e", "f", "g", "h")
+    os.makedirs(nested, exist_ok=True)
+    deep_file = os.path.join(nested, "deep_payload.txt")
+    payload = b"Deep path roundtrip verification payload.\n" * 200
+    with open(deep_file, "wb") as f:
+        f.write(payload)
+    deep_arc = os.path.join(td, "deep.prism")
+    deep_out = os.path.join(td, "deep_out")
+    rc_c, out_c, _ = _run_prism_affined(["c", "-5", "--threads", "1", "-y", deep_root, deep_arc])
+    assert rc_c == 0, f"deep path compress failed: {out_c}"
+    rc_x, out_x, _ = _run_prism_affined(["x", "-y", deep_arc, deep_out])
+    assert rc_x == 0, f"deep path extract failed: {out_x}"
+    extracted = os.path.join(deep_out, "a", "b", "c", "d", "e", "f", "g", "h", "deep_payload.txt")
+    assert os.path.isfile(extracted), f"Missing extracted deep file: {extracted}"
+    assert _sha256_file(deep_file) == _sha256_file(extracted), "Deep path SHA-256 mismatch"
+    results["edge_deep_path"] = {
+        "ok": True,
+        "orig_bytes": len(payload),
+        "comp_bytes": os.path.getsize(deep_arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--save-baseline", action="store_true")
@@ -343,6 +675,7 @@ def main():
         all_res.update(_suite_b_single_core_parallel(td, args.workers))
         all_res.update(_suite_c_media_throughput(td))
         all_res.update(_suite_d_integration())
+        all_res.update(_suite_e_telemetry_and_corruption(td))
     finally:
         shutil.rmtree(td, ignore_errors=True)
 

@@ -96,6 +96,7 @@ fn dispatch_api(
         "start_cold_scan" => scanner::start_cold_scan(emit.clone(), args),
         "compress_cold_items" => scanner::compress_cold_items(emit.clone(), args),
         "compress_cold_together" => scanner::compress_cold_together(emit.clone(), args),
+        "execute_recommended_actions" => scanner::execute_recommended_actions(task_state.clone(), emit.clone(), args),
 
         "vault_list" => vault::vault_list(),
         "vault_add" => vault::vault_add(args),
@@ -179,7 +180,8 @@ fn main() {
 
     let task_state = Arc::new(Mutex::new(TaskState::default()));
     let emit_proxy = proxy.clone();
-    let emit: EventEmitter = Arc::new(move |ev: &str, data: Value| {
+    let emit: EventEmitter = Arc::new(move |ev: &str, mut data: Value| {
+        prism_cli::stamp_task_seq(ev, &mut data);
         let ev_json = serde_json::to_string(ev).unwrap_or_else(|_| "\"\"".to_string());
         let data_json = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
         let js = format!("if(window.__prismEvent)window.__prismEvent({},{});", ev_json, data_json);
@@ -188,10 +190,28 @@ fn main() {
 
     let ipc_task_state = task_state.clone();
     let ipc_emit = emit.clone();
+    let drop_emit = emit.clone();
     let ipc_proxy = proxy.clone();
 
     let webview = WebViewBuilder::new()
         .with_initialization_script(INIT_BRIDGE_JS)
+        .with_drag_drop_handler(move |ev| {
+            match ev {
+                wry::DragDropEvent::Enter { paths, .. } => {
+                    let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                    drop_emit("os_drag_enter", json!({ "paths": list }));
+                }
+                wry::DragDropEvent::Leave => {
+                    drop_emit("os_drag_leave", json!({}));
+                }
+                wry::DragDropEvent::Drop { paths, .. } => {
+                    let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                    drop_emit("os_drop", json!({ "paths": list }));
+                }
+                _ => {}
+            }
+            true
+        })
         .with_custom_protocol("prism".into(), |_id, request| {
             let path = request.uri().path();
             let (body, mime): (&[u8], &str) = match path {
@@ -284,7 +304,7 @@ mod tests {
             "fs_list","fs_resolve_path","fs_create_folder","fs_open_in_explorer","fs_open_os","fs_folder_sizes",
             "get_quick_folders","inspect_paths","list_folder","check_conflicts","check_extract_conflicts",
             "pick_files","pick_folder","pick_save_archive","get_disk_status","start_cold_scan",
-            "compress_cold_items","compress_cold_together","vault_list","vault_add","vault_open",
+            "compress_cold_items","compress_cold_together","execute_recommended_actions","vault_list","vault_add","vault_open",
             "vault_restore","vault_remove","scan_media_in_sources","inspect_archive_media","get_media_preview",
             "start_media_reencode","start_media_restore","reencode_optimizer_items","install_native_media_tool",
             "uninstall_native_media_tool","inspect_repack_archive","start_repack_archive","get_settings",
@@ -292,7 +312,7 @@ mod tests {
             "unregister_shell","set_prism_association","get_benchmark_data","get_custom_benchmarks",
             "start_custom_benchmark","delete_custom_benchmark","clear_custom_benchmarks",
         ];
-        assert_eq!(methods.len(), 52);
+        assert_eq!(methods.len(), 53);
         for m in methods {
             assert!(src.contains(&format!("\"{}\" =>", m)), "method {} not wired", m);
         }

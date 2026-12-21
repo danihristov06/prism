@@ -530,7 +530,7 @@ pub fn start_custom_benchmark(emit: EventEmitter, args: Vec<Value>) -> Value {
             emit("bench_done", json!({ "ok": false, "error": msg }));
             emit(
                 "task_done",
-                json!({ "task": "benchmark", "ok": false, "elapsed": t0.elapsed().as_secs_f64(), "error": msg }),
+                json!({ "task": "benchmark", "ok": false, "cancelled": false, "pct": 0, "elapsed": t0.elapsed().as_secs_f64(), "orig_bytes": 0, "out_bytes": 0, "ratio_pct": 0, "savings_pct": 0, "avg_speed_bps": 0, "error": msg }),
             );
         };
         let Some(prism_exe) = find_prism_exe() else {
@@ -603,7 +603,7 @@ pub fn start_custom_benchmark(emit: EventEmitter, args: Vec<Value>) -> Value {
             "task_done",
             json!({
                 "task": "benchmark", "ok": true, "elapsed": r2(t0.elapsed().as_secs_f64()),
-                "orig_bytes": orig_bytes, "out_bytes": prism_bytes, "ratio_pct": ratio,
+                "orig_bytes": orig_bytes, "out_bytes": prism_bytes, "ratio_pct": ratio, "savings_pct": (100.0 - ratio).clamp(0.0, 100.0), "pct": 100, "cancelled": false,
                 "avg_speed_bps": mib / enc * 1048576.0, "error": ""
             }),
         );

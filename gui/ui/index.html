@@ -58,6 +58,7 @@
 
       <div class="sidebar-footer">
         <button id="btn-theme-quick" class="btn-ghost btn-sm" title="Toggle Dark/Light Theme">Toggle Theme</button>
+        <button id="btn-shortcuts-open" class="btn-ghost btn-sm" title="Keyboard shortcuts (?)"><kbd>?</kbd> Shortcuts</button>
       </div>
     </aside>
 
@@ -108,7 +109,8 @@
 
             <div class="explorer-toolbar">
               <div class="breadcrumbs" id="exp-breadcrumbs"></div>
-              <input type="text" id="exp-search" class="input" placeholder="Filter current folder..." />
+              <span class="count-pill" id="exp-count">0 items</span>
+              <input type="text" id="exp-search" class="input" placeholder="Filter current folder... (Ctrl+F)" />
             </div>
 
             <div class="table-wrap">
@@ -140,6 +142,10 @@
               </div>
             </div>
             <div class="kv-list" id="exp-meta-kv"></div>
+            <div class="inspector-actions">
+              <button class="btn-primary btn-sm" id="btn-exp-insp-extract">Extract All</button>
+              <button class="btn-secondary btn-sm" id="btn-exp-insp-verify">Verify SHA-256</button>
+            </div>
           </aside>
         </div>
       </section>
@@ -182,9 +188,9 @@
           <div class="card">
             <h3>Compression Settings</h3>
             <div class="preset-cards">
-              <button class="preset-card" data-level="1"><strong>Fast</strong><span>Max speed</span></button>
-              <button class="preset-card active" data-level="5"><strong>Normal</strong><span>Balanced</span></button>
-              <button class="preset-card" data-level="9"><strong>Ultra</strong><span>Smallest size</span></button>
+              <button class="preset-card" data-level="1"><strong>Fast</strong><span>Max speed, larger output</span></button>
+              <button class="preset-card active" data-level="5"><strong>Normal</strong><span>Balanced speed &amp; size</span></button>
+              <button class="preset-card" data-level="9"><strong>Ultra</strong><span>Smallest size, slowest</span></button>
             </div>
             <label class="field-label">Level: <span id="comp-level-val">5</span></label>
             <input type="range" id="comp-level" min="1" max="9" value="5" class="slider" />
@@ -397,6 +403,8 @@
             <div class="filter-bar">
               <div class="filter-pills" id="opt-filter-pills">
                 <button class="filter-pill active" data-opt-filter="all">All (<span id="opt-cnt-all">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="safe">Safe (<span id="opt-cnt-safe">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="review">Needs Review (<span id="opt-cnt-review">0</span>)</button>
                 <button class="filter-pill" data-opt-filter="media">Media (<span id="opt-cnt-media">0</span>)</button>
                 <button class="filter-pill" data-opt-filter="folder">Folders (<span id="opt-cnt-folder">0</span>)</button>
                 <button class="filter-pill" data-opt-filter="archive">Archives (<span id="opt-cnt-archive">0</span>)</button>
@@ -411,6 +419,7 @@
                   <option value="age">Sort: Age</option>
                   <option value="name">Sort: Name</option>
                 </select>
+                <button class="btn-primary btn-sm" id="btn-opt-select-safe" disabled title="Select only 100% safe recommendations (excludes games, apps, and review items)">Select All Safe</button>
                 <button class="btn-secondary btn-sm" id="btn-opt-select-media" disabled>Select Media</button>
               </div>
             </div>
@@ -451,7 +460,8 @@
                 </select>
               </div>
               <div class="input-row" style="flex-wrap:wrap">
-                <button class="btn-primary btn-sm" id="btn-opt-reencode" disabled title="Shrink images/videos in-place or to a folder while keeping them directly playable/viewable">Re-encode Media</button>
+                <button class="btn-primary btn-sm" id="btn-opt-run-recommended" disabled title="Execute selected recommendations with SHA-256 verification before Recycle Bin">Run Recommended Actions</button>
+                <button class="btn-secondary btn-sm" id="btn-opt-reencode" disabled title="Shrink images/videos in-place or to a folder while keeping them directly playable/viewable">Re-encode Media</button>
                 <button class="btn-secondary btn-sm" id="btn-opt-compress" disabled title="Pack each selected item into its own .prism archive, verify SHA-256, and optionally free the original">Compress</button>
                 <button class="btn-secondary btn-sm" id="btn-opt-compress-together" disabled title="Pack all selected items into one solid .prism bundle for maximum savings">Compress Together</button>
                 <button class="btn-secondary btn-sm" id="btn-opt-vault" disabled title="Move selected items into the Direct-Use Vault (compressed, 1-click open)">Vault</button>
@@ -484,6 +494,7 @@
         </header>
 
         <div class="kpi-row" id="vault-kpis"></div>
+        <div class="toolbar-row"><input type="text" id="vault-search" class="input" placeholder="Search vault... (Ctrl+F)" style="max-width:280px" /></div>
 
         <div class="card card-fill">
           <div class="table-wrap">
@@ -758,21 +769,34 @@
         <div class="drawer-log-head">
           <span>Activity Log</span>
           <div class="input-row">
-            <button class="btn-ghost btn-sm" id="btn-log-copy">Copy</button>
-            <button class="btn-ghost btn-sm" id="btn-log-clear">Clear</button>
+            <label class="log-filter"><input type="checkbox" id="log-errors-only" /> Errors only</label>
+            <button class="btn-ghost btn-sm" id="btn-log-copy">Copy Log</button>
+            <button class="btn-ghost btn-sm" id="btn-log-clear">Clear Log</button>
           </div>
         </div>
         <div id="status-log" class="status-log"></div>
       </section>
 
+      <!-- Completion Banner -->
+      <div id="done-banner" class="done-banner hidden" role="status">
+        <div class="done-main"><strong id="done-title"></strong><span id="done-summary" class="subtitle"></span></div>
+        <div class="done-actions">
+          <button class="btn-secondary btn-sm" id="done-open-folder">Open Output Folder</button>
+          <button class="btn-secondary btn-sm" id="done-inspect">Inspect in Explorer</button>
+          <button class="btn-secondary btn-sm" id="done-verify">Verify Archive</button>
+          <button class="btn-ghost btn-sm" id="done-close" title="Dismiss">&times;</button>
+        </div>
+      </div>
+
       <!-- Persistent Status Bar -->
       <footer class="status-bar">
         <div class="status-left">
           <button class="btn-ghost btn-sm" id="btn-toggle-drawer">&#9650; Stats</button>
+          <span class="phase-pill hidden" id="phase-pill"></span>
           <span id="status-text">Ready</span>
         </div>
         <div class="status-right">
-          <span class="speed-pill" id="status-speed">0.00 MB/s</span>
+          <span class="speed-pill hidden" id="status-speed">0.00 MB/s</span>
           <span class="subtitle" id="status-elapsed"></span>
           <div class="progress-track hidden" id="progress-track">
             <div class="progress-fill" id="progress-fill"></div>
@@ -1030,6 +1054,30 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <div id="sel-bar" class="sel-bar hidden">
+  <span class="sel-count" id="sel-count"></span><span class="subtitle" id="sel-size"></span>
+  <div class="sel-actions" id="sel-actions"></div>
+  <button class="btn-ghost btn-sm" id="sel-clear" title="Clear selection (Esc)">Clear</button>
+</div>
+<div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
+<div id="modal-shortcuts" class="modal hidden">
+  <div class="modal-card">
+    <h3>Keyboard shortcuts</h3>
+    <table class="kbd-table">
+      <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Focus filter</td></tr>
+      <tr><td><kbd>F5</kbd></td><td>Refresh folder</td></tr>
+      <tr><td><kbd>Alt</kbd>+<kbd>&larr;</kbd>/<kbd>&rarr;</kbd></td><td>History back / forward</td></tr>
+      <tr><td><kbd>Backspace</kbd></td><td>Up one folder</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select all rows</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>..<kbd>7</kbd></td><td>Switch view</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Close dialogs / menus / clear selection</td></tr>
+      <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>
+    </table>
+    <div class="modal-actions"><button class="btn-primary" id="btn-shortcuts-close">Close</button></div>
+  </div>
+</div>
+<div id="toast-container" class="toast-container" aria-live="polite"></div>
+<div id="drop-overlay" class="drop-overlay hidden"><div class="drop-overlay-card"><strong>Drop to add</strong><span>Files and folders go to the current view</span></div></div>
+<script src="app.js"></script>
 </body>
 </html>
