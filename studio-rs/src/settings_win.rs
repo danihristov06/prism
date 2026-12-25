@@ -132,6 +132,7 @@ fn build_settings(mut s: Map<String, Value>) -> Value {
     let logical = logical_threads();
     let dt = clamp_threads(s.get("default_threads").unwrap_or(&Value::Null), logical);
     s.insert("default_threads".into(), json!(dt));
+    s.insert("app_version".into(), json!(env!("CARGO_PKG_VERSION")));
     s.insert(
         "cpu_info".into(),
         json!({ "physical_cores": physical_cores(logical), "logical_threads": logical }),
@@ -163,7 +164,7 @@ pub fn save_settings(args: Vec<Value>) -> Value {
         for (k, v) in upd {
             if matches!(
                 k.as_str(),
-                "cpu_info" | "cpu_threads" | "prism_associated" | "shell_registered"
+                "app_version" | "cpu_info" | "cpu_threads" | "prism_associated" | "shell_registered"
                     | "everything_status" | "media_capabilities"
             ) {
                 continue;
@@ -450,6 +451,99 @@ pub fn unregister_shell() -> Value {
 
 // ---------------------------------------------------------------- benchmarks
 
+fn bench_cancel_flag() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
+    static FLAG: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> = std::sync::OnceLock::new();
+    FLAG.get_or_init(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+}
+
+fn bench_child_pid() -> &'static std::sync::Mutex<Option<u32>> {
+    static PID: std::sync::OnceLock<std::sync::Mutex<Option<u32>>> = std::sync::OnceLock::new();
+    PID.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn cancel_benchmark() {
+    bench_cancel_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(pid) = *bench_child_pid().lock().unwrap() {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .output();
+    }
+}
+
+fn embedded_v206_reference_data() -> Vec<Value> {
+    let mk = |name: &str, orig: u64, size: u64, enc_s: f64, dec_s: f64| -> Value {
+        let ratio = (size as f64 / orig as f64 * 10000.0).round() / 100.0;
+        let orig_mib = (orig as f64 / 1048576.0 * 100.0).round() / 100.0;
+        let enc_mibs = ((orig as f64 / 1048576.0) / enc_s.max(0.01) * 100.0).round() / 100.0;
+        let dec_mibs = ((orig as f64 / 1048576.0) / dec_s.max(0.01) * 100.0).round() / 100.0;
+        json!({
+            "target": name,
+            "is_directory": true,
+            "orig_bytes": orig,
+            "orig_mib": orig_mib,
+            "prism": { "size": size, "ratio_pct": ratio, "enc_seconds": enc_s, "enc_mib_s": enc_mibs, "dec_seconds": dec_s, "dec_mib_s": dec_mibs, "peak_ram_bytes": 0 },
+            "lzma2": { "size": size, "ratio_pct": ratio, "enc_seconds": enc_s, "enc_mib_s": enc_mibs, "dec_seconds": dec_s, "dec_mib_s": dec_mibs, "peak_ram_bytes": 0 }
+        })
+    };
+    vec![
+        mk("CodePack (L5)", 69_998_641, 1_840_524, 1.29, 0.35),
+        mk("Spendy (L5)", 594_625_297, 63_813_158, 11.58, 2.33),
+        mk("GuessTheChar (L5)", 490_450_496, 90_240_395, 26.04, 5.82),
+        mk("PeerMesh (L5)", 1_221_706_288, 190_105_747, 40.26, 8.27),
+        mk("SteamWorldHeist (L5)", 200_280_247, 177_952_298, 9.10, 1.46),
+        mk("GeometryDash (L5)", 336_130_896, 273_109_780, 14.11, 1.70),
+        mk("Awaria (L5)", 477_538_524, 131_505_847, 19.94, 1.15),
+    ]
+}
+
+fn build_quick_bench_corpus(dir: &std::path::Path) -> Result<u64, String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut total = 0u64;
+    // 1. Repetitive JSON records (~3 MiB)
+    let mut json_buf = String::with_capacity(3 * 1024 * 1024);
+    json_buf.push('[');
+    for i in 0..24000 {
+        if i > 0 { json_buf.push(','); }
+        json_buf.push_str(&format!(
+            "{{\"id\":{},\"name\":\"item_{:05}\",\"cat\":\"alpha\",\"val\":{},\"active\":{},\"desc\":\"benchmark sample payload entry\"}}",
+            i, i, (i * 37) % 1000, if i % 2 == 0 { "true" } else { "false" }
+        ));
+    }
+    json_buf.push(']');
+    let jp = dir.join("records.json");
+    std::fs::write(&jp, json_buf.as_bytes()).map_err(|e| e.to_string())?;
+    total += json_buf.len() as u64;
+    // 2. Application log (~3 MiB)
+    let mut log_buf = String::with_capacity(3 * 1024 * 1024);
+    for i in 0..42000 {
+        log_buf.push_str(&format!(
+            "2026-12-25T12:{:02}:{:02}Z INFO [worker-{}] Processed task={} latency={}ms status=OK\n",
+            (i / 60) % 60, i % 60, i % 8, i, (i * 13) % 250
+        ));
+    }
+    let lp = dir.join("service.log");
+    std::fs::write(&lp, log_buf.as_bytes()).map_err(|e| e.to_string())?;
+    total += log_buf.len() as u64;
+    // 3. Structured binary table (~2 MiB)
+    let mut bin_buf = vec![0u8; 2 * 1024 * 1024];
+    let mut x: u32 = 0x1234_5678;
+    for chunk in bin_buf.chunks_exact_mut(16) {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        let id = x % 4096;
+        chunk[0..4].copy_from_slice(&id.to_le_bytes());
+        chunk[4..8].copy_from_slice(&(id.wrapping_mul(7)).to_le_bytes());
+        chunk[8..12].copy_from_slice(&[0x42, 0x10, 0x00, 0x00]);
+        chunk[12..16].copy_from_slice(&((x >> 8) % 256).to_le_bytes());
+    }
+    let bp = dir.join("table.bin");
+    std::fs::write(&bp, &bin_buf).map_err(|e| e.to_string())?;
+    total += bin_buf.len() as u64;
+    Ok(total)
+}
+
 pub fn get_benchmark_data() -> Value {
     let mut candidates: Vec<PathBuf> = vec![app_root().join("prism_benchmark_results.json")];
     if let Ok(cwd) = std::env::current_dir() {
@@ -459,7 +553,7 @@ pub fn get_benchmark_data() -> Value {
         }
     }
     let Some(file) = candidates.into_iter().find(|p| p.exists()) else {
-        return json!({ "ok": false, "data": [] });
+        return json!({ "ok": true, "source": "embedded_v206", "data": embedded_v206_reference_data() });
     };
     let raw: Vec<Value> = match std::fs::read_to_string(&file)
         .ok()
@@ -515,96 +609,196 @@ pub fn get_custom_benchmarks() -> Value {
     Value::Array(load_custom())
 }
 
-/// args: [target_path, level, compare_lzma2, verify_sha256, enable_ptns]
+/// args: [target_path, level, compare_presets, verify_sha256, enable_ptns]
+/// level == 0 (or compare_presets == true) runs L1, L5, and L9 sequentially.
+/// target_path == "__builtin_quick__" generates a temporary ~8 MiB mixed corpus.
 pub fn start_custom_benchmark(emit: EventEmitter, args: Vec<Value>) -> Value {
-    let target = args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let raw_target = args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
     let level = args.get(1).and_then(|v| v.as_i64()).unwrap_or(5);
+    let compare_presets = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false) || level == 0;
     let verify = args.get(3).and_then(|v| v.as_bool()).unwrap_or(true);
-    if target.is_empty() || !std::path::Path::new(&target).exists() {
+    let is_quick = raw_target == "__builtin_quick__";
+    if !is_quick && (raw_target.is_empty() || !std::path::Path::new(&raw_target).exists()) {
         return json!({ "ok": false, "error": "Target not found" });
     }
+    bench_cancel_flag().store(false, std::sync::atomic::Ordering::SeqCst);
+    let threads = clamp_threads(
+        load_settings().get("default_threads").unwrap_or(&Value::Null),
+        logical_threads(),
+    );
+
     std::thread::spawn(move || {
         let t0 = Instant::now();
+        let levels: Vec<i64> = if compare_presets { vec![1, 5, 9] } else { vec![level.clamp(1, 9)] };
         emit("task_start", json!({ "task": "benchmark", "orig_bytes": 0, "level": level }));
         let fail = |msg: &str| {
+            *bench_child_pid().lock().unwrap() = None;
             emit("bench_done", json!({ "ok": false, "error": msg }));
             emit(
                 "task_done",
-                json!({ "task": "benchmark", "ok": false, "cancelled": false, "pct": 0, "elapsed": t0.elapsed().as_secs_f64(), "orig_bytes": 0, "out_bytes": 0, "ratio_pct": 0, "savings_pct": 0, "avg_speed_bps": 0, "error": msg }),
+                json!({ "task": "benchmark", "ok": false, "cancelled": bench_cancel_flag().load(std::sync::atomic::Ordering::SeqCst), "pct": 0, "elapsed": t0.elapsed().as_secs_f64(), "orig_bytes": 0, "out_bytes": 0, "ratio_pct": 0, "savings_pct": 0, "avg_speed_bps": 0, "error": msg }),
             );
         };
         let Some(prism_exe) = find_prism_exe() else {
             return fail("prism.exe not found");
         };
-        let orig_bytes: u64 = walkdir::WalkDir::new(&target)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .filter_map(|e| e.metadata().ok())
-            .map(|m| m.len())
-            .sum();
-        let out_prism = std::env::temp_dir().join(format!("prism_bench_{}.prism", std::process::id()));
-        let t_enc = Instant::now();
-        let mut cmd = new_command_no_window(&prism_exe);
-        cmd.args(["c", &target, out_prism.to_string_lossy().as_ref()]);
-        if level <= 3 {
-            cmd.arg("--fast");
-        } else if level >= 9 {
-            cmd.arg("--ultra");
+
+        let quick_dir = if is_quick {
+            Some(std::env::temp_dir().join(format!("prism_quick_bench_{}", std::process::id())))
+        } else {
+            None
+        };
+        let (target_path, target_label, orig_bytes) = if let Some(ref qd) = quick_dir {
+            emit("task_progress", json!({ "task": "benchmark", "phase": "Preparing", "msg": "Generating ~8 MiB mixed benchmark corpus...", "pct": 5 }));
+            match build_quick_bench_corpus(qd) {
+                Ok(sz) => (qd.to_string_lossy().to_string(), "Quick Test (8 MB Mixed)".to_string(), sz),
+                Err(e) => return fail(&format!("Failed to create quick benchmark corpus: {}", e)),
+            }
+        } else {
+            let sz: u64 = walkdir::WalkDir::new(&raw_target)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            let lbl = std::path::Path::new(&raw_target)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| raw_target.clone());
+            (raw_target.clone(), lbl, sz)
+        };
+        if orig_bytes == 0 {
+            if let Some(ref qd) = quick_dir { let _ = std::fs::remove_dir_all(qd); }
+            return fail("Target contains no readable data (0 bytes)");
         }
-        let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-        let enc = t_enc.elapsed().as_secs_f64().max(0.001);
-        let prism_bytes = std::fs::metadata(&out_prism).map(|m| m.len()).unwrap_or(0);
-        if !ok || orig_bytes == 0 {
-            let _ = std::fs::remove_file(&out_prism);
-            return fail("Compression failed");
-        }
-        let t_dec = Instant::now();
-        let mut verified = false;
-        let dec_ok = new_command_no_window(&prism_exe)
-            .args(["t", out_prism.to_string_lossy().as_ref()])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        let dec = t_dec.elapsed().as_secs_f64().max(0.001);
-        if verify {
-            verified = dec_ok;
-        }
-        let _ = std::fs::remove_file(&out_prism);
-        let mib = orig_bytes as f64 / 1048576.0;
-        let r2 = |x: f64| (x * 100.0).round() / 100.0;
-        let ratio = r2(prism_bytes as f64 / orig_bytes as f64 * 100.0);
-        let ts = std::time::SystemTime::now()
+
+        let ts_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let rec = json!({
-            "id": format!("{:010x}", (ts ^ (std::process::id() as u64) << 20) & 0xff_ffff_ffff),
-            "timestamp": format_ts(ts),
-            "target": std::path::Path::new(&target).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| target.clone()),
-            "path": target,
-            "level": level,
-            "orig_bytes": orig_bytes,
-            "prism_bytes": prism_bytes,
-            "prism_ratio": ratio,
-            "prism_enc_mibs": r2(mib / enc),
-            "prism_dec_mibs": r2(mib / dec),
-            "lzma2_bytes": 0,
-            "lzma2_ratio": 0.0,
-            "lzma2_enc_mibs": 0.0,
-            "delta_pct": 0.0,
-            "verified": verified,
-        });
+        let run_group_id = format!("rg_{:08x}", (ts_now ^ (std::process::id() as u64)) & 0xffff_ffff);
+        let mut records: Vec<Value> = Vec::new();
+        let total_stages = (levels.len() * 2) as f64;
+        let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        let mib = orig_bytes as f64 / 1048576.0;
+
+        for (idx, lvl) in levels.iter().enumerate() {
+            if bench_cancel_flag().load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(ref qd) = quick_dir { let _ = std::fs::remove_dir_all(qd); }
+                return fail("Benchmark cancelled");
+            }
+            let pct_enc = ((idx * 2) as f64 / total_stages * 90.0 + 5.0).round() as u64;
+            emit("task_progress", json!({
+                "task": "benchmark",
+                "phase": format!("Compressing L{}", lvl),
+                "msg": format!("Benchmarking {} at L{} ({} threads)...", target_label, lvl, threads),
+                "pct": pct_enc
+            }));
+            let out_prism = std::env::temp_dir().join(format!("prism_bench_{}_L{}.prism", std::process::id(), lvl));
+            let t_enc = Instant::now();
+            let mut cmd = new_command_no_window(&prism_exe);
+            cmd.args([
+                "c", &target_path, out_prism.to_string_lossy().as_ref(),
+                "--level", &lvl.to_string(),
+                "--threads", &threads.to_string(),
+            ]);
+            let child_res = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+            let ok = match child_res {
+                Ok(mut ch) => {
+                    *bench_child_pid().lock().unwrap() = Some(ch.id());
+                    let st = ch.wait().map(|s| s.success()).unwrap_or(false);
+                    *bench_child_pid().lock().unwrap() = None;
+                    st
+                }
+                Err(_) => false,
+            };
+            let enc = t_enc.elapsed().as_secs_f64().max(0.001);
+            if bench_cancel_flag().load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = std::fs::remove_file(&out_prism);
+                if let Some(ref qd) = quick_dir { let _ = std::fs::remove_dir_all(qd); }
+                return fail("Benchmark cancelled");
+            }
+            let prism_bytes = std::fs::metadata(&out_prism).map(|m| m.len()).unwrap_or(0);
+            if !ok || prism_bytes == 0 {
+                let _ = std::fs::remove_file(&out_prism);
+                if let Some(ref qd) = quick_dir { let _ = std::fs::remove_dir_all(qd); }
+                return fail(&format!("Compression failed at L{}", lvl));
+            }
+
+            let pct_dec = ((idx * 2 + 1) as f64 / total_stages * 90.0 + 5.0).round() as u64;
+            emit("task_progress", json!({
+                "task": "benchmark",
+                "phase": format!("Verifying L{}", lvl),
+                "msg": format!("Decoding & verifying L{} (SHA-256)...", lvl),
+                "pct": pct_dec
+            }));
+            let t_dec = Instant::now();
+            let mut dec_cmd = new_command_no_window(&prism_exe);
+            dec_cmd.args(["t", out_prism.to_string_lossy().as_ref(), "--threads", &threads.to_string()]);
+            let dec_ok = match dec_cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+                Ok(mut ch) => {
+                    *bench_child_pid().lock().unwrap() = Some(ch.id());
+                    let st = ch.wait().map(|s| s.success()).unwrap_or(false);
+                    *bench_child_pid().lock().unwrap() = None;
+                    st
+                }
+                Err(_) => false,
+            };
+            let dec = t_dec.elapsed().as_secs_f64().max(0.001);
+            let _ = std::fs::remove_file(&out_prism);
+            if bench_cancel_flag().load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(ref qd) = quick_dir { let _ = std::fs::remove_dir_all(qd); }
+                return fail("Benchmark cancelled");
+            }
+            let verified = if verify { dec_ok } else { false };
+            let ratio = r2(prism_bytes as f64 / orig_bytes as f64 * 100.0);
+            let savings = r2((100.0 - ratio).clamp(0.0, 100.0));
+            let rec = json!({
+                "id": format!("{:010x}", (ts_now.wrapping_add(idx as u64) ^ ((std::process::id() as u64) << 20)) & 0xff_ffff_ffff),
+                "run_group_id": run_group_id,
+                "timestamp": format_ts(ts_now),
+                "target": target_label,
+                "path": if is_quick { "Built-in 8 MB mixed corpus".to_string() } else { raw_target.clone() },
+                "level": lvl,
+                "threads": threads,
+                "orig_bytes": orig_bytes,
+                "prism_bytes": prism_bytes,
+                "prism_ratio": ratio,
+                "savings_pct": savings,
+                "enc_sec": r2(enc),
+                "dec_sec": r2(dec),
+                "prism_enc_mibs": r2(mib / enc),
+                "prism_dec_mibs": r2(mib / dec),
+                "lzma2_bytes": 0,
+                "lzma2_ratio": 0.0,
+                "lzma2_enc_mibs": 0.0,
+                "delta_pct": 0.0,
+                "verified": verified,
+            });
+            records.push(rec);
+        }
+
+        if let Some(ref qd) = quick_dir {
+            let _ = std::fs::remove_dir_all(qd);
+        }
+
         let mut items = load_custom();
-        items.insert(0, rec.clone());
+        for r in records.iter().rev() {
+            items.insert(0, r.clone());
+        }
         save_custom(&items);
-        emit("bench_done", json!({ "ok": true, "record": rec }));
+        let last = records.last().cloned().unwrap_or(json!({}));
+        let last_out = last["prism_bytes"].as_u64().unwrap_or(0);
+        let last_ratio = last["prism_ratio"].as_f64().unwrap_or(0.0);
+        emit("bench_done", json!({ "ok": true, "records": records, "record": last, "run_group_id": run_group_id }));
         emit(
             "task_done",
             json!({
                 "task": "benchmark", "ok": true, "elapsed": r2(t0.elapsed().as_secs_f64()),
-                "orig_bytes": orig_bytes, "out_bytes": prism_bytes, "ratio_pct": ratio, "savings_pct": (100.0 - ratio).clamp(0.0, 100.0), "pct": 100, "cancelled": false,
-                "avg_speed_bps": mib / enc * 1048576.0, "error": ""
+                "orig_bytes": orig_bytes, "out_bytes": last_out, "ratio_pct": last_ratio,
+                "savings_pct": (100.0 - last_ratio).clamp(0.0, 100.0), "pct": 100, "cancelled": false,
+                "avg_speed_bps": mib / t0.elapsed().as_secs_f64().max(0.001) * 1048576.0, "error": ""
             }),
         );
     });

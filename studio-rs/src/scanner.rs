@@ -2251,7 +2251,7 @@ impl Default for ScanPrefs {
             min_age_days: 30,
             min_bytes: 5 * 1024 * 1024,
             image_mode: "native".to_string(),
-            video_mode: "off".to_string(),
+            video_mode: "visual_lossless".to_string(),
         }
     }
 }

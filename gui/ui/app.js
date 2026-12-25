@@ -272,6 +272,16 @@ window.__prismEvent = (event, data) => {
     });
   } else if (event === "task_progress") {
     setStatus(`${data.msg || data.task} (${num(data.elapsed).toFixed(1)}s)`, data.pct, data);
+    if (data.task === "benchmark") {
+      const bpWrap = document.getElementById("bench-progress-wrap");
+      const bpText = document.getElementById("bench-progress-text");
+      const bpPill = document.getElementById("bench-progress-pill");
+      const bpFill = document.getElementById("bench-progress-fill");
+      if (bpWrap) bpWrap.classList.remove("hidden");
+      if (bpText) bpText.textContent = data.msg || data.phase || "Running benchmark...";
+      if (bpPill) bpPill.textContent = `${Math.round(num(data.pct))}%`;
+      if (bpFill) bpFill.style.width = `${Math.max(4, Math.min(100, num(data.pct)))}%`;
+    }
   } else if (event === "task_done") {
     state.activeSeq = null;
     state.taskFinished = true;
@@ -346,18 +356,32 @@ window.__prismEvent = (event, data) => {
     const sd = (data.scanned_folders || 0).toLocaleString();
     const fps = data.files_per_sec || 0;
     const pct = Math.max(0, Math.min(100, Number(data.pct) || 0));
+    const midPath = (p) => {
+      const s = String(p || "");
+      if (s.length <= 58) return s;
+      return `${s.slice(0, 22)}\u2026${s.slice(-32)}`;
+    };
     const msg = data.phase === "probing"
-      ? `Probing compressibility ${data.probed || 0}/${data.total_to_probe || 0}... (${data.found || 0} compressible found)`
-      : `Walking... ${sf} files, ${sd} folders (${fps}/s, ${fmtBytes(data.scanned_bytes || 0)}) — ${data.current_dir || ""}`;
+      ? `Probing compressibility ${data.probed || 0}/${data.total_to_probe || 0} (${data.found || 0} found)`
+      : `Scanning ${midPath(data.current_dir || "")}`;
+    const pillText = data.phase === "probing"
+      ? `${pct > 0 ? `${pct}%` : "Probing"}`
+      : `${sf} files \u00B7 ${fps}/s`;
     const phaseEl = document.getElementById("opt-scan-phase");
-    if (phaseEl) phaseEl.textContent = msg;
+    if (phaseEl) { phaseEl.textContent = msg; phaseEl.title = data.current_dir || msg; }
+    const pillEl = document.getElementById("opt-scan-pill");
+    if (pillEl) pillEl.textContent = pillText;
     const fillEl = document.getElementById("opt-scan-progress-fill");
     if (fillEl) {
       fillEl.style.width = `${pct > 0 ? pct : 30}%`;
       fillEl.classList.toggle("indeterminate", pct === 0);
     }
     const sumEl = document.getElementById("opt-summary");
-    if (sumEl) sumEl.textContent = msg;
+    if (sumEl) {
+      sumEl.textContent = data.phase === "probing"
+        ? `Probing candidates \u2014 ${sf} files \u00B7 ${sd} folders (${fmtBytes(data.scanned_bytes || 0)}) scanned`
+        : `${sf} files \u00B7 ${sd} folders \u00B7 ${fmtBytes(data.scanned_bytes || 0)} scanned`;
+    }
     setStatus(msg, pct || 25);
   } else if (event === "scan_done") {
     state.optScanning = false;
@@ -429,9 +453,20 @@ window.__prismEvent = (event, data) => {
       setStatus("Scan complete", null);
     }
   } else if (event === "bench_done") {
-    document.getElementById("btn-bench-run").disabled = false;
+    const runBtn = document.getElementById("btn-bench-run");
+    const qBtn = document.getElementById("btn-bench-quick");
+    const cBtn = document.getElementById("btn-bench-cancel");
+    const bpWrap = document.getElementById("bench-progress-wrap");
+    if (runBtn) runBtn.disabled = false;
+    if (qBtn) qBtn.disabled = false;
+    if (cBtn) cBtn.classList.add("hidden");
+    if (bpWrap) bpWrap.classList.add("hidden");
+    if (data && data.ok && Array.isArray(data.records) && data.records.length) {
+      renderBenchPresetComparison(data.records);
+    }
     loadCustomBenchmarks();
-    if (!data.ok && data.error) notify(data.error);
+    if (data && data.ok) toast("Benchmark completed!", "success");
+    else if (data && data.error) notify(data.error);
   }
 };
 
@@ -1213,7 +1248,15 @@ function updateOptActionButtons() {
   const actBtn = document.getElementById("btn-opt-act-optimize");
   if (actBtn) {
     actBtn.disabled = !hasAct;
-    actBtn.textContent = `Act on Optimize (${actItems.length} \u00B7 ${fmtBytes(actSaved)})`;
+    const reencCnt = actItems.filter((c) => c.recommended_action === "reencode" || c.action_type === "media_native" || c.action_type === "media_lossless").length;
+    const compCnt = actItems.length - reencCnt;
+    if (reencCnt > 0 && compCnt > 0) {
+      actBtn.textContent = `Act on Optimize (${reencCnt} Re-encode \u00B7 ${compCnt} Compress)`;
+    } else if (reencCnt > 0) {
+      actBtn.textContent = `Act on Optimize (${reencCnt} Re-encode \u00B7 ${fmtBytes(actSaved)})`;
+    } else {
+      actBtn.textContent = `Act on Optimize (${actItems.length} \u00B7 ${fmtBytes(actSaved)})`;
+    }
   }
   const delBtn = document.getElementById("btn-opt-delete-selected");
   if (delBtn) {
@@ -1511,6 +1554,42 @@ function excludeOptPaths(paths) {
   toast(`Excluded ${paths.length} item(s) from this session.`, "info");
 }
 
+function renderModalItemRows(containerEl, items, maxInitial = 100) {
+  if (!containerEl) return;
+  const fileSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+  const dirSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
+  const draw = (limit) => {
+    const shown = items.slice(0, limit);
+    const html = shown.map((c) => {
+      const fullPath = String(c.path || c.name || "");
+      const parent = fullPath.replace(/[\\/][^\\/]+$/, "");
+      const catKey = optCategoryKey(c);
+      const catMeta = OPT_CATEGORY_META[catKey] || { label: c.category || catKey };
+      const revBadge = c.safety_tier === "review" ? `<span class="badge-review">Review</span>` : "";
+      return `
+        <div class="opt-modal-item-row" title="${escHtml(fullPath)}">
+          <div class="opt-modal-item-icon">${c.is_dir ? dirSvg : fileSvg}</div>
+          <div class="opt-modal-item-main">
+            <div class="opt-modal-item-top">
+              <strong>${escHtml(c.name || fullPath.split(/[\\/]/).pop() || "")}</strong>
+              <span class="badge-cat badge-cat-${escHtml(catKey)}">${escHtml(catMeta.label)}</span>
+              ${revBadge}
+            </div>
+            <div class="opt-modal-item-path">${escHtml(parent || fullPath)}</div>
+          </div>
+          <div class="opt-modal-item-size">${fmtBytes(optSize(c))}</div>
+        </div>`;
+    }).join("");
+    const more = items.length > limit
+      ? `<button type="button" class="btn-ghost btn-sm opt-modal-more-btn">Show all ${items.length} items (${items.length - limit} more)</button>`
+      : "";
+    containerEl.innerHTML = shown.length ? html + more : `<div class="subtitle" style="padding:10px;text-align:center">No matching items.</div>`;
+    const moreBtn = containerEl.querySelector(".opt-modal-more-btn");
+    if (moreBtn) moreBtn.onclick = () => draw(items.length);
+  };
+  draw(maxInitial);
+}
+
 function openOptDeleteModal(items) {
   const list = (items || []).filter(Boolean);
   if (!list.length) return;
@@ -1519,7 +1598,11 @@ function openOptDeleteModal(items) {
   const titleEl = document.getElementById("opt-del-title");
   const sumEl = document.getElementById("opt-del-summary");
   const warnEl = document.getElementById("opt-del-warning");
+  const filterEl = document.getElementById("opt-del-filter");
   const listEl = document.getElementById("opt-del-list");
+  const modeCard = document.getElementById("opt-del-mode-card");
+  const modeSub = document.getElementById("opt-del-mode-sub");
+  const iconWrap = document.getElementById("opt-del-icon-wrap");
   const permCb = document.getElementById("opt-del-permanent");
   const permNote = document.getElementById("opt-del-perm-note");
   const cancelBtn = document.getElementById("opt-del-cancel");
@@ -1531,27 +1614,41 @@ function openOptDeleteModal(items) {
   const isLarge = totalBytes >= 1024 * 1024 * 1024;
 
   if (titleEl) titleEl.textContent = list.length === 1 ? `Delete "${list[0].name}"?` : `Delete ${list.length} Selected Items?`;
-  if (sumEl) sumEl.textContent = `${list.length} item(s) · Total ${fmtBytes(totalBytes)}`;
+  if (sumEl) sumEl.textContent = `${list.length} item(s) \u00B7 Total ${fmtBytes(totalBytes)}`;
 
   const warnings = [];
-  if (hasDir) warnings.push("Includes folder(s) — all contents inside will be removed.");
-  if (hasReview) warnings.push("Includes item(s) marked Needs Review — verify before deleting.");
+  if (hasDir) warnings.push("Includes folder(s) \u2014 all contents inside will be removed.");
+  if (hasReview) warnings.push("Includes item(s) marked Needs Review \u2014 verify before deleting.");
   if (isLarge) warnings.push("Total size exceeds 1 GB.");
   if (warnEl) {
     warnEl.textContent = warnings.join(" ");
     warnEl.classList.toggle("hidden", warnings.length === 0);
   }
 
-  if (listEl) {
-    listEl.innerHTML = list.slice(0, 50).map((c) =>
-      `<div>${escHtml(c.path || c.name)} (${fmtBytes(optSize(c))})</div>`
-    ).join("") + (list.length > 50 ? `<div>...and ${list.length - 50} more</div>` : "");
+  renderModalItemRows(listEl, list, 100);
+  if (filterEl) {
+    filterEl.value = "";
+    filterEl.classList.toggle("hidden", list.length <= 6);
+    filterEl.oninput = () => {
+      const q = filterEl.value.trim().toLowerCase();
+      const filtered = q
+        ? list.filter((c) => `${c.name || ""} ${c.path || ""} ${c.category || ""}`.toLowerCase().includes(q))
+        : list;
+      renderModalItemRows(listEl, filtered, 100);
+    };
   }
 
   // Always default to safe Recycle Bin mode (unchecked)
   const syncPerm = () => {
     const isPerm = Boolean(permCb && permCb.checked);
     if (permNote) permNote.classList.toggle("hidden", !isPerm);
+    if (modeCard) modeCard.classList.toggle("is-danger", isPerm);
+    if (iconWrap) iconWrap.classList.toggle("is-danger", isPerm);
+    if (modeSub) {
+      modeSub.textContent = isPerm
+        ? "On: permanently erases items from disk (cannot be undone)."
+        : "Off: safely moves items to the Windows Recycle Bin where they can be restored.";
+    }
     if (goBtn) goBtn.textContent = isPerm ? "Permanently Delete" : "Move to Recycle Bin";
   };
   if (permCb) {
@@ -1714,7 +1811,7 @@ function renderOptInspector(c, mediaHtml, res) {
     <div class="opt-prev-actions">
       <button class="btn-secondary btn-sm" id="opt-prev-open">Reveal</button>
       ${c.is_dir ? `<button class="btn-secondary btn-sm" id="opt-prev-drill">Drill In</button>` : ""}
-      ${(c.recommended_action === "reencode" || catKey === "large_media") ? `<button class="btn-secondary btn-sm" id="opt-prev-media">Media Tab</button>` : ""}
+      ${(c.recommended_action === "reencode" || catKey === "large_media" || (mc.jpg || mc.png || mc.video)) ? `<button class="btn-secondary btn-sm" id="opt-prev-reencode">Re-encode</button>` : ""}
       <button class="btn-secondary btn-sm" id="opt-prev-compress" ${canOpt ? "" : "disabled"}>Compress</button>
       <button class="btn-danger-outline" id="opt-prev-delete">Delete</button>
       <button class="btn-ghost btn-sm" id="opt-prev-exclude">Exclude</button>
@@ -1754,6 +1851,16 @@ function renderOptInspector(c, mediaHtml, res) {
   if (openBtn) openBtn.onclick = () => api().fs_open_in_explorer(c.path);
   const drillBtn = document.getElementById("opt-prev-drill");
   if (drillBtn) drillBtn.onclick = () => { if (window.__drillIntoOptFolder) window.__drillIntoOptFolder(c.path); };
+  const reencBtn = document.getElementById("opt-prev-reencode");
+  if (reencBtn) {
+    reencBtn.onclick = () => {
+      optClearAllMarks();
+      optSetMark(c.path, "act");
+      renderOptTable();
+      const b = document.getElementById("btn-opt-reencode");
+      if (b) b.click();
+    };
+  }
   const medBtn = document.getElementById("opt-prev-media");
   if (medBtn) {
     medBtn.onclick = () => {
@@ -1940,7 +2047,9 @@ function renderOptTable() {
         <td>
           <div class="action-cell">
             <button class="btn-secondary btn-sm btn-opt-preview" data-path="${escHtml(c.path)}" title="Inspect item">View</button>
-            <button class="btn-ghost btn-sm btn-opt-open" data-path="${escHtml(c.path)}" title="Reveal in Explorer">Open</button>
+            ${(c.recommended_action === "reencode" || catKey === "large_media" || c.source_kind === "media_folder")
+              ? `<button class="btn-secondary btn-sm btn-opt-reenc-row" data-path="${escHtml(c.path)}" title="Re-encode media directly">Re-encode</button>`
+              : `<button class="btn-ghost btn-sm btn-opt-open" data-path="${escHtml(c.path)}" title="Reveal in Explorer">Open</button>`}
             ${c.is_dir ? `<button class="btn-secondary btn-sm btn-opt-drill" data-path="${escHtml(c.path)}" title="Scan inside folder">Drill</button>` : ""}
             <button class="btn-danger-outline btn-opt-delete" data-path="${escHtml(c.path)}" title="Delete item">Del</button>
           </div>
@@ -1963,6 +2072,17 @@ function renderOptTable() {
       const p = td.closest("tr")?.dataset.path;
       const cand = filtered.find((x) => x.path === p);
       if (cand) showOptPreview(cand);
+    };
+  });
+  tbody.querySelectorAll(".btn-opt-reenc-row").forEach((b) => {
+    b.onclick = () => {
+      const cand = filtered.find((x) => x.path === b.dataset.path);
+      if (!cand) return;
+      optClearAllMarks();
+      optSetMark(cand.path, "act");
+      renderOptTable();
+      const rb = document.getElementById("btn-opt-reencode");
+      if (rb) rb.click();
     };
   });
   tbody.querySelectorAll(".btn-opt-open").forEach((b) => {
@@ -2054,20 +2174,27 @@ async function refreshVault() {
   `;
   const vq = ((document.getElementById("vault-search") || {}).value || "").trim().toLowerCase();
   const shown = vq ? items.filter((it) => `${it.name || ""} ${it.original_path || ""}`.toLowerCase().includes(vq)) : items;
-  document.getElementById("vault-tbody").innerHTML = !shown.length ? emptyRow(5, "\u{1F512}", vq ? "No vault items match" : "Your Vault is empty", vq ? "Try a different search term." : "Add files you want kept compressed but openable with one click.", vq ? [] : [["btn-vault-add", "+ Add File to Vault"]]) : shown.map((it) => `
+  document.getElementById("vault-tbody").innerHTML = !shown.length ? emptyRow(5, "\u{1F512}", vq ? "No vault items match" : "Your Vault is empty", vq ? "Try a different search term." : "Keep files or folders compressed on disk and open them with one click.", vq ? [] : [["btn-vault-add", "+ Add Files"], ["btn-vault-add-folder", "+ Add Folder"]]) : shown.map((it) => `
     <tr>
-      <td title="${escHtml(it.original_path)}">${escHtml(it.name)}</td>
+      <td title="${escHtml(it.original_path)}">${it.is_dir ? "\u{1F4C1} " : "\u{1F4C4} "}${escHtml(it.name)}</td>
       <td>${fmtBytes(it.orig_bytes)}</td>
       <td>${fmtBytes(it.comp_bytes)}</td>
       <td>${fmtBytes(it.saved_bytes)}${it.orig_bytes > 0 ? `<br><small class="vault-saved-pct">${Math.round((Number(it.saved_bytes) || 0) / Number(it.orig_bytes) * 100)}%</small>` : ""}</td>
       <td>
-        <button class="btn-primary btn-sm v-open" data-id="${escHtml(it.id)}">Open</button>
-        <button class="btn-secondary btn-sm v-rest" data-id="${escHtml(it.id)}">Restore</button>
-        <button class="btn-ghost btn-sm v-del" data-id="${escHtml(it.id)}">Remove</button>
+        <button class="btn-primary btn-sm v-open" data-id="${escHtml(it.id)}" title="Extract to cache & open with default app">Open</button>
+        <button class="btn-secondary btn-sm v-rest" data-id="${escHtml(it.id)}" title="Restore back to original location">Restore</button>
+        <button class="btn-ghost btn-sm v-reveal" data-id="${escHtml(it.id)}" title="Reveal .prism archive in Explorer">Reveal</button>
+        <button class="btn-ghost btn-sm v-del" data-id="${escHtml(it.id)}" title="Remove item & delete vault archive">Remove</button>
       </td>
     </tr>
   `).join("");
-  document.querySelectorAll(".v-open").forEach((b) => (b.onclick = () => api().vault_open(b.dataset.id, true)));
+  document.querySelectorAll(".v-open").forEach((b) => (b.onclick = async () => {
+    setStatus("Opening vault item...", 30);
+    const r = await api().vault_open(b.dataset.id, true);
+    if (r && r.ok === false) toast(`Open failed: ${r.error || "unknown error"}`, "error");
+    else setStatus("Opened from Vault", null);
+  }));
+  document.querySelectorAll(".v-reveal").forEach((b) => (b.onclick = () => api().vault_open(b.dataset.id, false)));
   document.querySelectorAll(".v-rest").forEach((b) => (b.onclick = async () => {
     try {
       const r = await api().vault_restore(b.dataset.id, true);
@@ -2149,21 +2276,73 @@ async function loadBenchmarks() {
   `).join("");
 }
 
+function renderBenchPresetComparison(records) {
+  const card = document.getElementById("bench-compare-card");
+  if (!card) return;
+  if (!records || !records.length) {
+    card.classList.add("hidden");
+    card.innerHTML = "";
+    return;
+  }
+  const showBars = document.getElementById("bench-cmp-lzma2")?.checked !== false;
+  if (!showBars) {
+    card.classList.add("hidden");
+    return;
+  }
+  const smallest = records.reduce((a, b) => (Number(a.prism_bytes) <= Number(b.prism_bytes) ? a : b));
+  const fastest = records.reduce((a, b) => (Number(a.prism_enc_mibs) >= Number(b.prism_enc_mibs) ? a : b));
+  card.classList.remove("hidden");
+  card.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong style="font-size:13.5px">Latest Run: ${escHtml(records[0].target || "")} (${fmtBytes(records[0].orig_bytes || 0)})</strong>
+      <span class="subtitle">Comparing ${records.length} preset(s)</span>
+    </div>
+    <div class="bench-preset-grid">
+      ${records.map((r) => {
+        const isSmall = r === smallest && records.length > 1;
+        const isFast = r === fastest && records.length > 1;
+        const tag = isSmall ? "Smallest" : (isFast ? "Fastest" : (Number(r.level) === 5 && records.length > 1 ? "Balanced" : ""));
+        const sav = r.savings_pct !== undefined ? r.savings_pct : Math.max(0, 100 - Number(r.prism_ratio || 0)).toFixed(1);
+        return `
+          <div class="bench-preset-card ${tag === "Balanced" || records.length === 1 ? "is-best" : ""}">
+            <div class="bench-preset-top">
+              <span style="font-weight:700;font-size:12.5px">Level ${escHtml(r.level)}</span>
+              ${tag ? `<span class="bench-preset-tag">${tag}</span>` : ""}
+            </div>
+            <strong>${fmtBytes(r.prism_bytes || 0)}</strong>
+            <div class="bench-preset-meta">Ratio ${r.prism_ratio}% \u00B7 Saved ${sav}%</div>
+            <div class="bench-preset-meta">Enc ${fmtSpeedMibs(r.prism_enc_mibs)} \u00B7 Dec ${fmtSpeedMibs(r.prism_dec_mibs)}</div>
+            <div class="bench-preset-meta">${r.verified ? "\u2713 SHA-256 verified" : "Unverified"}</div>
+          </div>`;
+      }).join("")}
+    </div>`;
+}
+
 async function loadCustomBenchmarks() {
   const items = await api().get_custom_benchmarks();
   const _bc = Array.isArray(items) ? items : [];
-  document.getElementById("bench-custom-tbody").innerHTML = !_bc.length ? emptyRow(8, "\u{1F4CA}", "No custom benchmarks yet", "Run a benchmark on a file or folder from Explorer (Benchmark) to compare against LZMA2.", []) : _bc.map((r) => `
-    <tr>
-      <td title="${escHtml(r.path)}">${escHtml(r.target)}<br><small style="color:var(--text-muted)">${escHtml(r.timestamp)}</small></td>
-      <td>L${escHtml(r.level)}</td>
-      <td>${fmtBytes(r.orig_bytes)}</td>
-      <td>${fmtBytes(r.prism_bytes)} (${r.prism_ratio}%)</td>
-      <td>${r.lzma2_bytes ? `${fmtBytes(r.lzma2_bytes)} (${r.lzma2_ratio}%)` : "—"}</td>
-      <td>${r.lzma2_bytes ? `${r.delta_pct > 0 ? "+" : ""}${r.delta_pct}%` : "—"}</td>
-      <td>${fmtSpeedMibs(r.prism_enc_mibs)} / ${fmtSpeedMibs(r.prism_dec_mibs)}</td>
-      <td><button class="btn-ghost btn-sm btn-del-bench" data-id="${escHtml(r.id)}">&times;</button></td>
-    </tr>
-  `).join("");
+  if (_bc.length) {
+    const gid = _bc[0].run_group_id;
+    const grp = gid ? _bc.filter((r) => r.run_group_id === gid).sort((a, b) => Number(a.level) - Number(b.level)) : [_bc[0]];
+    renderBenchPresetComparison(grp);
+  } else {
+    renderBenchPresetComparison([]);
+  }
+  document.getElementById("bench-custom-tbody").innerHTML = !_bc.length ? emptyRow(8, "\u{1F4CA}", "No benchmarks run yet", "Pick a file or folder, or click Quick Test (8 MB) to compare L1 vs L5 vs L9.", [["btn-bench-quick", "Quick Test (8 MB)"]]) : _bc.map((r) => {
+    const sav = r.savings_pct !== undefined ? r.savings_pct : (r.orig_bytes > 0 ? Math.max(0, (1 - r.prism_bytes / r.orig_bytes) * 100).toFixed(1) : 0);
+    return `
+      <tr>
+        <td title="${escHtml(r.path)}">${escHtml(r.target)}<br><small style="color:var(--text-muted)">${escHtml(r.timestamp)}</small></td>
+        <td>L${escHtml(r.level)}</td>
+        <td>${fmtBytes(r.orig_bytes)}</td>
+        <td>${fmtBytes(r.prism_bytes)} (${r.prism_ratio}%)</td>
+        <td>${sav}%</td>
+        <td>${fmtSpeedMibs(r.prism_enc_mibs)} / ${fmtSpeedMibs(r.prism_dec_mibs)}</td>
+        <td>${r.verified ? `<span class="badge-safe">OK</span>` : `<span class="subtitle">\u2014</span>`}</td>
+        <td><button class="btn-ghost btn-sm btn-del-bench" data-id="${escHtml(r.id)}">&times;</button></td>
+      </tr>`;
+  }).join("");
+  bindEmptyCtas(document.getElementById("bench-custom-tbody"));
   document.querySelectorAll(".btn-del-bench").forEach((b) => {
     b.onclick = async () => { await api().delete_custom_benchmark(b.dataset.id); loadCustomBenchmarks(); };
   });
@@ -2211,12 +2390,35 @@ function updateThemeQuickBtn(theme) {
   const btn = document.getElementById("btn-theme-quick");
   if (!btn) return;
   const isLight = theme === "light";
-  btn.textContent = isLight ? "\u2600 Theme: Light" : "\u263E Theme: Dark";
+  const lbl = document.getElementById("theme-quick-label");
+  const icon = document.getElementById("theme-quick-icon");
+  if (lbl) lbl.textContent = isLight ? "Light" : "Dark";
+  if (icon) {
+    icon.innerHTML = isLight
+      ? `<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>`
+      : `<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>`;
+  }
+  btn.title = isLight ? "Switch to Dark theme" : "Switch to Light theme";
+}
+
+function applySidebarCollapsed(collapsed) {
+  const shell = document.querySelector(".app-shell");
+  if (!shell) return;
+  shell.classList.toggle("sidebar-collapsed", Boolean(collapsed));
+  const toggleBtn = document.getElementById("btn-sidebar-toggle");
+  if (toggleBtn) toggleBtn.title = collapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)";
+  document.querySelectorAll(".nav-item").forEach((n) => {
+    const label = n.querySelector("span:not(.nav-badge)")?.textContent?.trim() || "";
+    if (collapsed && label) n.title = label;
+    else if (!collapsed) n.removeAttribute("title");
+  });
 }
 
 async function loadSettings() {
   const s = await api().get_settings();
   state.settings = s;
+  const verEl = document.getElementById("brand-version");
+  if (verEl && s.app_version) verEl.textContent = `Studio v${s.app_version}`;
   const theme = s.theme || "dark";
   document.documentElement.setAttribute("data-theme", theme);
   document.getElementById("set-theme").value = theme;
@@ -2311,6 +2513,27 @@ window.addEventListener("pywebviewready", async () => {
     await loadFsFolder("");
   }
   document.querySelectorAll(".nav-item").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
+  try {
+    applySidebarCollapsed(localStorage.getItem("prism_sidebar_collapsed") === "1");
+  } catch (_) {}
+  const sbToggle = document.getElementById("btn-sidebar-toggle");
+  if (sbToggle) {
+    sbToggle.onclick = () => {
+      const shell = document.querySelector(".app-shell");
+      const next = !(shell && shell.classList.contains("sidebar-collapsed"));
+      applySidebarCollapsed(next);
+      try { localStorage.setItem("prism_sidebar_collapsed", next ? "1" : "0"); } catch (_) {}
+    };
+  }
+  const syncMediaSelects = (fromId, toId) => {
+    const f = document.getElementById(fromId);
+    const t = document.getElementById(toId);
+    if (f && t) f.onchange = () => { t.value = f.value; };
+  };
+  syncMediaSelects("opt-setup-img-mode", "opt-img-mode");
+  syncMediaSelects("opt-img-mode", "opt-setup-img-mode");
+  syncMediaSelects("opt-setup-vid-mode", "opt-vid-mode");
+  syncMediaSelects("opt-vid-mode", "opt-setup-vid-mode");
   document.getElementById("btn-theme-quick").onclick = async () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
     await api().save_settings({ theme: next });
@@ -3016,9 +3239,8 @@ window.addEventListener("pywebviewready", async () => {
 
       const totSz = selected.reduce((a, c) => a + (c.size_bytes || 0), 0);
       const totSav = selected.reduce((a, c) => a + (c.est_saved_bytes || 0), 0);
-      sumEl.textContent = `${selected.length} item(s) · Total ${fmtBytes(totSz)} · Est. savings ${fmtBytes(totSav)}`;
-      listEl.innerHTML = selected.slice(0, 30).map((c) => `<div>${escHtml(c.name)} (${fmtBytes(c.size_bytes)})</div>`).join("")
-        + (selected.length > 30 ? `<div>...and ${selected.length - 30} more</div>` : "");
+      sumEl.textContent = `${selected.length} item(s) \u00B7 Total ${fmtBytes(totSz)} \u00B7 Est. savings ${fmtBytes(totSav)}`;
+      renderModalItemRows(listEl, selected, 80);
 
       const lowMode = document.getElementById("opt-low-storage").checked;
       const lvl = document.getElementById("opt-comp-level").value || "5";
@@ -3160,10 +3382,39 @@ window.addEventListener("pywebviewready", async () => {
     setStatus("Moved to Direct-Use Vault", null);
     switchView("vault");
   };
+  const addToVaultWithFeedback = async (paths) => {
+    if (!paths || !paths.length) return;
+    const lvl = Number(document.getElementById("vault-add-level")?.value || 5);
+    const recycle = document.getElementById("vault-recycle-orig")?.checked !== false;
+    const b1 = document.getElementById("btn-vault-add");
+    const b2 = document.getElementById("btn-vault-add-folder");
+    if (b1) b1.disabled = true;
+    if (b2) b2.disabled = true;
+    setStatus(`Adding ${paths.length} item(s) to Vault (L${lvl})...`, 20);
+    try {
+      const r = await api().vault_add(paths, lvl, recycle);
+      if (r && r.ok === false) toast(`Vault add warning: ${r.error || "failed"}`, "error");
+      else toast(`Added ${paths.length} item(s) to Vault (SHA-256 verified).`, "success");
+    } catch (err) {
+      toast(`Vault add failed: ${err && err.message ? err.message : err}`, "error");
+    } finally {
+      if (b1) b1.disabled = false;
+      if (b2) b2.disabled = false;
+      setStatus("Ready", null);
+      refreshVault();
+    }
+  };
   document.getElementById("btn-vault-add").onclick = async () => {
     const files = await api().pick_files(true, false);
-    if (files.length) { await api().vault_add(files, 5, false); refreshVault(); }
+    if (files.length) await addToVaultWithFeedback(files);
   };
+  const vaultAddFolderBtn = document.getElementById("btn-vault-add-folder");
+  if (vaultAddFolderBtn) {
+    vaultAddFolderBtn.onclick = async () => {
+      const d = await api().pick_folder();
+      if (d) await addToVaultWithFeedback([d]);
+    };
+  }
 
   // Benchmarks
   document.querySelectorAll(".subtab-btn").forEach((b) => {
@@ -3184,16 +3435,30 @@ window.addEventListener("pywebviewready", async () => {
     const d = await api().pick_folder();
     if (d) document.getElementById("bench-target").value = d;
   };
-  document.getElementById("btn-bench-run").onclick = () => {
-    const target = document.getElementById("bench-target").value.trim();
-    if (!target) return notify("Pick a file or folder first.");
-    document.getElementById("btn-bench-run").disabled = true;
+  const startBenchRun = (targetOverride) => {
+    const target = targetOverride || document.getElementById("bench-target").value.trim();
+    if (!target) return notify("Pick a file/folder or click Quick Test (8 MB).");
+    const lvl = Number(document.getElementById("bench-level").value);
+    const comparePresets = lvl === 0;
+    const runBtn = document.getElementById("btn-bench-run");
+    const qBtn = document.getElementById("btn-bench-quick");
+    const cBtn = document.getElementById("btn-bench-cancel");
+    const bpWrap = document.getElementById("bench-progress-wrap");
+    if (runBtn) runBtn.disabled = true;
+    if (qBtn) qBtn.disabled = true;
+    if (cBtn) cBtn.classList.remove("hidden");
+    if (bpWrap) bpWrap.classList.remove("hidden");
     api().start_custom_benchmark(
-      target, Number(document.getElementById("bench-level").value),
-      document.getElementById("bench-cmp-lzma2").checked, document.getElementById("bench-verify").checked,
+      target, lvl, comparePresets,
+      document.getElementById("bench-verify").checked,
       !state.settings || state.settings.enable_ptns !== false
     );
   };
+  document.getElementById("btn-bench-run").onclick = () => startBenchRun("");
+  const benchQuickBtn = document.getElementById("btn-bench-quick");
+  if (benchQuickBtn) benchQuickBtn.onclick = () => startBenchRun("__builtin_quick__");
+  const benchCancelBtn = document.getElementById("btn-bench-cancel");
+  if (benchCancelBtn) benchCancelBtn.onclick = () => api().cancel_task();
   document.getElementById("btn-bench-clear").onclick = async () => { await api().clear_custom_benchmarks(); loadCustomBenchmarks(); };
 
   // Settings
@@ -3669,6 +3934,12 @@ function wireShortcuts() {
     if (anyModalOpen()) return;
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && /^[1-7]$/.test(e.key)) { e.preventDefault(); switchView(views[Number(e.key) - 1]); return; }
+    if (ctrl && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      const sb = document.getElementById("btn-sidebar-toggle");
+      if (sb) sb.click();
+      return;
+    }
     if (ctrl && e.key.toLowerCase() === "f") {
       e.preventDefault();
       const map = { explorer: "exp-search", vault: "vault-search", optimizer: "opt-filter-search" };
@@ -3752,7 +4023,18 @@ async function handleOsDrop(paths) {
   try {
     if (v === "compress") { await addPathsToQueue(paths); toast(`Added ${paths.length} item(s) to Compress queue`); }
     else if (v === "media") { await addPathsToMediaQueue(paths); toast(`Added ${paths.length} item(s) to Media queue`); }
-    else if (v === "vault") { await api().vault_add(paths, 5, false); refreshVault(); toast(`Added ${paths.length} item(s) to Vault`); }
+    else if (v === "vault") {
+      const lvl = Number(document.getElementById("vault-add-level")?.value || 5);
+      const recycle = document.getElementById("vault-recycle-orig")?.checked !== false;
+      await api().vault_add(paths, lvl, recycle);
+      refreshVault();
+      toast(`Added ${paths.length} item(s) to Vault`, "success");
+    }
+    else if (v === "benchmarks") {
+      const t = document.getElementById("bench-target");
+      if (t) t.value = paths[0];
+      toast(`Benchmark target set: ${paths[0].split(/[\\/]/).pop()}`, "info");
+    }
     else if (v === "explorer") {
       if (paths.length === 1 && /\.prism(\.001)?$/i.test(paths[0])) await loadArchive(paths[0]);
       else if (paths.length === 1) { const r = await api().fs_list(paths[0], ""); if (r && r.ok) await loadFsFolder(paths[0]); else await loadFsFolder(parentDir(paths[0])); }

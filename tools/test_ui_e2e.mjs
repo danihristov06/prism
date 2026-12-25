@@ -286,7 +286,7 @@ const apiMock = new Proxy({}, {
   get(_, prop) {
     return async (...args) => {
       apiCalls.push({ method: String(prop), args });
-      if (prop === "get_settings") return { ok: true, settings: { size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask" } };
+      if (prop === "get_settings") return { ok: true, app_version: "2.0.7", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", settings: { app_version: "2.0.7", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask" } };
       if (prop === "get_fs_roots") return { ok: true, roots: [{ name: "C:\\", path: "C:\\" }] };
       if (prop === "list_dir") return { ok: true, path: "C:\\", parent: "", items: [] };
       if (prop === "get_quick_folders" || prop === "get_drives") return [];
@@ -1140,6 +1140,129 @@ await inCtx("showOptPreview(state.scanCandidates[0])");
 optBackdrop.click();
 assert.ok(optPanel.classList.contains("hidden") && optBackdrop.classList.contains("hidden"), "Backdrop click must close Inspector and backdrop");
 console.log("[PASS] 10.6 Inspector overlay closes on Escape and backdrop click.");
+
+// =========================================================================
+// 11. v2.0.7 UI / Optimizer / Vault / Benchmarks Polish
+// =========================================================================
+// 11.1 Full version & collapsible sidebar (button + Ctrl+B)
+await inCtx("loadSettings()");
+const brandVer = mockDocument.getElementById("brand-version");
+assert.ok(brandVer && /Studio v\d+\.\d+\.\d+/.test(brandVer.textContent), `Expected hydrated Studio version, got: ${brandVer?.textContent}`);
+const appShell = mockDocument.querySelector(".app-shell");
+const sidebarToggle = mockDocument.getElementById("btn-sidebar-toggle");
+assert.ok(appShell && sidebarToggle, "App shell and sidebar toggle button must exist");
+const wasCollapsed = appShell.classList.contains("sidebar-collapsed");
+sidebarToggle.click();
+assert.equal(appShell.classList.contains("sidebar-collapsed"), !wasCollapsed, "Clicking #btn-sidebar-toggle must toggle .sidebar-collapsed");
+mockDocument.dispatchEvent({ type: "keydown", key: "b", ctrlKey: true, target: body, preventDefault() {} });
+assert.equal(appShell.classList.contains("sidebar-collapsed"), wasCollapsed, "Ctrl+B must toggle .sidebar-collapsed back");
+console.log("[PASS] 11.1 Full version label and collapsible sidebar (click + Ctrl+B) work.");
+
+// 11.2 Structured Delete Confirmation modal + filter + permanent danger mode
+const manyDelItems = Array.from({ length: 8 }, (_, i) => ({
+  path: `C:\\Users\\Test\\Cache\\item-${i}.tmp`,
+  name: `item-${i}.tmp`,
+  category: "temp_cache",
+  safety_tier: i === 0 ? "review" : "safe",
+  is_dir: false,
+  size_bytes: (i + 1) * 1024 * 1024,
+  est_saved_bytes: (i + 1) * 1024 * 1024,
+  savings_pct: 100,
+}));
+inCtx(`openOptDeleteModal(${JSON.stringify(manyDelItems)})`);
+const delList = mockDocument.getElementById("opt-del-list");
+const delFilter = mockDocument.getElementById("opt-del-filter");
+const delPermCb = mockDocument.getElementById("opt-del-permanent");
+const delModeCard = mockDocument.getElementById("opt-del-mode-card");
+const delGoBtn = mockDocument.getElementById("opt-del-go");
+assert.ok(delList.innerHTML.includes("opt-modal-item-row"), "Delete modal must render structured .opt-modal-item-row entries");
+assert.ok(!delFilter.classList.contains("hidden"), "Delete filter input must be visible for > 6 items");
+delFilter.value = "item-7";
+if (typeof delFilter.oninput === "function") delFilter.oninput();
+assert.ok(delList.innerHTML.includes("item-7.tmp") && !delList.innerHTML.includes("item-1.tmp"), "Delete filter must narrow visible rows");
+delPermCb.checked = true;
+if (typeof delPermCb.onchange === "function") delPermCb.onchange();
+assert.ok(delModeCard.classList.contains("is-danger"), "Permanent delete toggle must mark #opt-del-mode-card as .is-danger");
+assert.ok(delGoBtn.textContent.toLowerCase().includes("permanent"), "Permanent delete button label must reflect permanent deletion");
+mockDocument.getElementById("opt-del-cancel").click();
+console.log("[PASS] 11.2 Structured delete modal, filter, and permanent danger toggle work.");
+
+// 11.3 Scan progress pill & non-duplicated cumulative summary
+ev("scan_progress", {
+  phase: "walking",
+  scanned_files: 12345,
+  scanned_folders: 678,
+  files_per_sec: 2500,
+  scanned_bytes: 5 * 1024 * 1024 * 1024,
+  pct: 42,
+  current_dir: "C:\\Users\\Test\\AppData\\Local\\Packages\\VeryLongPackageNameExample_1234567890\\Cache",
+});
+const scanPhase = mockDocument.getElementById("opt-scan-phase").textContent;
+const scanPill = mockDocument.getElementById("opt-scan-pill").textContent;
+const optSummary = mockDocument.getElementById("opt-summary").textContent;
+assert.ok(scanPill.includes("12,345 files") && scanPill.includes("2500/s"), `Unexpected scan pill text: ${scanPill}`);
+assert.ok(optSummary.includes("12,345 files") && optSummary.includes("678 folders") && optSummary !== scanPhase, `Summary should show cumulative totals distinct from phase: ${optSummary}`);
+console.log("[PASS] 11.3 Scan progress pill updates and summary shows non-duplicated cumulative totals.");
+
+// 11.4 Storage Optimizer re-encode options surfacing
+const mediaCand = {
+  path: "C:\\Users\\Test\\Videos\\clip.mp4",
+  name: "clip.mp4",
+  category: "large_media",
+  source_kind: "video",
+  action_type: "media_lossless",
+  recommended_action: "reencode",
+  safety_tier: "review",
+  confidence: 65,
+  is_dir: false,
+  size_bytes: 200 * 1024 * 1024,
+  est_saved_bytes: 50 * 1024 * 1024,
+  savings_pct: 25,
+};
+ev("scan_done", { ok: true, candidates: [mediaCand], total_reclaimable_bytes: mediaCand.est_saved_bytes, stats: { scanned_files: 1, scanned_bytes: mediaCand.size_bytes } });
+const optTbodyHtml11 = mockDocument.getElementById("opt-tbody").innerHTML;
+assert.ok(optTbodyHtml11.includes("btn-opt-reenc-row"), "Media row must render .btn-opt-reenc-row quick button");
+assert.ok(!optTbodyHtml11.includes("btn-opt-open"), "Media row must omit redundant .btn-opt-open to prevent column overflow");
+await inCtx(`showOptPreview(${JSON.stringify(mediaCand)})`);
+const prevBodyHtml = mockDocument.getElementById("opt-preview-body").innerHTML;
+assert.ok(prevBodyHtml.includes('id="opt-prev-reencode"'), "Inspector #opt-prev-reencode must be rendered for media items");
+const setupVid = mockDocument.getElementById("opt-setup-vid-mode");
+const footerVid = mockDocument.getElementById("opt-vid-mode");
+setupVid.value = "visual_lossless";
+setupVid.dispatchEvent({ type: "change" });
+assert.equal(footerVid.value, "visual_lossless", "Changing #opt-setup-vid-mode must sync #opt-vid-mode");
+console.log("[PASS] 11.4 Storage Optimizer re-encode row action, Inspector button, and synced selectors work.");
+
+// 11.5 Direct-Use Vault & Benchmarks usability
+const vaultAddFolderBtn = mockDocument.getElementById("btn-vault-add-folder");
+assert.ok(vaultAddFolderBtn, "#btn-vault-add-folder must exist");
+const realApiV = sandbox.pywebview.api;
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    return async (...args) => {
+      apiCalls.push({ method: String(prop), args });
+      if (prop === "vault_list") {
+        return [{ id: "v1", name: "notes.txt", is_dir: false, orig_bytes: 1000, comp_bytes: 400, saved_bytes: 600, original_path: "C:\\Vault\\notes.txt" }];
+      }
+      if (prop === "vault_open") return { ok: true, path: "C:\\Temp\\notes.txt" };
+      if (prop === "start_custom_benchmark") return { ok: true };
+      return realApiV[prop](...args);
+    };
+  },
+});
+await inCtx("refreshVault()");
+const vaultHtml11 = mockDocument.getElementById("vault-tbody").innerHTML;
+assert.ok(vaultHtml11.includes("v-open") && vaultHtml11.includes("v-reveal"), "Vault row must render .v-open and .v-reveal actions");
+const benchCustomPanel = mockDocument.getElementById("bench-tab-custom");
+assert.ok(benchCustomPanel && benchCustomPanel.classList.contains("active") && !benchCustomPanel.classList.contains("hidden"), "Benchmarks must default to the Run Benchmark tab (#bench-tab-custom)");
+apiCalls.length = 0;
+const benchQuickEl = mockDocument.getElementById("btn-bench-quick");
+benchQuickEl.disabled = false;
+benchQuickEl.click();
+await tick();
+assert.ok(apiCalls.some((c) => c.method === "start_custom_benchmark" && c.args[0] === "__builtin_quick__"), "Clicking #btn-bench-quick must call start_custom_benchmark('__builtin_quick__')");
+sandbox.pywebview.api = realApiV;
+console.log("[PASS] 11.5 Vault actions and Benchmarks default Run tab + Quick Test work.");
 
 console.log("ALL UI E2E TESTS PASSED!");
 process.exit(0);

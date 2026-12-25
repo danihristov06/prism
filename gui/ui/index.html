@@ -17,10 +17,13 @@
             <line x1="12" y1="2" x2="12" y2="19"></line>
           </svg>
         </div>
-        <div>
+        <div class="brand-text">
           <div class="brand-name">PRISM</div>
-          <div class="brand-sub">Studio v2.0</div>
+          <div class="brand-sub" id="brand-version">Studio v2.0.7</div>
         </div>
+        <button id="btn-sidebar-toggle" class="sidebar-toggle-btn" title="Collapse sidebar (Ctrl+B)" aria-label="Toggle sidebar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="15 9 12 12 15 15"/></svg>
+        </button>
       </div>
 
       <nav class="nav-list">
@@ -56,9 +59,15 @@
         </button>
       </nav>
 
-      <div class="sidebar-footer">
-        <button id="btn-theme-quick" class="btn-ghost btn-sm" title="Toggle Dark/Light Theme">&#9790; Theme: Dark</button>
-        <button id="btn-shortcuts-open" class="btn-ghost btn-sm" title="Keyboard shortcuts (?)"><kbd>?</kbd> Shortcuts</button>
+      <div class="sidebar-footer sidebar-footer-bar">
+        <button id="btn-theme-quick" class="sidebar-foot-btn" title="Toggle Dark/Light Theme" aria-label="Toggle Dark/Light Theme">
+          <svg id="theme-quick-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span id="theme-quick-label">Dark</span>
+        </button>
+        <button id="btn-shortcuts-open" class="sidebar-foot-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6" y2="9"/><line x1="10" y1="9" x2="10" y2="9"/><line x1="14" y1="9" x2="14" y2="9"/><line x1="18" y1="9" x2="18" y2="9"/><line x1="7" y1="15" x2="17" y2="15"/></svg>
+          <span>Keys</span>
+        </button>
       </div>
     </aside>
 
@@ -404,6 +413,20 @@
                   <input type="range" id="opt-min" min="1" max="200" value="5" class="slider" />
                 </div>
               </div>
+              <div class="opt-prescan-media-row" title="Choose how images and videos are scanned and re-encoded">
+                <label class="field-label opt-prescan-media-label">Re-encode:</label>
+                <select id="opt-setup-img-mode" class="input" title="Image re-encode mode (synced with footer)">
+                  <option value="hybrid" selected>Img: Hybrid (JXL+WebP)</option>
+                  <option value="jxl">Img: JXL Lossless</option>
+                  <option value="webp">Img: WebP Lossless</option>
+                  <option value="native">Img: Native (.jpg/.png)</option>
+                  <option value="off">Img: Off</option>
+                </select>
+                <select id="opt-setup-vid-mode" class="input" title="Video re-encode mode (synced with footer)">
+                  <option value="visual_lossless" selected>Vid: AV1 / HEVC</option>
+                  <option value="off">Vid: Off</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -415,7 +438,8 @@
 
           <div id="opt-scan-progress-wrap" class="opt-scan-progress-wrap hidden">
             <div class="opt-scan-progress-head">
-              <span id="opt-scan-phase" class="subtitle">Preparing scan...</span>
+              <span id="opt-scan-phase" class="subtitle opt-scan-phase-text">Preparing scan...</span>
+              <span id="opt-scan-pill" class="opt-scan-pill">Scanning</span>
             </div>
             <div class="opt-progress-track">
               <div class="opt-progress-fill" id="opt-scan-progress-fill"></div>
@@ -508,7 +532,7 @@
                     <th style="width:90px">Strategy</th>
                     <th class="sortable opt-sort-th" data-opt-sort="size" style="width:74px">Size</th>
                     <th class="sortable opt-sort-th" data-opt-sort="saved" style="width:108px" title="Delete reclaims 100% of size; Optimize shows est. compression savings">Est. Savings</th>
-                    <th style="width:176px">Actions</th>
+                    <th style="width:196px">Actions</th>
                   </tr>
                 </thead>
                 <tbody id="opt-tbody"></tbody>
@@ -576,15 +600,28 @@
         <header class="view-header">
           <div>
             <h1>Direct-Use Vault</h1>
-            <p class="subtitle">Permanently compressed files you can open directly with one click</p>
+            <p class="subtitle">Keep files &amp; folders compressed on disk — open directly with 1 click (verified SHA-256)</p>
           </div>
           <div class="header-actions">
-            <button class="btn-primary" id="btn-vault-add">+ Add File to Vault</button>
+            <select id="vault-add-level" class="input" style="width:auto;min-width:116px" title="Compression level for newly added vault items">
+              <option value="1">L1 Fast</option>
+              <option value="5" selected>L5 Normal</option>
+              <option value="9">L9 Ultra</option>
+            </select>
+            <button class="btn-secondary" id="btn-vault-add-folder" title="Compress a folder into the Vault">+ Add Folder</button>
+            <button class="btn-primary" id="btn-vault-add" title="Compress one or more files into the Vault">+ Add Files</button>
           </div>
         </header>
 
         <div class="kpi-row" id="vault-kpis"></div>
-        <div class="toolbar-row"><input type="text" id="vault-search" class="input" placeholder="Search vault... (Ctrl+F)" style="max-width:280px" /></div>
+        <div class="toolbar-row vault-toolbar">
+          <input type="text" id="vault-search" class="input" placeholder="Search vault... (Ctrl+F)" style="max-width:280px" />
+          <label class="vault-recycle-toggle" title="After SHA-256 verification succeeds, move the original uncompressed file/folder to the Windows Recycle Bin">
+            <input type="checkbox" id="vault-recycle-orig" checked />
+            <span>Recycle original after verify</span>
+          </label>
+          <span class="subtitle vault-drop-hint">Tip: Drag &amp; drop files or folders here to add</span>
+        </div>
 
         <div class="card card-fill">
           <div class="table-wrap">
@@ -595,7 +632,7 @@
                   <th style="width:110px">Original</th>
                   <th style="width:110px">Compressed</th>
                   <th style="width:110px">Saved</th>
-                  <th style="width:220px">Actions</th>
+                  <th style="width:270px">Actions</th>
                 </tr>
               </thead>
               <tbody id="vault-tbody"></tbody>
@@ -609,15 +646,68 @@
         <header class="view-header">
           <div>
             <h1>Benchmarks</h1>
-            <p class="subtitle">PRISM vs LZMA2 compression ratio, throughput, and custom runs</p>
+            <p class="subtitle">Test compression presets (L1 vs L5 vs L9) on your own files or run a 1-click CPU test</p>
           </div>
           <div class="subtab-bar">
-            <button class="subtab-btn active" data-bench-tab="corpus">Corpus Baselines</button>
-            <button class="subtab-btn" data-bench-tab="custom">Custom Benchmarks</button>
+            <button class="subtab-btn active" data-bench-tab="custom">Run Benchmark</button>
+            <button class="subtab-btn" data-bench-tab="corpus">Reference Baselines</button>
           </div>
         </header>
 
-        <div id="bench-tab-corpus" class="bench-panel active">
+        <div id="bench-tab-custom" class="bench-panel active">
+          <div class="card">
+            <div class="input-row">
+              <input type="text" id="bench-target" class="input" placeholder="Pick a file/folder, drop one here, or click Quick Test..." />
+              <button class="btn-secondary" id="btn-bench-pick-file">+ File</button>
+              <button class="btn-secondary" id="btn-bench-pick-folder">+ Folder</button>
+              <button class="btn-secondary" id="btn-bench-quick" title="Generate a ~8 MB mixed corpus and benchmark L1 vs L5 vs L9 immediately">Quick Test (8 MB)</button>
+            </div>
+            <div class="bench-custom-opts">
+              <select id="bench-level" class="input" style="max-width:230px" title="Preset mode to benchmark">
+                <option value="0" selected>Compare All (L1 vs L5 vs L9)</option>
+                <option value="1">Fast Only (Level 1)</option>
+                <option value="5">Normal Only (Level 5)</option>
+                <option value="9">Ultra Only (Level 9)</option>
+              </select>
+              <label><input type="checkbox" id="bench-cmp-lzma2" checked /> Side-by-side preset bars</label>
+              <label><input type="checkbox" id="bench-verify" checked /> Verify SHA-256</label>
+              <button class="btn-danger btn-sm hidden" id="btn-bench-cancel">Cancel</button>
+              <button class="btn-primary" id="btn-bench-run">Run Benchmark</button>
+              <button class="btn-ghost" id="btn-bench-clear">Clear History</button>
+            </div>
+            <div id="bench-progress-wrap" class="opt-scan-progress-wrap hidden">
+              <div class="opt-scan-progress-head">
+                <span id="bench-progress-text" class="subtitle opt-scan-phase-text">Preparing benchmark...</span>
+                <span id="bench-progress-pill" class="opt-scan-pill">0%</span>
+              </div>
+              <div class="opt-progress-track">
+                <div class="opt-progress-fill" id="bench-progress-fill"></div>
+              </div>
+            </div>
+          </div>
+          <div id="bench-compare-card" class="card hidden"></div>
+          <div class="card card-fill">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Target</th>
+                    <th>Preset</th>
+                    <th>Original</th>
+                    <th>Compressed</th>
+                    <th>Saved</th>
+                    <th>Enc / Dec</th>
+                    <th>SHA-256</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-custom-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="bench-tab-corpus" class="bench-panel hidden">
           <div class="kpi-row" id="bench-kpis"></div>
           <div class="card">
             <div class="bench-toolbar">
@@ -641,52 +731,12 @@
                     <th>Workload</th>
                     <th>Original</th>
                     <th>PRISM</th>
-                    <th>LZMA2</th>
+                    <th>Baseline</th>
                     <th>PRISM Enc</th>
                     <th>PRISM Dec</th>
                   </tr>
                 </thead>
                 <tbody id="bench-tbody"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-
-        <div id="bench-tab-custom" class="bench-panel hidden">
-          <div class="card">
-            <div class="input-row">
-              <input type="text" id="bench-target" class="input" placeholder="Select a file or folder to benchmark..." />
-              <button class="btn-secondary" id="btn-bench-pick-file">+ Pick File</button>
-              <button class="btn-secondary" id="btn-bench-pick-folder">+ Pick Folder</button>
-            </div>
-            <div class="bench-custom-opts">
-              <select id="bench-level" class="input" style="max-width:170px">
-                <option value="1">Fast (Level 1)</option>
-                <option value="5" selected>Normal (Level 5)</option>
-                <option value="9">Ultra (Level 9)</option>
-              </select>
-              <label><input type="checkbox" id="bench-cmp-lzma2" checked /> Compare vs Python LZMA2</label>
-              <label><input type="checkbox" id="bench-verify" checked /> Verify SHA-256</label>
-              <button class="btn-primary" id="btn-bench-run">Run Benchmark</button>
-              <button class="btn-ghost" id="btn-bench-clear">Clear History</button>
-            </div>
-          </div>
-          <div class="card card-fill">
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Target</th>
-                    <th>Level</th>
-                    <th>Original</th>
-                    <th>PRISM</th>
-                    <th>LZMA2</th>
-                    <th>Delta</th>
-                    <th>Enc / Dec</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody id="bench-custom-tbody"></tbody>
               </table>
             </div>
           </div>
@@ -1114,7 +1164,7 @@
           <button class="btn-secondary btn-sm" id="btn-opt-conf-browse">Browse</button>
         </div>
       </div>
-      <div id="opt-conf-list" class="scan-notes"></div>
+      <div id="opt-conf-list" class="opt-modal-items"></div>
       <div class="modal-actions">
         <button class="btn-ghost" id="opt-conf-cancel">Cancel</button>
         <button class="btn-primary" id="opt-conf-go">Start</button>
@@ -1124,16 +1174,30 @@
 
   <!-- Storage Optimizer Delete Confirmation Modal -->
   <div id="modal-opt-delete" class="modal hidden">
-    <div class="modal-card" style="width:min(540px,92vw)">
-      <h3 id="opt-del-title">Delete Items?</h3>
-      <p class="subtitle" id="opt-del-summary"></p>
+    <div class="modal-card opt-del-modal-card" style="width:min(600px,94vw)">
+      <div class="opt-del-head">
+        <div class="opt-del-icon-wrap" id="opt-del-icon-wrap" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+        </div>
+        <div class="opt-del-head-text">
+          <h3 id="opt-del-title">Delete Items?</h3>
+          <p class="subtitle" id="opt-del-summary"></p>
+        </div>
+      </div>
       <div id="opt-del-warning" class="opt-del-warning hidden"></div>
-      <div id="opt-del-list" class="scan-notes opt-del-list"></div>
-      <div class="toggles" style="margin-top:4px">
-        <label><input type="checkbox" id="opt-del-permanent" /> Permanently delete (skip Recycle Bin &mdash; cannot be undone)</label>
+      <input type="text" id="opt-del-filter" class="input hidden" placeholder="Filter items to delete..." />
+      <div id="opt-del-list" class="opt-modal-items opt-del-list"></div>
+      <div class="opt-del-mode-card" id="opt-del-mode-card">
+        <label class="opt-del-mode-label">
+          <input type="checkbox" id="opt-del-permanent" />
+          <div>
+            <strong>Permanently delete (skip Recycle Bin)</strong>
+            <span id="opt-del-mode-sub">Off: safely moves items to the Windows Recycle Bin where they can be restored.</span>
+          </div>
+        </label>
       </div>
       <div id="opt-del-perm-note" class="opt-del-perm-note hidden">
-        Permanent deletion bypasses the Windows Recycle Bin and cannot be undone. Double-check every path above before continuing.
+        Permanent deletion bypasses the Windows Recycle Bin and cannot be undone. Double-check every item above before continuing.
       </div>
       <div class="modal-actions">
         <button class="btn-ghost" id="opt-del-cancel">Cancel</button>
@@ -1184,6 +1248,7 @@
       <tr><td><kbd>Space</kbd></td><td>Optimizer: cycle active row mark</td></tr>
       <tr><td><kbd>O</kbd> / <kbd>D</kbd></td><td>Optimizer: toggle Optimize / Delete mark</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>..<kbd>7</kbd></td><td>Switch view</td></tr>
+      <tr><td><kbd>Ctrl+B</kbd></td><td>Collapse / expand sidebar menu</td></tr>
       <tr><td><kbd>Esc</kbd></td><td>Close dialogs / menus / clear selection</td></tr>
       <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>
     </table>

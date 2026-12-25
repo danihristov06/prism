@@ -72,6 +72,7 @@ fn dispatch_api(
     match method {
         "cancel_task" => {
             let _ = scanner::cancel_cold_scan();
+            settings_win::cancel_benchmark();
             prism_cli::cancel_task(task_state)
         }
         "start_compress" => prism_cli::start_compress(task_state.clone(), emit.clone(), args),
