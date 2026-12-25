@@ -659,6 +659,115 @@ def _suite_e_telemetry_and_corruption(td: str) -> dict:
     return results
 
 
+def _suite_f_streaming_repack(td):
+    """Verify native streaming repack (`prism r`) for ZIP, TAR, TAR.GZ, GZ, CRC reject, and Zip-Slip."""
+    import gzip
+    import io
+    import tarfile
+    import zipfile
+
+    results = {}
+
+    # 1. ZIP (Store + Deflate + nested dirs + Zip-Slip entry ignored)
+    t0 = time.perf_counter()
+    zpath = os.path.join(td, "repack_test.zip")
+    zout = os.path.join(td, "repack_test.prism")
+    zext = os.path.join(td, "repack_zip_ext")
+    p_xml = (b"<sensor name=\"temp\" value=\"42.5\"/>\n") * 2500
+    p_txt = (b"PRISM_STREAM_REPACK_TEXT_LINE_ABCDEF0123456789\n") * 2000
+    p_sto = (b"STORED_REPEAT_PAYLOAD_9876543210\n") * 1500
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("sub/a.xml", p_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("sub/b.xml", p_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("notes.txt", p_txt, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("raw/stored.txt", p_sto, compress_type=zipfile.ZIP_STORED)
+        zf.writestr("../evil_escape.txt", b"should_be_dropped", compress_type=zipfile.ZIP_DEFLATED)
+    rc, out, _ = _run_prism_affined(["r", "--level", "5", "--threads", "2", "-y", zpath, zout])
+    assert rc == 0, f"prism r zip failed: {out}"
+    rc_t, out_t, _ = _run_prism_affined(["t", zout, "--sha256"])
+    assert rc_t == 0, f"prism t repacked zip failed: {out_t}"
+    rc_d, out_d, _ = _run_prism_affined(["d", zout, zext, "-y"])
+    assert rc_d == 0, f"prism d repacked zip failed: {out_d}"
+    assert not os.path.exists(os.path.join(td, "evil_escape.txt")), "Zip-Slip escaped!"
+    assert not os.path.exists(os.path.join(zext, "evil_escape.txt")), "Zip-Slip entry should be dropped!"
+    assert open(os.path.join(zext, "sub", "a.xml"), "rb").read() == p_xml
+    assert open(os.path.join(zext, "sub", "b.xml"), "rb").read() == p_xml
+    assert open(os.path.join(zext, "notes.txt"), "rb").read() == p_txt
+    assert open(os.path.join(zext, "raw", "stored.txt"), "rb").read() == p_sto
+    assert os.path.getsize(zout) < os.path.getsize(zpath), "Repacked ZIP should be smaller"
+    results["repack_zip_stream"] = {
+        "ok": True,
+        "orig_bytes": os.path.getsize(zpath),
+        "comp_bytes": os.path.getsize(zout),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 2. Corrupted ZIP CRC-32 must fail
+    t0 = time.perf_counter()
+    bad_z = os.path.join(td, "bad_crc.zip")
+    bad_out = os.path.join(td, "bad_crc.prism")
+    with zipfile.ZipFile(bad_z, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("hello.txt", b"hello crc world")
+    raw = bytearray(open(bad_z, "rb").read())
+    pos = raw.find(b"hello crc world")
+    assert pos >= 0
+    raw[pos] ^= 0x55
+    open(bad_z, "wb").write(raw)
+    rc_bad, _, _ = _run_prism_affined(["r", "--level", "1", "-y", bad_z, bad_out])
+    assert rc_bad != 0, "Corrupted ZIP CRC-32 must fail repack"
+    assert not os.path.exists(bad_out), "Failed repack must not leave output file"
+    results["repack_zip_bad_crc"] = {
+        "ok": True,
+        "orig_bytes": len(raw),
+        "comp_bytes": len(raw),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 3. TAR & TAR.GZ & plain GZ
+    t0 = time.perf_counter()
+    tpath = os.path.join(td, "repack_test.tar")
+    tgzpath = os.path.join(td, "repack_test.tar.gz")
+    gzpath = os.path.join(td, "single.log.gz")
+    with tarfile.open(tpath, "w") as tf:
+        for nm, body in [("dir/a.xml", p_xml), ("dir/b.txt", p_txt)]:
+            ti = tarfile.TarInfo(nm)
+            ti.size = len(body)
+            tf.addfile(ti, io.BytesIO(body))
+    with open(tpath, "rb") as fi, gzip.open(tgzpath, "wb") as fo:
+        fo.write(fi.read())
+    with gzip.open(gzpath, "wb") as fo:
+        fo.write(p_txt)
+
+    tout = os.path.join(td, "repack_tar.prism")
+    text = os.path.join(td, "repack_tar_ext")
+    assert _run_prism_affined(["r", "--level", "5", "-y", tpath, tout])[0] == 0
+    assert _run_prism_affined(["d", tout, text, "-y"])[0] == 0
+    assert open(os.path.join(text, "dir", "a.xml"), "rb").read() == p_xml
+    assert open(os.path.join(text, "dir", "b.txt"), "rb").read() == p_txt
+
+    tgzout = os.path.join(td, "repack_tgz.prism")
+    tgzext = os.path.join(td, "repack_tgz_ext")
+    assert _run_prism_affined(["r", "--level", "5", "-y", tgzpath, tgzout])[0] == 0
+    assert _run_prism_affined(["d", tgzout, tgzext, "-y"])[0] == 0
+    assert open(os.path.join(tgzext, "dir", "a.xml"), "rb").read() == p_xml
+    assert open(os.path.join(tgzext, "dir", "b.txt"), "rb").read() == p_txt
+
+    gzout = os.path.join(td, "repack_gz.prism")
+    gzext = os.path.join(td, "repack_gz_ext")
+    assert _run_prism_affined(["r", "--level", "5", "-y", gzpath, gzout])[0] == 0
+    assert _run_prism_affined(["d", gzout, gzext, "-y"])[0] == 0
+    assert open(os.path.join(gzext, "single.log"), "rb").read() == p_txt
+
+    results["repack_tar_gz_stream"] = {
+        "ok": True,
+        "orig_bytes": os.path.getsize(tgzpath),
+        "comp_bytes": os.path.getsize(tgzout),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--save-baseline", action="store_true")
@@ -676,6 +785,7 @@ def main():
         all_res.update(_suite_c_media_throughput(td))
         all_res.update(_suite_d_integration())
         all_res.update(_suite_e_telemetry_and_corruption(td))
+        all_res.update(_suite_f_streaming_repack(td))
     finally:
         shutil.rmtree(td, ignore_errors=True)
 

@@ -286,7 +286,7 @@ const apiMock = new Proxy({}, {
   get(_, prop) {
     return async (...args) => {
       apiCalls.push({ method: String(prop), args });
-      if (prop === "get_settings") return { ok: true, app_version: "2.0.7", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", settings: { app_version: "2.0.7", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask" } };
+      if (prop === "get_settings") return { ok: true, app_version: "2.0.8", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", settings: { app_version: "2.0.8", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask" } };
       if (prop === "get_fs_roots") return { ok: true, roots: [{ name: "C:\\", path: "C:\\" }] };
       if (prop === "list_dir") return { ok: true, path: "C:\\", parent: "", items: [] };
       if (prop === "get_quick_folders" || prop === "get_drives") return [];
@@ -1263,6 +1263,33 @@ await tick();
 assert.ok(apiCalls.some((c) => c.method === "start_custom_benchmark" && c.args[0] === "__builtin_quick__"), "Clicking #btn-bench-quick must call start_custom_benchmark('__builtin_quick__')");
 sandbox.pywebview.api = realApiV;
 console.log("[PASS] 11.5 Vault actions and Benchmarks default Run tab + Quick Test work.");
+
+// 11.6 #opt-select-all styled 4-state cycle: none -> act -> delete -> all -> none
+const mixOpt = { path: "C:\\Users\\Test\\Mix\\old_game", name: "old_game", category: "cold_folder", action_type: "archive_prism", safety_tier: "safe", confidence: 90, is_dir: true, size_bytes: 500e6, est_saved_bytes: 200e6, savings_pct: 40 };
+const mixDel = { path: "C:\\Users\\Test\\Mix\\temp_cache", name: "temp_cache", category: "temp_cache", action_type: "delete_safe", safety_tier: "safe", confidence: 92, is_dir: true, size_bytes: 100e6, est_saved_bytes: 100e6, savings_pct: 100 };
+ev("scan_done", { ok: true, candidates: [mixOpt, mixDel], total_reclaimable_bytes: 300e6, stats: { scanned_files: 2, scanned_bytes: 600e6 } });
+inCtx("optClearAllMarks(); renderOptTable();");
+const saBtn = mockDocument.getElementById("opt-select-all");
+assert.equal(saBtn.tagName, "BUTTON", "#opt-select-all should be a styled button matching .opt-tick");
+assert.equal(saBtn.dataset.cycleState, "none", "Initial cycle state must be none");
+saBtn.click(); // 1st click: non-delete items only (act)
+assert.equal(saBtn.dataset.cycleState, "act", "1st click must enter act state");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixOpt.path)})`), "act", "1st click must mark optimizable item as act");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixDel.path)})`), "none", "1st click must NOT mark delete-only item");
+saBtn.click(); // 2nd click: ONLY delete items
+assert.equal(saBtn.dataset.cycleState, "delete", "2nd click must enter delete state");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixOpt.path)})`), "none", "2nd click must unmark optimizable item");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixDel.path)})`), "delete", "2nd click must mark delete-only item as delete");
+saBtn.click(); // 3rd click: ALL items
+assert.equal(saBtn.dataset.cycleState, "all", "3rd click must enter all state");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixOpt.path)})`), "act", "3rd click must mark optimizable item as act");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixDel.path)})`), "delete", "3rd click must mark delete-only item as delete");
+assert.equal(inCtx("optGetMarkedItems('act').length"), 1, "Even in 'all' state, Act on Optimize must include only optimizable items");
+saBtn.click(); // 4th click: Clear all
+assert.equal(saBtn.dataset.cycleState, "none", "4th click must clear back to none");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixOpt.path)})`), "none");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(mixDel.path)})`), "none");
+console.log("[PASS] 11.6 #opt-select-all styled 4-state cycle (none -> act -> delete -> all -> none) works.");
 
 console.log("ALL UI E2E TESTS PASSED!");
 process.exit(0);

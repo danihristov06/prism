@@ -1204,6 +1204,12 @@ function optTickSvg(mark) {
   if (mark === "delete") {
     return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="2.5 4.5 13.5 4.5"/><path d="M5.5 4.5V3a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.5"/><path d="M4 4.5l.7 8.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.7-8.5"/></svg>`;
   }
+  if (mark === "all") {
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1.8 8.5 4.8 11.5 10 5"/><polyline points="7.5 11.5 14 4.5"/></svg>`;
+  }
+  if (mark === "mixed") {
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>`;
+  }
   return "";
 }
 
@@ -1222,18 +1228,45 @@ function syncOptSelectAll(filtered) {
   const selAll = document.getElementById("opt-select-all");
   if (!selAll) return;
   optSyncLegacySelection();
-  const list = (filtered || getFilteredOptCandidates()).filter((c) => optCanOptimize(c));
-  if (!list.length) {
-    selAll.checked = false;
-    selAll.indeterminate = false;
-    return;
+  const list = filtered || getFilteredOptCandidates();
+  const optList = list.filter((c) => optCanOptimize(c));
+  const delList = list.filter((c) => optIsDeleteOnly(c));
+  let optAct = 0;
+  let optDel = 0;
+  let delMarked = 0;
+  for (const c of optList) {
+    const m = optGetMark(c.path);
+    if (m === "act") optAct++;
+    else if (m === "delete") optDel++;
   }
-  let checkedCount = 0;
-  for (const c of list) {
-    if (optGetMark(c.path) === "act") checkedCount++;
+  for (const c of delList) {
+    if (optGetMark(c.path) === "delete") delMarked++;
   }
-  selAll.checked = checkedCount === list.length;
-  selAll.indeterminate = checkedCount > 0 && checkedCount < list.length;
+  const totalMarked = optAct + optDel + delMarked;
+  let cycleState = "none";
+  if (totalMarked === 0) {
+    cycleState = "none";
+  } else if (optList.length > 0 && optAct === optList.length && delMarked === 0 && optDel === 0) {
+    cycleState = "act";
+  } else if (delList.length > 0 && delMarked === delList.length && optAct === 0 && optDel === 0) {
+    cycleState = "delete";
+  } else if ((optList.length === 0 || optAct === optList.length) && (delList.length === 0 || delMarked === delList.length) && optDel === 0 && totalMarked === list.length) {
+    cycleState = "all";
+  } else {
+    cycleState = "mixed";
+  }
+  selAll.dataset.cycleState = cycleState;
+  selAll.classList.remove("opt-tick-none", "opt-tick-act", "opt-tick-delete", "opt-tick-all", "opt-tick-mixed");
+  selAll.classList.add(`opt-tick-${cycleState}`);
+  selAll.innerHTML = optTickSvg(cycleState);
+  const tips = {
+    none: "None selected — click to select all Optimize items (excluding delete-only)",
+    act: "Optimize items selected — click to select ONLY delete-only items",
+    delete: "Delete-only items selected — click to select ALL items",
+    all: "All items selected — click to clear selection",
+    mixed: "Custom selection — click to select all Optimize items (excluding delete-only)",
+  };
+  selAll.title = tips[cycleState] || tips.none;
 }
 
 function updateOptActionButtons() {
@@ -2987,11 +3020,29 @@ window.addEventListener("pywebviewready", async () => {
     }
     document.getElementById("opt-advanced-opts").classList.toggle("hidden");
   };
-  document.getElementById("opt-select-all").onchange = (e) => {
-    const checked = e.target.checked;
-    for (const c of getFilteredOptCandidates()) {
-      if (checked) {
-        if (optCanOptimize(c)) optSetMark(c.path, "act");
+  document.getElementById("opt-select-all").onclick = () => {
+    const selAll = document.getElementById("opt-select-all");
+    const list = getFilteredOptCandidates();
+    const optList = list.filter((c) => optCanOptimize(c));
+    const delList = list.filter((c) => optIsDeleteOnly(c));
+    const cur = selAll.dataset.cycleState || "none";
+    let next = "none";
+    if (cur === "none" || cur === "mixed") {
+      next = optList.length > 0 ? "act" : (delList.length > 0 ? "delete" : "none");
+    } else if (cur === "act") {
+      next = delList.length > 0 ? "delete" : "none";
+    } else if (cur === "delete") {
+      next = optList.length > 0 ? "all" : "none";
+    } else {
+      next = "none";
+    }
+    for (const c of list) {
+      if (next === "act") {
+        optSetMark(c.path, optCanOptimize(c) ? "act" : "none");
+      } else if (next === "delete") {
+        optSetMark(c.path, optIsDeleteOnly(c) ? "delete" : "none");
+      } else if (next === "all") {
+        optSetMark(c.path, optCanOptimize(c) ? "act" : "delete");
       } else {
         optSetMark(c.path, "none");
       }
@@ -3039,7 +3090,7 @@ window.addEventListener("pywebviewready", async () => {
 
     if (mediaItems.length) {
       const mediaPaths = mediaItems.map((it) => it.path);
-      const reencPolicy = conf.origPolicy === "keep" ? "folder" : "inplace";
+      const reencPolicy = conf.origPolicy === "keep" ? "folder" : conf.origPolicy;
       let mRes = null;
       try {
         mRes = await api().reencode_optimizer_items(mediaPaths, imgMode, vidMode, reencPolicy, conf.outDir || "", true);
@@ -3049,7 +3100,8 @@ window.addEventListener("pywebviewready", async () => {
       if (mRes && mRes.ok) {
         const doneMedia = Array.isArray(mRes.done_paths) ? mRes.done_paths : mediaPaths;
         await removeCompletedFromScan(doneMedia);
-        toast(`Re-encoded ${mRes.converted_count || doneMedia.length} media item(s), saved ${fmtBytes(mRes.saved_bytes || 0)}.`, "success");
+        const recNote = mRes.recycled_count > 0 ? ` (${mRes.recycled_count} original(s) sent to Recycle Bin)` : "";
+        toast(`Re-encoded ${mRes.converted_count || doneMedia.length} media item(s), saved ${fmtBytes(mRes.saved_bytes || 0)}${recNote}.`, "success");
         if (!archiveItems.length) setStatus(`Re-encoded ${mRes.converted_count || doneMedia.length} item(s)`, null);
       } else if (mRes && !mRes.cancelled) {
         toast(`Media re-encode failed: ${mRes.error || "Unknown error"}`, "error");
@@ -3256,9 +3308,10 @@ window.addEventListener("pywebviewready", async () => {
           <li>Files stay directly viewable/playable; originals are only replaced if the new file is smaller.</li>
           <li>Writes <code>__prism_media_manifest__.json</code> so you can restore original formats anytime.</li>`;
         polEl.innerHTML = `
-          <option value="inplace">Replace originals in-place only when smaller (keeps manifest)</option>
-          <option value="folder">Save re-encoded files to a new folder (keep originals untouched)</option>`;
-        polEl.value = "inplace";
+          <option value="recycle">Replace in-place &amp; move originals to Recycle Bin (Safe &#8212; undoable)</option>
+          <option value="folder">Save re-encoded files to a new folder (keep originals untouched)</option>
+          <option value="delete">Replace in-place &amp; permanently delete originals (Low-Storage)</option>`;
+        polEl.value = lowMode ? "delete" : "recycle";
         outDirEl.value = `${selected[0].path}_optimized`;
       } else {
         const archivePolicies = `
@@ -3324,8 +3377,11 @@ window.addEventListener("pywebviewready", async () => {
     const res = await api().reencode_optimizer_items(paths, imgMode, vidMode, conf.origPolicy, conf.outDir || "", true);
     if (res && res.ok) {
       await removeCompletedFromScan(res.done_paths || paths);
+      const recNote = res.recycled_count > 0 ? ` (${res.recycled_count} original(s) sent to Recycle Bin)` : "";
+      toast(`Re-encoded ${res.converted_count || 0} file(s), freed ${fmtBytes(res.saved_bytes || 0)}${recNote}.`, "success");
       setStatus(`Re-encoded ${res.converted_count || 0} file(s), freed ${fmtBytes(res.saved_bytes || 0)}!`, null);
     } else if (res && !res.cancelled) {
+      toast(`Re-encode failed: ${res.error || "Unknown error"}`, "error");
       setStatus(`Re-encode failed: ${res.error || "Unknown error"}`, null);
     }
   };
@@ -3996,7 +4052,11 @@ function wireShortcuts() {
     if (ctrl && e.key.toLowerCase() === "a") {
       const sa = { explorer: "exp-select-all", optimizer: "opt-select-all" }[activeView()];
       const el = sa && $id(sa);
-      if (el) { e.preventDefault(); el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); }
+      if (el) {
+        e.preventDefault();
+        if (el.tagName === "BUTTON") el.click();
+        else { el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); }
+      }
       return;
     }
     if (e.key === "?" ) { e.preventDefault(); $id("modal-shortcuts").classList.remove("hidden"); }

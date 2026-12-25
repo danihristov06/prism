@@ -832,6 +832,17 @@ kbd {
   background: #da3633; border-color: #da3633; color: #fff;
 }
 .opt-tick.opt-tick-del-only:hover { border-color: #f85149; }
+.opt-tick.opt-tick-header { border-color: rgba(148,163,184,0.45); }
+.opt-tick.opt-tick-all {
+  background: linear-gradient(135deg, #10b981 50%, #da3633 50%);
+  border-color: #10b981;
+  color: #fff;
+}
+.opt-tick.opt-tick-mixed {
+  background: rgba(59,130,246,0.18);
+  border-color: var(--accent);
+  color: var(--accent);
+}
 
 /* Row visual tints for instant scanning */
 .data-table tr[data-opt-state="act"] td { background: rgba(16,185,129,0.08); }

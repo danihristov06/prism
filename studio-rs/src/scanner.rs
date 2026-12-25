@@ -107,7 +107,7 @@ const GAME_ASSET_EXTS: &[&str] = &[
 
 const ACTIVE_DB_EXTS: &[&str] = &["db", "sqlite", "sqlite3", "mdf", "ldf", "vmdk", "vhdx", "vhd"];
 const ENCRYPTED_EXTS: &[&str] = &["hc", "kdbx", "gpg", "pgp", "tc"];
-const REPACK_ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz"];
+const REPACK_ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz", "tgz"];
 const INSTALLER_EXTS: &[&str] = &["exe", "msi", "msix", "iso", "dmg", "zip"];
 const PERSONAL_USER_DIRS: &[&str] = &[
     "pictures",
@@ -340,7 +340,7 @@ fn invalidate_paths_in_cache(cache: &mut ScanCacheData, paths: &[PathBuf]) {
     }
 }
 
-fn invalidate_and_save_paths(paths: &[PathBuf]) {
+pub(crate) fn invalidate_and_save_paths(paths: &[PathBuf]) {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -3925,7 +3925,7 @@ impl Drop for RunningGuard {
     }
 }
 
-fn run_prism_tracked(task_state: &Arc<Mutex<TaskState>>, prism_exe: &Path, args: &[&str]) -> Option<bool> {
+fn run_prism_tracked_code(task_state: &Arc<Mutex<TaskState>>, prism_exe: &Path, args: &[&str]) -> Option<i32> {
     if task_state
         .lock()
         .map(|st| st.cancel_flag.load(Ordering::SeqCst))
@@ -3935,6 +3935,111 @@ fn run_prism_tracked(task_state: &Arc<Mutex<TaskState>>, prism_exe: &Path, args:
     }
     let mut child = new_command_no_window(prism_exe)
         .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Ok(mut st) = task_state.lock() {
+        st.child_pid = Some(child.id());
+    }
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    if let Ok(mut st) = task_state.lock() {
+        st.child_pid = None;
+    }
+    if task_state
+        .lock()
+        .map(|st| st.cancel_flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(code)
+}
+
+fn run_prism_tracked(task_state: &Arc<Mutex<TaskState>>, prism_exe: &Path, args: &[&str]) -> Option<bool> {
+    run_prism_tracked_code(task_state, prism_exe, args).map(|c| c == 0)
+}
+
+fn default_prism_threads() -> String {
+    let s = crate::settings_win::get_settings();
+    if let Some(t) = s.get("default_threads").and_then(|v| v.as_u64()) {
+        if t > 0 {
+            return t.clamp(1, 64).to_string();
+        }
+    }
+    let logical = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4);
+    logical.saturating_sub(2).clamp(1, 16).to_string()
+}
+
+fn is_repackable_archive_path(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    REPACK_ARCHIVE_EXTS.contains(&ext.as_str())
+}
+
+fn repack_output_path(src_path: &Path) -> PathBuf {
+    let name = src_path.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
+    let lower = name.to_ascii_lowercase();
+    let stem = if let Some(s) = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"]
+        .iter()
+        .find(|ext| lower.ends_with(*ext))
+        .map(|ext| &name[..name.len() - ext.len()])
+    {
+        s
+    } else if let Some(s) = [".zip", ".tar", ".gz", ".tgz", ".7z", ".rar"]
+        .iter()
+        .find(|ext| lower.ends_with(*ext))
+        .map(|ext| &name[..name.len() - ext.len()])
+    {
+        s
+    } else {
+        name
+    };
+    let parent = src_path.parent().unwrap_or(Path::new("."));
+    let cand = parent.join(format!("{}.prism", stem));
+    if !cand.exists() {
+        return cand;
+    }
+    let alt = parent.join(format!("{}_repacked.prism", stem));
+    if !alt.exists() {
+        return alt;
+    }
+    for i in 2..100 {
+        let p = parent.join(format!("{}_repacked_{}.prism", stem, i));
+        if !p.exists() {
+            return p;
+        }
+    }
+    parent.join(format!("{}_repacked.prism", stem))
+}
+
+fn extract_archive_fallback(task_state: &Arc<Mutex<TaskState>>, archive: &Path, tmp_dir: &Path) -> Option<bool> {
+    if task_state
+        .lock()
+        .map(|st| st.cancel_flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let sz_exe = crate::media_repack::find_7z_exe();
+    let arch_s = archive.to_string_lossy().to_string();
+    let tmp_s = tmp_dir.to_string_lossy().to_string();
+    let mut cmd = if !sz_exe.is_empty() {
+        let mut c = new_command_no_window(Path::new(&sz_exe));
+        c.args(["x", &arch_s, &format!("-o{}", tmp_s), "-y", "-mmt=on"]);
+        c
+    } else {
+        let mut c = new_command_no_window(Path::new("tar.exe"));
+        c.args(["-xf", &arch_s, "-C", &tmp_s]);
+        c
+    };
+    let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -3954,6 +4059,100 @@ fn run_prism_tracked(task_state: &Arc<Mutex<TaskState>>, prism_exe: &Path, args:
         return None;
     }
     Some(ok)
+}
+
+enum RepackOutcome {
+    Cancelled,
+    Failed(String),
+}
+
+fn run_repack_archive_tracked(
+    task_state: &Arc<Mutex<TaskState>>,
+    exe: &Path,
+    src_path: &Path,
+    out_archive: &Path,
+    orig_size: u64,
+    lvl_str: &str,
+    threads_str: &str,
+) -> Result<u64, RepackOutcome> {
+    let src_s = src_path.to_string_lossy().to_string();
+    let out_s = out_archive.to_string_lossy().to_string();
+    let code = run_prism_tracked_code(
+        task_state,
+        exe,
+        &["r", &src_s, &out_s, "--level", lvl_str, "--threads", threads_str, "-y"],
+    );
+    let comp_ok = match code {
+        None => {
+            let _ = fs::remove_file(out_archive);
+            return Err(RepackOutcome::Cancelled);
+        }
+        Some(0) => true,
+        Some(4) => {
+            let _ = fs::remove_file(out_archive);
+            return Err(RepackOutcome::Failed("Archive is password-protected".to_string()));
+        }
+        Some(3) => {
+            static REPACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = REPACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_dir = std::env::temp_dir().join(format!("prism_repack_{}_{}", std::process::id(), seq));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let _ = fs::create_dir_all(&tmp_dir);
+            let ext_res = extract_archive_fallback(task_state, src_path, &tmp_dir);
+            let ext_ok = match ext_res {
+                None => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let _ = fs::remove_file(out_archive);
+                    return Err(RepackOutcome::Cancelled);
+                }
+                Some(b) => b,
+            };
+            if !ext_ok {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                let _ = fs::remove_file(out_archive);
+                return Err(RepackOutcome::Failed("Archive extraction failed".to_string()));
+            }
+            let tmp_s = tmp_dir.to_string_lossy().to_string();
+            let c_res = run_prism_tracked(
+                task_state,
+                exe,
+                &["c", &tmp_s, &out_s, "--level", lvl_str, "--threads", threads_str, "-y"],
+            );
+            let _ = fs::remove_dir_all(&tmp_dir);
+            match c_res {
+                None => {
+                    let _ = fs::remove_file(out_archive);
+                    return Err(RepackOutcome::Cancelled);
+                }
+                Some(b) => b,
+            }
+        }
+        Some(_) => false,
+    };
+
+    if !comp_ok {
+        let _ = fs::remove_file(out_archive);
+        return Err(RepackOutcome::Failed("Repack failed".to_string()));
+    }
+    let out_size = fs::metadata(out_archive).map(|m| m.len()).unwrap_or(u64::MAX);
+    if orig_size > 0 && out_size >= orig_size {
+        let _ = fs::remove_file(out_archive);
+        return Err(RepackOutcome::Failed(format!(
+            "Repacked archive ({} B) was not smaller than original ({} B)",
+            out_size, orig_size
+        )));
+    }
+    match run_prism_tracked(task_state, exe, &["t", &out_s, "--sha256", "--threads", threads_str]) {
+        None => {
+            let _ = fs::remove_file(out_archive);
+            Err(RepackOutcome::Cancelled)
+        }
+        Some(true) => Ok(out_size),
+        Some(false) => {
+            let _ = fs::remove_file(out_archive);
+            Err(RepackOutcome::Failed("SHA-256 verification failed".to_string()))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4070,13 +4269,80 @@ fn execute_recommended_actions_inner(
                     "error": "Media optimization requires Re-encode Media action"
                 }));
             }
+            "repack_prism" => {
+                let Some(exe) = prism_exe else {
+                    failed.push(json!({ "path": path_str, "error": "prism.exe not found" }));
+                    continue;
+                };
+                let threads_str = default_prism_threads();
+                let out_archive = repack_output_path(src_path);
+                match run_repack_archive_tracked(task_state, exe, src_path, &out_archive, orig_size, &lvl_str, &threads_str) {
+                    Ok(out_size) => {
+                        if dispose_original(src_path, recycle_originals, permanent_delete) {
+                            done_paths.push(path_str.to_string());
+                            saved_bytes = saved_bytes.saturating_add(orig_size.saturating_sub(out_size));
+                        } else {
+                            failed.push(json!({ "path": path_str, "error": "Failed to recycle original after archive verification" }));
+                        }
+                    }
+                    Err(RepackOutcome::Cancelled) => {
+                        return json!({
+                            "ok": false,
+                            "task": "execute_recommended_actions",
+                            "cancelled": true,
+                            "completed": done_paths.len(),
+                            "done_paths": done_paths,
+                            "failed_count": failed.len(),
+                            "failed": failed,
+                            "saved_bytes": saved_bytes,
+                            "error": "Cancelled",
+                            "elapsed": t_all.elapsed().as_secs_f64()
+                        });
+                    }
+                    Err(RepackOutcome::Failed(err_msg)) => {
+                        failed.push(json!({ "path": path_str, "error": err_msg }));
+                    }
+                }
+            }
             _ => {
                 let Some(exe) = prism_exe else {
                     failed.push(json!({ "path": path_str, "error": "prism.exe not found" }));
                     continue;
                 };
+                let threads_str = default_prism_threads();
+                if is_repackable_archive_path(src_path) {
+                    let out_archive = repack_output_path(src_path);
+                    match run_repack_archive_tracked(task_state, exe, src_path, &out_archive, orig_size, &lvl_str, &threads_str) {
+                        Ok(out_size) => {
+                            if dispose_original(src_path, recycle_originals, permanent_delete) {
+                                done_paths.push(path_str.to_string());
+                                saved_bytes = saved_bytes.saturating_add(orig_size.saturating_sub(out_size));
+                            } else {
+                                failed.push(json!({ "path": path_str, "error": "Failed to recycle original after archive verification" }));
+                            }
+                        }
+                        Err(RepackOutcome::Cancelled) => {
+                            return json!({
+                                "ok": false,
+                                "task": "execute_recommended_actions",
+                                "cancelled": true,
+                                "completed": done_paths.len(),
+                                "done_paths": done_paths,
+                                "failed_count": failed.len(),
+                                "failed": failed,
+                                "saved_bytes": saved_bytes,
+                                "error": "Cancelled",
+                                "elapsed": t_all.elapsed().as_secs_f64()
+                            });
+                        }
+                        Err(RepackOutcome::Failed(err_msg)) => {
+                            failed.push(json!({ "path": path_str, "error": err_msg }));
+                        }
+                    }
+                    continue;
+                }
                 let out_archive = format!("{}.prism", path_str);
-                let comp_res = run_prism_tracked(task_state, exe, &["c", path_str, &out_archive, "-l", &lvl_str]);
+                let comp_res = run_prism_tracked(task_state, exe, &["c", path_str, &out_archive, "--level", &lvl_str, "--threads", &threads_str, "-y"]);
                 let Some(comp_ok) = comp_res else {
                     let _ = fs::remove_file(&out_archive);
                     return json!({
@@ -4096,7 +4362,7 @@ fn execute_recommended_actions_inner(
                 let out_size = fs::metadata(&out_archive).map(|m| m.len()).unwrap_or(u64::MAX);
                 let smaller = orig_size == 0 || out_size < orig_size;
                 let verified = if comp_ok && smaller {
-                    match run_prism_tracked(task_state, exe, &["t", &out_archive, "--sha256"]) {
+                    match run_prism_tracked(task_state, exe, &["t", &out_archive, "--sha256", "--threads", &threads_str]) {
                         Some(v) => v,
                         None => {
                             let _ = fs::remove_file(&out_archive);
@@ -4242,6 +4508,7 @@ pub fn compress_cold_items(emit: EventEmitter, args: Vec<Value>) -> Value {
 
     let t_all = Instant::now();
     let lvl_str = level.to_string();
+    let threads_str = default_prism_threads();
     let mut results = Vec::new();
     for (idx, item) in items.iter().enumerate() {
         let src_path = Path::new(item);
@@ -4249,11 +4516,23 @@ pub fn compress_cold_items(emit: EventEmitter, args: Vec<Value>) -> Value {
             results.push(json!({ "ok": false, "path": item, "error": "Protected path" }));
             continue;
         }
-        let out = format!("{}.prism", item);
+        let is_repack = is_repackable_archive_path(src_path);
+        let out_pb = if is_repack {
+            repack_output_path(src_path)
+        } else {
+            PathBuf::from(format!("{}.prism", item))
+        };
+        let out = out_pb.to_string_lossy().to_string();
         let orig_size = dir_size_bytes(src_path);
-        let status = new_command_no_window(&prism_exe)
-            .args(["c", item, &out, "-l", &lvl_str])
-            .output();
+        let status = if is_repack {
+            new_command_no_window(&prism_exe)
+                .args(["r", item, &out, "--level", &lvl_str, "--threads", &threads_str, "-y"])
+                .output()
+        } else {
+            new_command_no_window(&prism_exe)
+                .args(["c", item, &out, "--level", &lvl_str, "--threads", &threads_str, "-y"])
+                .output()
+        };
         let comp_ok = matches!(status, Ok(ref o) if o.status.success());
         let out_size = fs::metadata(&out).map(|m| m.len()).unwrap_or(u64::MAX);
         let ok = comp_ok && (orig_size == 0 || out_size < orig_size) && verify_prism_sha256(&prism_exe, &out);
@@ -4325,13 +4604,17 @@ pub fn compress_cold_together(emit: EventEmitter, args: Vec<Value>) -> Value {
         .fold(0u64, |acc, v| acc.saturating_add(v));
 
     let lvl_str = level.to_string();
+    let threads_str = default_prism_threads();
     let mut cmd_args = vec!["c".to_string()];
     for item in &items {
         cmd_args.push(item.clone());
     }
     cmd_args.push(out_path.clone());
-    cmd_args.push("-l".to_string());
+    cmd_args.push("--level".to_string());
     cmd_args.push(lvl_str);
+    cmd_args.push("--threads".to_string());
+    cmd_args.push(threads_str);
+    cmd_args.push("-y".to_string());
 
     let t_all = Instant::now();
     let out = new_command_no_window(&prism_exe).args(&cmd_args).output();
@@ -5851,6 +6134,72 @@ mod tests {
             .expect("app-setup-x64.exe candidate");
         assert_eq!(setup_c["safety_tier"], json!("safe"));
         assert!(setup_c["confidence"].as_u64().unwrap() >= 70);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_execute_recommended_actions_repack_zip_repacks_and_shrinks() {
+        let Some(prism_exe) = find_prism_exe() else {
+            return;
+        };
+        let tmp = make_temp_dir("repack_zip_action");
+        let zip_path = tmp.join("sample_bundle.zip");
+        // Build a valid deflated ZIP with multiple highly compressible files via Python zipfile
+        let py_script = format!(
+            "import zipfile; z=zipfile.ZipFile(r'{}','w',compression=zipfile.ZIP_DEFLATED,compresslevel=6); z.writestr('docs/a.xml', ('<item id=\"1\" name=\"alpha\"/>\\n'*4000)); z.writestr('docs/b.xml', ('<item id=\"1\" name=\"alpha\"/>\\n'*4000)); z.writestr('src/app.txt', ('PRISM repack test payload line 1234567890\\n'*3000)); z.writestr('raw/stored.txt', ('STORED_CHUNK_REPEAT_'*2000), compress_type=zipfile.ZIP_STORED); z.close()",
+            zip_path.to_string_lossy()
+        );
+        let py_ok = new_command_no_window(Path::new("python"))
+            .args(["-c", &py_script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(py_ok, "failed to create test zip");
+        let orig_zip_len = fs::metadata(&zip_path).unwrap().len();
+        assert!(orig_zip_len > 0);
+
+        let task_state = Arc::new(Mutex::new(TaskState::default()));
+        let items = vec![json!({
+            "path": zip_path.to_string_lossy().to_string(),
+            "action_type": "repack_prism",
+            "name": "sample_bundle.zip"
+        })];
+        let res = execute_recommended_actions_inner(
+            &task_state,
+            &noop_emitter(),
+            &items,
+            5,
+            false,
+            false,
+            Some(&prism_exe),
+        );
+        assert_eq!(res["ok"], json!(true), "repack failed: {}", res);
+        let out_prism = tmp.join("sample_bundle.prism");
+        assert!(out_prism.is_file(), "expected sample_bundle.prism");
+        let new_len = fs::metadata(&out_prism).unwrap().len();
+        assert!(
+            new_len < orig_zip_len,
+            "expected repacked prism ({}) < orig zip ({})",
+            new_len,
+            orig_zip_len
+        );
+        let ext_dir = tmp.join("ext");
+        let d_ok = new_command_no_window(&prism_exe)
+            .args([
+                "d",
+                out_prism.to_string_lossy().as_ref(),
+                ext_dir.to_string_lossy().as_ref(),
+                "-y",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(d_ok, "failed to extract repacked prism");
+        assert!(ext_dir.join("docs").join("a.xml").is_file());
+        assert!(ext_dir.join("docs").join("b.xml").is_file());
+        assert!(ext_dir.join("src").join("app.txt").is_file());
+        assert!(ext_dir.join("raw").join("stored.txt").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
     }

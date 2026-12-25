@@ -38,6 +38,7 @@
 #include "prism_precond.hpp"
 #include "prism_codecs.hpp"
 #include "prism_precond_formats.hpp"
+#include "prism_repack.hpp"
 
 namespace fs = std::filesystem;
 
@@ -2154,7 +2155,35 @@ struct DirectFileKey {
     uint64_t src_offset = 0;
     bool is_virtual = false;
     std::vector<uint8_t> cached_data;
+    bool is_zip_entry = false;
+    uint16_t zip_method = 0;
+    uint64_t zip_data_off = 0;
+    uint64_t zip_comp_size = 0;
+    uint32_t zip_crc32 = 0;
 };
+
+inline void sort_direct_file_keys(std::vector<DirectFileKey>& files) {
+    auto basename_stem = [](const std::string& rel) -> std::string_view {
+        size_t slash = rel.find_last_of("/\\");
+        size_t start = (slash == std::string::npos) ? 0 : slash + 1;
+        size_t dot = rel.find_last_of('.');
+        size_t end = (dot != std::string::npos && dot > start) ? dot : rel.size();
+        return std::string_view(rel.data() + start, end - start);
+    };
+    std::sort(files.begin(), files.end(), [&](const DirectFileKey& a, const DirectFileKey& b) {
+        if (a.ext_rank != b.ext_rank) return a.ext_rank < b.ext_rank;
+        if (a.lower_ext != b.lower_ext) return a.lower_ext < b.lower_ext;
+        std::string_view sa = basename_stem(a.rel_str);
+        std::string_view sb = basename_stem(b.rel_str);
+        if (sa != sb) return sa < sb;
+        if (a.fsize != b.fsize) return a.fsize < b.fsize;
+        return a.rel_str < b.rel_str;
+    });
+
+    for (auto& fk : files) {
+        if (fk.rel_str.size() > 65535) throw std::runtime_error("File path too long");
+    }
+}
 
 inline void walk_and_sort_directory(
     const fs::path& root_dir,
@@ -2223,26 +2252,7 @@ inline void walk_and_sort_directory(
     }
 #endif
 
-    auto basename_stem = [](const std::string& rel) -> std::string_view {
-        size_t slash = rel.find_last_of("/\\");
-        size_t start = (slash == std::string::npos) ? 0 : slash + 1;
-        size_t dot = rel.find_last_of('.');
-        size_t end = (dot != std::string::npos && dot > start) ? dot : rel.size();
-        return std::string_view(rel.data() + start, end - start);
-    };
-    std::sort(files.begin(), files.end(), [&](const DirectFileKey& a, const DirectFileKey& b) {
-        if (a.ext_rank != b.ext_rank) return a.ext_rank < b.ext_rank;
-        if (a.lower_ext != b.lower_ext) return a.lower_ext < b.lower_ext;
-        std::string_view sa = basename_stem(a.rel_str);
-        std::string_view sb = basename_stem(b.rel_str);
-        if (sa != sb) return sa < sb;
-        if (a.fsize != b.fsize) return a.fsize < b.fsize;
-        return a.rel_str < b.rel_str;
-    });
-
-    for (auto& fk : files) {
-        if (fk.rel_str.size() > 65535) throw std::runtime_error("File path too long");
-    }
+    sort_direct_file_keys(files);
 }
 
 inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
@@ -2253,7 +2263,9 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
     bool emit_pack_prog,
     uint64_t global_total_bytes,
     std::atomic<uint64_t>& global_packed_bytes,
-    int max_io_threads = 0)
+    int max_io_threads = 0,
+    const uint8_t* zip_mmap_base = nullptr,
+    size_t zip_mmap_size = 0)
 {
     size_t n_files = e_idx - s_idx;
     size_t total_size = 8;
@@ -2270,19 +2282,34 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
     int io_limit = (max_io_threads > 0) ? max_io_threads : std::min(codecs::worker_thread_limit(), 8);
     if (io_limit < 1) io_limit = 1;
 
-    // Pass 1: tiered 16 KB -> 256 KB probing + prefix caching (single handle open)
+    // Pass 1: tiered 16 KB -> 256 KB probing + prefix caching (single handle open or single ZIP inflate)
     {
         std::atomic<uint64_t> cached_bytes{0};
+        std::atomic<bool> pass1_err{false};
+        std::string pass1_err_msg;
         const uint64_t cache_cap = std::min<uint64_t>(768ULL << 20, codecs::compute_ram_budget() / 3ULL);
+        const bool is_zip_mode = (zip_mmap_base != nullptr);
         codecs::ThreadBorrow tb(io_limit);
-        #pragma omp parallel for num_threads(tb.total()) schedule(dynamic, 16) if(tb.total() > 1 && n_files >= 16)
+        #pragma omp parallel for num_threads(tb.total()) schedule(dynamic, 4) if(tb.total() > 1 && (is_zip_mode ? n_files >= 2 : n_files >= 16))
         for (int k = 0; k < static_cast<int>(n_files); ++k) {
+            if (pass1_err.load(std::memory_order_relaxed)) continue;
             auto& fk = files[s_idx + static_cast<size_t>(k)];
-            if (fk.is_virtual) {
+            if (fk.is_virtual && fk.rel_str == "__prism_split_manifest__.tsv") {
                 fk.b_id = precond::BUCKET_TEXT;
                 continue;
             }
             if (fk.fsize == 0) {
+                if (fk.is_zip_entry && zip_mmap_base != nullptr) {
+                    size_t zw = 0;
+                    std::string zerr;
+                    if (fk.zip_data_off > zip_mmap_size || fk.zip_comp_size > zip_mmap_size - fk.zip_data_off ||
+                        !repack::zip_inflate_entry(zip_mmap_base + fk.zip_data_off, fk.zip_comp_size, fk.zip_method, nullptr, 0, zw, true, fk.zip_crc32, 0, zerr)) {
+                        #pragma omp critical
+                        {
+                            if (!pass1_err.exchange(true)) pass1_err_msg = zerr.empty() ? ("Corrupt empty ZIP entry: " + fk.rel_str) : zerr;
+                        }
+                    }
+                }
                 fk.b_id = precond::BUCKET_BINARY;
                 continue;
             }
@@ -2291,6 +2318,7 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
             std::vector<uint8_t> probe;
             size_t got_total = 0;
             bool decided = false;
+            bool full_zip_cached = false;
             precond::TarBucketId b_id = precond::BUCKET_BINARY;
 
             auto try_fast_tier1 = [&](const uint8_t* fdata, size_t plen, uint64_t fsize, precond::TarBucketId& out_id) -> bool {
@@ -2327,6 +2355,72 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                 return false;
             };
 
+            if (fk.is_virtual) {
+                got_total = std::min<size_t>(fk.cached_data.size(), full_probe_cap);
+                if (got_total > 0) {
+                    probe.assign(fk.cached_data.begin(), fk.cached_data.begin() + static_cast<std::ptrdiff_t>(got_total));
+                    if (fk.fsize > 262144ULL) {
+                        decided = try_fast_tier1(probe.data(), std::min<size_t>(got_total, tier1_cap), fk.fsize, b_id);
+                    }
+                }
+            } else if (fk.is_zip_entry && zip_mmap_base != nullptr) {
+                if (fk.zip_data_off > zip_mmap_size || fk.zip_comp_size > zip_mmap_size - fk.zip_data_off) {
+                    #pragma omp critical
+                    {
+                        if (!pass1_err.exchange(true)) pass1_err_msg = "ZIP entry out of bounds: " + fk.rel_str;
+                    }
+                    continue;
+                }
+                const uint8_t* zsrc = zip_mmap_base + fk.zip_data_off;
+                constexpr uint64_t FULL_CACHE_ENTRY_CAP = 16ULL << 20;
+                bool reserve_full = false;
+                if (fk.fsize <= FULL_CACHE_ENTRY_CAP) {
+                    uint64_t cur = cached_bytes.load(std::memory_order_relaxed);
+                    if (cur + fk.fsize <= cache_cap &&
+                        cached_bytes.fetch_add(fk.fsize, std::memory_order_relaxed) + fk.fsize <= cache_cap) {
+                        reserve_full = true;
+                    }
+                }
+                if (reserve_full) {
+                    // Single-pass inflate + CRC-32 verify directly into cached buffer (1.00x inflate work!)
+                    probe.resize(static_cast<size_t>(fk.fsize));
+                    std::string zerr;
+                    if (!repack::zip_inflate_entry(zsrc, fk.zip_comp_size, fk.zip_method, probe.data(), probe.size(), got_total, true, fk.zip_crc32, fk.fsize, zerr)) {
+                        #pragma omp critical
+                        {
+                            if (!pass1_err.exchange(true)) pass1_err_msg = "Failed to inflate " + fk.rel_str + ": " + zerr;
+                        }
+                        continue;
+                    }
+                    full_zip_cached = true;
+                    if (fk.fsize > 262144ULL && got_total > 0) {
+                        decided = try_fast_tier1(probe.data(), std::min<size_t>(got_total, tier1_cap), fk.fsize, b_id);
+                    }
+                } else {
+                    probe.resize(tier1_cap);
+                    std::string zerr;
+                    if (!repack::zip_inflate_entry(zsrc, fk.zip_comp_size, fk.zip_method, probe.data(), tier1_cap, got_total, false, fk.zip_crc32, fk.fsize, zerr)) {
+                        #pragma omp critical
+                        {
+                            if (!pass1_err.exchange(true)) pass1_err_msg = "Failed to probe " + fk.rel_str + ": " + zerr;
+                        }
+                        continue;
+                    }
+                    if (fk.fsize > 262144ULL && got_total > 0) {
+                        decided = try_fast_tier1(probe.data(), got_total, fk.fsize, b_id);
+                    }
+                    if (!decided && got_total == tier1_cap && full_probe_cap > tier1_cap) {
+                        probe.resize(full_probe_cap);
+                        if (!repack::zip_inflate_entry(zsrc, fk.zip_comp_size, fk.zip_method, probe.data(), full_probe_cap, got_total, false, fk.zip_crc32, fk.fsize, zerr)) {
+                            #pragma omp critical
+                            {
+                                if (!pass1_err.exchange(true)) pass1_err_msg = "Failed to probe " + fk.rel_str + ": " + zerr;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            } else {
             probe.resize(tier1_cap);
 #ifdef _WIN32
             HANDLE h = CreateFileW(fk.win_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -2371,6 +2465,7 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                 std::fclose(fp);
             }
 #endif
+            }
             if (!decided) {
                 const uint8_t* fdata = probe.data();
                 const size_t plen = got_total;
@@ -2411,7 +2506,9 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                 }
             }
             fk.b_id = b_id;
-            if (got_total > 0 && got_total <= fk.fsize) {
+            if (full_zip_cached) {
+                fk.cached_data = std::move(probe);
+            } else if (!fk.is_virtual && !fk.is_zip_entry && got_total > 0 && got_total <= fk.fsize) {
                 uint64_t cur = cached_bytes.load(std::memory_order_relaxed);
                 if (cur + got_total <= cache_cap &&
                     cached_bytes.fetch_add(got_total, std::memory_order_relaxed) + got_total <= cache_cap) {
@@ -2419,6 +2516,9 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                     fk.cached_data = std::move(probe);
                 }
             }
+        }
+        if (pass1_err.load(std::memory_order_relaxed)) {
+            throw std::runtime_error(pass1_err_msg);
         }
     }
 
@@ -2503,6 +2603,20 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
             if (pre < want) {
                 size_t got_total = pre;
                 bool read_ok = true;
+                if (fk.is_zip_entry && zip_mmap_base != nullptr) {
+                    std::string zerr;
+                    read_ok = (fk.zip_data_off <= zip_mmap_size && fk.zip_comp_size <= zip_mmap_size - fk.zip_data_off) &&
+                              repack::zip_inflate_entry(
+                                  zip_mmap_base + fk.zip_data_off, fk.zip_comp_size, fk.zip_method,
+                                  dst_ptr, want, got_total, true, fk.zip_crc32, fk.fsize, zerr);
+                    if (!read_ok) {
+                        #pragma omp critical
+                        {
+                            if (!has_err.exchange(true)) err_msg = "Failed to inflate " + fk.rel_str + ": " + zerr;
+                        }
+                        continue;
+                    }
+                } else {
 #ifdef _WIN32
                 HANDLE h = CreateFileW(fk.win_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
                 if (h == INVALID_HANDLE_VALUE) {
@@ -2549,6 +2663,7 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                         if (!has_err.exchange(true)) err_msg = "Failed to read file: " + fk.rel_str;
                     }
                     continue;
+                }
                 }
             }
             if (emit_prog) {
@@ -4207,6 +4322,289 @@ void cmd_compress(const fs::path& input_path, const fs::path& output_path) {
               << "  Time Elapsed  : " << elapsed.count() << " ms\n";
 }
 
+void cmd_repack(const fs::path& input_path, const fs::path& output_path) {
+    ensure_can_overwrite_list({output_path});
+
+    struct ProgressGuard {
+        ProgressGuard() { codecs::g_emit_progress.store(true, std::memory_order_relaxed); }
+        ~ProgressGuard() { codecs::g_emit_progress.store(false, std::memory_order_relaxed); }
+    } progress_guard;
+    codecs::reset_payload_progress(0);
+
+    std::cout << "[PRISM] Streaming repack " << input_path << " -> " << output_path
+              << (g_fast_mode ? " [--fast]" : (codecs::g_ultra_mode ? " [--ultra]" : "")) << " ...\n";
+    auto start_time = std::chrono::high_resolution_clock::now();
+
+    repack::MappedFile mapped;
+    std::string map_err;
+    if (!mapped.open(input_path, map_err)) {
+        throw std::runtime_error(map_err);
+    }
+    const uint8_t* mdata = mapped.data();
+    const size_t msize = mapped.size();
+    if (msize == 0) {
+        throw repack::RepackExitCode(3, "Archive is empty");
+    }
+
+    std::string lext = lower_ext_of(input_path.string());
+    const bool looks_zip = (msize >= 4 && ((mdata[0] == 'P' && mdata[1] == 'K' && mdata[2] == 3 && mdata[3] == 4) ||
+                                           (mdata[0] == 'P' && mdata[1] == 'K' && mdata[2] == 5 && mdata[3] == 6))) ||
+                           (lext == ".zip" || lext == ".jar" || lext == ".whl" || lext == ".apk" || lext == ".docx" || lext == ".xlsx" || lext == ".pptx");
+    const bool looks_gz = (msize >= 18 && mdata[0] == 0x1F && mdata[1] == 0x8B && mdata[2] == 0x08);
+    const bool looks_tar = (!looks_zip && !looks_gz && msize >= 512 && repack::tar_header_checksum_ok(mdata));
+
+    uint64_t avail_ram = 0, total_ram = 0;
+    codecs::available_ram_bytes(avail_ram, total_ram);
+    uint64_t budget = codecs::compute_ram_budget();
+    const bool low_ram_sys = (total_ram <= (18ULL << 30)) || (avail_ram < (10ULL << 30));
+    uint64_t part_limit = low_ram_sys
+        ? std::clamp<uint64_t>(budget / 3ULL, 128ULL << 20, 1024ULL << 20)
+        : std::clamp<uint64_t>(budget / 2ULL, 256ULL << 20, 2048ULL << 20);
+    if (const char* env_pl = std::getenv("PRISM_PART_LIMIT_MB")) {
+        long long mb = std::atoll(env_pl);
+        if (mb >= 1) part_limit = static_cast<uint64_t>(mb) << 20;
+    }
+
+    std::vector<DirectFileKey> mp_files;
+    uint64_t total_data_bytes = 0;
+    const uint8_t* zip_base = nullptr;
+    size_t zip_size = 0;
+
+    if (looks_zip) {
+        auto entries = repack::parse_zip_mapped(mdata, msize);
+        if (entries.empty()) {
+            throw repack::RepackExitCode(3, "ZIP archive contains no regular files");
+        }
+        mp_files.reserve(entries.size());
+        for (auto& e : entries) {
+            if (e.uncomp_size > part_limit) {
+                throw repack::RepackExitCode(3, "ZIP entry exceeds streaming multi-part limit: " + e.rel_str);
+            }
+            DirectFileKey fk;
+            fk.rel_str = std::move(e.rel_str);
+            fk.lower_ext = lower_ext_of(fk.rel_str);
+            fk.ext_rank = ext_cluster_rank(fk.lower_ext);
+            fk.fsize = e.uncomp_size;
+            fk.is_zip_entry = true;
+            fk.zip_method = e.method;
+            fk.zip_data_off = e.data_off;
+            fk.zip_comp_size = e.comp_size;
+            fk.zip_crc32 = e.crc32;
+            total_data_bytes += fk.fsize;
+            mp_files.push_back(std::move(fk));
+        }
+        zip_base = mdata;
+        zip_size = msize;
+    } else if (looks_gz) {
+        const size_t gz_ram_cap = static_cast<size_t>(std::min<uint64_t>(512ULL << 20, std::max<uint64_t>(64ULL << 20, budget / 3ULL)));
+        std::vector<uint8_t> inflated = repack::inflate_gzip_mapped(mdata, msize, gz_ram_cap);
+        bool valid_tar = false;
+        auto tar_entries = repack::parse_tar_buffer(inflated.data(), inflated.size(), valid_tar);
+        if (valid_tar && !tar_entries.empty()) {
+            mp_files.reserve(tar_entries.size());
+            for (auto& te : tar_entries) {
+                DirectFileKey fk;
+                fk.rel_str = std::move(te.rel_str);
+                fk.lower_ext = lower_ext_of(fk.rel_str);
+                fk.ext_rank = ext_cluster_rank(fk.lower_ext);
+                fk.fsize = te.fsize;
+                fk.is_virtual = true;
+                if (te.fsize > 0) {
+                    const uint8_t* p0 = inflated.data() + te.data_off;
+                    fk.cached_data.assign(p0, p0 + static_cast<size_t>(te.fsize));
+                }
+                total_data_bytes += fk.fsize;
+                mp_files.push_back(std::move(fk));
+            }
+            std::vector<uint8_t>().swap(inflated);
+        } else {
+            std::string inner_name = input_path.filename().string();
+            if (lext == ".gz" && inner_name.size() > 3) {
+                inner_name.resize(inner_name.size() - 3);
+            } else if (lext == ".tgz" && inner_name.size() > 4) {
+                inner_name.resize(inner_name.size() - 4);
+                inner_name += ".tar";
+            }
+            if (inner_name.empty()) inner_name = "data";
+            DirectFileKey fk;
+            fk.rel_str = repack::sanitize_archive_rel_path(std::move(inner_name));
+            if (fk.rel_str.empty()) fk.rel_str = "data";
+            fk.lower_ext = lower_ext_of(fk.rel_str);
+            fk.ext_rank = ext_cluster_rank(fk.lower_ext);
+            fk.fsize = inflated.size();
+            fk.is_virtual = true;
+            fk.cached_data = std::move(inflated);
+            total_data_bytes = fk.fsize;
+            mp_files.push_back(std::move(fk));
+        }
+    } else if (looks_tar) {
+        bool valid_tar = false;
+        auto tar_entries = repack::parse_tar_buffer(mdata, msize, valid_tar);
+        if (!valid_tar || tar_entries.empty()) {
+            throw repack::RepackExitCode(3, "TAR archive invalid or empty");
+        }
+        mp_files.reserve(tar_entries.size());
+        for (auto& te : tar_entries) {
+            DirectFileKey fk;
+#ifdef _WIN32
+            fk.win_path = win_long_path(input_path);
+#else
+            fk.fpath = input_path;
+#endif
+            fk.src_offset = te.data_off;
+            fk.rel_str = std::move(te.rel_str);
+            fk.lower_ext = lower_ext_of(fk.rel_str);
+            fk.ext_rank = ext_cluster_rank(fk.lower_ext);
+            fk.fsize = te.fsize;
+            total_data_bytes += fk.fsize;
+            mp_files.push_back(std::move(fk));
+        }
+    } else {
+        throw repack::RepackExitCode(3, "Archive format requires external extractor fallback");
+    }
+
+    sort_direct_file_keys(mp_files);
+    std::cout << "[PROGRESS] 5 Scanning/Packing 0 " << total_data_bytes << " 0\n" << std::flush;
+
+    if (output_path.has_parent_path()) {
+        fs::path parent = output_path.parent_path();
+        if (!parent.empty() && !prism_exists(parent)) {
+            prism_create_directories(parent);
+        }
+    }
+
+    std::string out_pstr = output_path.string();
+    FILE* fp = prism_fopen(output_path, "wb");
+    if (!fp) {
+        throw std::runtime_error("Failed to open file for writing: " + out_pstr);
+    }
+    std::setvbuf(fp, nullptr, _IOFBF, 4 * 1024 * 1024);
+
+    uint64_t total_archive_size = 0;
+    uint64_t real_orig_size = 0;
+    uint64_t comp_size = 0;
+    uint32_t flags = (1u << 6);
+
+    try {
+        if (total_data_bytes > part_limit && mp_files.size() > 1) {
+            std::vector<std::pair<size_t, size_t>> parts;
+            size_t p_start = 0;
+            uint64_t p_bytes = 0;
+            for (size_t i = 0; i < mp_files.size(); ++i) {
+                if (i > p_start && p_bytes + mp_files[i].fsize > part_limit) {
+                    parts.emplace_back(p_start, i);
+                    p_start = i;
+                    p_bytes = 0;
+                }
+                p_bytes += mp_files[i].fsize;
+            }
+            if (p_start < mp_files.size()) parts.emplace_back(p_start, mp_files.size());
+
+            uint8_t hdr[28] = {0};
+            std::fwrite(hdr, 1, 28, fp);
+            uint32_t part_count = static_cast<uint32_t>(parts.size());
+            std::fwrite(&part_count, 1, 4, fp);
+            uint64_t outer_comp_size = 4;
+            uint64_t outer_orig_size = 0;
+            std::atomic<uint64_t> global_packed{0};
+
+            for (size_t pi = 0; pi < parts.size(); ++pi) {
+                uint64_t pdir_sz = 0;
+                auto dm = pack_files_slice_to_tar_demux(
+                    mp_files, parts[pi].first, parts[pi].second,
+                    pdir_sz, pi == 0, total_data_bytes, global_packed, 0, zip_base, zip_size);
+                outer_orig_size += pdir_sz;
+                uint16_t pref_len = 0;
+                uint64_t part_len = 0;
+                long long meta_pos = _ftelli64(fp);
+                std::fwrite(&pref_len, 1, 2, fp);
+                std::fwrite(&part_len, 1, 8, fp);
+                uint8_t phdr[28] = {0};
+                std::fwrite(phdr, 1, 28, fp);
+                uint32_t p_sub_flags = 0;
+                uint64_t p_comp64 = 0;
+                compress_tar_demux_to_file(dm, p_sub_flags, false, fp, p_comp64);
+                long long end_pos = _ftelli64(fp);
+                part_len = 28ULL + p_comp64;
+                uint32_t p_flags = p_sub_flags | (1u << 6);
+                uint32_t ver = PRISM_VERSION;
+                std::memcpy(phdr, PRISM_MAGIC, 4);
+                std::memcpy(phdr + 4, &ver, 4);
+                std::memcpy(phdr + 8, &p_flags, 4);
+                std::memcpy(phdr + 12, &pdir_sz, 8);
+                std::memcpy(phdr + 20, &p_comp64, 8);
+                _fseeki64(fp, meta_pos + 2, SEEK_SET);
+                std::fwrite(&part_len, 1, 8, fp);
+                std::fwrite(phdr, 1, 28, fp);
+                _fseeki64(fp, end_pos, SEEK_SET);
+                outer_comp_size += 10ULL + part_len;
+            }
+            uint32_t outer_flags = (1u << 6) | (1u << 9);
+            uint32_t ver = PRISM_VERSION;
+            std::memcpy(hdr, PRISM_MAGIC, 4);
+            std::memcpy(hdr + 4, &ver, 4);
+            std::memcpy(hdr + 8, &outer_flags, 4);
+            std::memcpy(hdr + 12, &outer_orig_size, 8);
+            std::memcpy(hdr + 20, &outer_comp_size, 8);
+            _fseeki64(fp, 0, SEEK_SET);
+            std::fwrite(hdr, 1, 28, fp);
+            _fseeki64(fp, 0, SEEK_END);
+            real_orig_size = outer_orig_size;
+            comp_size = outer_comp_size;
+            total_archive_size = 28 + outer_comp_size;
+        } else {
+            std::atomic<uint64_t> global_packed{0};
+            auto demux_res = pack_files_slice_to_tar_demux(
+                mp_files, 0, mp_files.size(), real_orig_size, true, total_data_bytes, global_packed, 0, zip_base, zip_size);
+            std::vector<DirectFileKey>().swap(mp_files);
+            uint64_t total_bucket_bytes = 0;
+            for (int b = 0; b < precond::BUCKET_COUNT; ++b) {
+                total_bucket_bytes += static_cast<uint64_t>(demux_res.buckets[b].size());
+            }
+            std::cout << "[PROGRESS] 20 Compressing 0 " << total_bucket_bytes << " 0\n" << std::flush;
+            codecs::reset_payload_progress(total_bucket_bytes);
+            uint8_t hdr[28] = {0};
+            std::fwrite(hdr, 1, 28, fp);
+            uint32_t sub_flags = 0;
+            compress_tar_demux_to_file(demux_res, sub_flags, false, fp, comp_size);
+            flags |= sub_flags;
+            uint32_t ver = PRISM_VERSION;
+            std::memcpy(hdr, PRISM_MAGIC, 4);
+            std::memcpy(hdr + 4, &ver, 4);
+            std::memcpy(hdr + 8, &flags, 4);
+            std::memcpy(hdr + 12, &real_orig_size, 8);
+            std::memcpy(hdr + 20, &comp_size, 8);
+            long long end_pos = _ftelli64(fp);
+            _fseeki64(fp, 0, SEEK_SET);
+            if (std::fwrite(hdr, 1, 28, fp) != 28) {
+                throw std::runtime_error("Failed to update archive header: " + out_pstr);
+            }
+            _fseeki64(fp, end_pos, SEEK_SET);
+            total_archive_size = 28 + comp_size;
+        }
+    } catch (...) {
+        codecs::reset_payload_progress(0);
+        std::fclose(fp);
+        std::error_code ec;
+        fs::remove(output_path, ec);
+        throw;
+    }
+
+    if (std::fclose(fp) != 0) {
+        throw std::runtime_error("Failed to close output archive: " + out_pstr);
+    }
+    codecs::reset_payload_progress(0);
+    auto end_time = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> elapsed = end_time - start_time;
+    double ratio_vs_zip = msize > 0 ? (double)total_archive_size / msize * 100.0 : 0.0;
+    std::cout << "[PROGRESS] 100 Done " << total_data_bytes << " " << total_data_bytes << " " << total_archive_size << "\n" << std::flush;
+    std::cout << "[PRISM] Repack complete!\n"
+              << "  Source Archive: " << msize << " bytes\n"
+              << "  Unpacked Size : " << total_data_bytes << " bytes\n"
+              << "  PRISM Archive : " << total_archive_size << " bytes (" << ratio_vs_zip << "% of source archive)\n"
+              << "  Time Elapsed  : " << elapsed.count() << " ms\n";
+}
+
 constexpr uint32_t FLAG_MULTI_PART = (1u << 9);
 
 template <typename Fn>
@@ -5792,6 +6190,7 @@ void print_usage() {
     std::cout << "PRISM High-Performance Compressor v2.0\n"
               << "Usage:\n"
               << "  prism c <input_path|-> <output.prism|-> [--fast|-f] [--ultra|-u] [--level N] [--meta|-m] [-y|--yes|--force] [-n|--no-overwrite]\n"
+              << "  prism r <archive> <output.prism> [--fast|-f] [--ultra|-u] [--level N] [--threads T] [-y|--yes|--force]\n"
               << "  prism d <input.prism|-> <output_path|-> [-y|--yes|--force] [-n|--no-overwrite]\n"
               << "  prism u <archive.prism> <path1> [path2 ...] [--level N] [--meta|-m]\n"
               << "  prism i <input.prism>\n"
@@ -5904,6 +6303,11 @@ int main(int argc, char* argv[]) {
             fs::path in = pos[1];
             fs::path out = pos[2];
             prism::cmd_compress(in, out);
+        } else if (cmd == "r" || cmd == "repack") {
+            if (pos.size() < 3) throw std::runtime_error("Missing input archive or output path for repack");
+            fs::path in = pos[1];
+            fs::path out = pos[2];
+            prism::cmd_repack(in, out);
         } else if (cmd == "d" || cmd == "x") {
             if (pos.size() < 3) throw std::runtime_error("Missing output path for decompression");
             fs::path in = pos[1];
@@ -5950,6 +6354,9 @@ int main(int argc, char* argv[]) {
             std::cerr << "Unknown command: " << cmd << "\n";
             return 1;
         }
+    } catch (const prism::repack::RepackExitCode& e) {
+        std::cerr << (e.code == 4 ? "[PRISM REPACK_ENCRYPTED] " : "[PRISM REPACK_FALLBACK] ") << e.what() << "\n";
+        return e.code;
     } catch (const std::exception& e) {
         std::cerr << "[PRISM ERROR] " << e.what() << "\n";
         return 1;

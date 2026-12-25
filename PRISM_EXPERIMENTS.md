@@ -426,3 +426,16 @@ PRISM is a high-ratio Windows archive & compression suite built around two parts
   - `GeometryDash_L5`: `273.09 -> 265.37 MB` (`-7.72 MB / -2.83%`, SHA-256 PASS), but enc `29.36 -> 42.34s` (**+44.2%** vs baseline, **3.0x slower** than Batch 2's `14.11s`), dec `1.92 -> 13.54s` (**+605%** vs baseline, **8.0x slower** than Batch 2's `1.70s`), and Peak RAM jumped `747 -> 1,886 MB` (`+1.14 GB`).
   - `GeometryDash_L9`: killed after **>180s** (vs `38.97s` baseline / `36.83s` Batch 2 — **>5x slower**!) due to `lrm_lzma2_compress` running over 500+ MB of inflated PNG scanlines.
 - **Lesson:** Even with 100% stock-zlib (zero `preflate`, zero raw `0x78` scanning), inflating & re-deflating 4,635 game sprite-sheet PNGs causes `3–5x` slower encode, `8x` slower decode, and `+1.14 GB` Peak RAM on `GeometryDash`. Reverted all Batch 3 PNG changes in `prism_precond.hpp`, keeping the clean, 100% backcompat **Batch 1 + Batch 2** build (`-1.61 MB`, `-12.9%` enc, `-4.8%` dec, 14/14 SHA-256 PASS).
+
+### 2026-12-25 — Native Zero-Temp-Disk Parallel Streaming Archive Repack (`prism r`) + Media Re-encode Recycle Bin Fix [Kept]
+- **Hypothesis:** Storage Optimizer archive repacking was running `prism c <zip>` on raw deflated bytes (double-compressing `.zip` -> `"Archive was not smaller than original"`). Adding `src/prism_repack.hpp` + `prism r` (`MappedFile`, ZIP/ZIP64 CD parser, chunk-safe zlib inflate + CRC-32 verify, single-pass OpenMP parallel inflate into bucket buffers, TAR/GZIP/TAR.GZ support, Zip-Slip sanitization) eliminates temp disk extraction and enables cross-file solid compression directly from archives. Also fixed a bug where `reencode_optimizer_items` forwarded to a stub `start_media_reencode` that deleted its temp staging dir without saving outputs or recycling originals.
+- **Data (real Downloads ZIPs, sequential `--threads 10`, 100% file-by-file SHA-256 PASS vs naive `zipfile.extractall` + `prism c`):**
+  - `LibreHardwareMonitor.zip` L1: `6,632,626 -> 6,570,480 B` (**+0.94%**), `368.5 ms` vs `1,507.7 ms` (**4.09x faster**, 43/43 SHA-256 PASS)
+  - `LibreHardwareMonitor.zip` L5: `6,632,626 -> 5,803,065 B` (**+12.51%**), `1,692.3 ms` vs `3,085.9 ms` (**1.82x faster**, 43/43 SHA-256 PASS)
+  - `LibreHardwareMonitor.zip` L9: `6,632,626 -> 5,769,571 B` (**+13.01%**), `3,431.8 ms` vs `5,330.2 ms` (**1.55x faster**, 43/43 SHA-256 PASS)
+  - `xflr5_v6.62_win64.zip` L5: `26,878,389 -> 18,861,309 B` (**+29.83%**), `8,593.4 ms` vs `9,441.7 ms` (**1.10x faster**, 60/60 SHA-256 PASS)
+  - `spendy.zip` L5: `2,301,894 -> 1,032,302 B` (**+55.15%**), `621.1 ms` vs `1,050.5 ms` (**1.69x faster**, 84/84 SHA-256 PASS)
+  - `ThrottleStop_9.7.zip` L5: `1,790,707 -> 1,279,484 B` (**+28.55%**), `1,966.4 ms` vs `1,859.9 ms` (`0.95x`, 6/6 SHA-256 PASS)
+  - `SW_Tunes-main.zip` L5: `3,068,199 -> 3,089,072 B` (**-0.68%**, correctly skipped by No-Waste gate, 3/3 SHA-256 PASS)
+- **Test Suites:** `tools/full_tests.py` `25/25 ok=True` (only `codec_exec_x86` flagged because `prism.exe` itself grew `3,736,064 -> 3,807,744 B` at identical ~34.5% ratio); `node tools/test_ui_e2e.mjs` `108 buttons, 0 dead, Suites 1–11.6 PASS`.
+- **Lesson:** Single-pass parallel ZIP inflate into bucketed RAM (`<= 16 MiB` full-cache entries in Pass 1) beats disk-extract + re-read by **1.5–4.1x** while delivering full solid `.prism` savings and strict CRC-32 verification.
