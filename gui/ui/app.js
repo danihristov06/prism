@@ -24,6 +24,14 @@ let state = {
   optQuickLoaded: false,
   optActivePath: "",
   optDrillStack: [],
+  optExcluded: new Set(),
+  optScanning: false,
+  optHasScanned: false,
+  optScanError: null,
+  optLastByCategory: null,
+  optDiskStatus: null,
+  optDrivesLoaded: false,
+  optMarks: new Map(), // path -> "act" | "delete"
   previewGallery: [],
   previewIdx: -1,
   previewCurrentPath: "",
@@ -301,6 +309,8 @@ window.__prismEvent = (event, data) => {
         state.lastMediaOutDir = data.output_dir || "";
         if (openBtn) openBtn.classList.toggle("hidden", !state.lastMediaOutDir);
       }
+    } else if (data.task === "execute_recommended_actions") {
+      handleRecommendedActionsResult(data);
     }
   } else if (event === "folder_size") {
     const qItem = state.compQueue.find((x) => x.path === data.path);
@@ -325,19 +335,99 @@ window.__prismEvent = (event, data) => {
       }
     }
   } else if (event === "scan_progress") {
+    state.optScanning = true;
+    const cancelBtn = document.getElementById("btn-opt-cancel-scan");
+    if (cancelBtn) cancelBtn.classList.remove("hidden");
+    const scanBtn = document.getElementById("btn-opt-scan");
+    if (scanBtn) scanBtn.disabled = true;
+    const pWrap = document.getElementById("opt-scan-progress-wrap");
+    if (pWrap) pWrap.classList.remove("hidden");
     const sf = (data.scanned_files || 0).toLocaleString();
+    const sd = (data.scanned_folders || 0).toLocaleString();
+    const fps = data.files_per_sec || 0;
+    const pct = Math.max(0, Math.min(100, Number(data.pct) || 0));
     const msg = data.phase === "probing"
       ? `Probing compressibility ${data.probed || 0}/${data.total_to_probe || 0}... (${data.found || 0} compressible found)`
-      : `Walking drive... ${sf} files (${data.files_per_sec || 0}/s, ${fmtBytes(data.scanned_bytes)}) — ${data.current_dir || ""}`;
-    document.getElementById("opt-summary").textContent = msg;
-    setStatus(msg, data.pct || 25);
+      : `Walking... ${sf} files, ${sd} folders (${fps}/s, ${fmtBytes(data.scanned_bytes || 0)}) — ${data.current_dir || ""}`;
+    const phaseEl = document.getElementById("opt-scan-phase");
+    if (phaseEl) phaseEl.textContent = msg;
+    const fillEl = document.getElementById("opt-scan-progress-fill");
+    if (fillEl) {
+      fillEl.style.width = `${pct > 0 ? pct : 30}%`;
+      fillEl.classList.toggle("indeterminate", pct === 0);
+    }
+    const sumEl = document.getElementById("opt-summary");
+    if (sumEl) sumEl.textContent = msg;
+    setStatus(msg, pct || 25);
   } else if (event === "scan_done") {
-    document.getElementById("btn-opt-scan").disabled = false;
-    state.scanCandidates = data.candidates || [];
-    state.selectedScan.clear();
-    renderScanResults(data);
-    appendLog(`Scan complete: ${data.total_candidates || 0} candidates`);
-    setStatus("Scan complete", null);
+    state.optScanning = false;
+    state.optHasScanned = true;
+    const scanBtn = document.getElementById("btn-opt-scan");
+    if (scanBtn) scanBtn.disabled = false;
+    const rescanBtn = document.getElementById("btn-opt-force-rescan");
+    if (rescanBtn) rescanBtn.disabled = false;
+    const cancelBtn = document.getElementById("btn-opt-cancel-scan");
+    if (cancelBtn) cancelBtn.classList.add("hidden");
+    const pWrap = document.getElementById("opt-scan-progress-wrap");
+    if (pWrap) pWrap.classList.add("hidden");
+    if (data && data.ok === false) {
+      state.optScanError = data.error || "Scan failed";
+      state.scanCandidates = [];
+      state.optMarks.clear();
+      state.selectedScan.clear();
+      state.optLastByCategory = null;
+      const sumEl = document.getElementById("opt-summary");
+      if (sumEl) sumEl.textContent = `Scan failed: ${state.optScanError}`;
+      renderOptBreakdown(null);
+      renderOptKpis();
+      renderOptTable();
+      updateOptActionButtons();
+      toast(`Scan failed: ${state.optScanError}`, "error");
+      setStatus("Scan failed", null);
+    } else if (data && data.cancelled) {
+      const sumEl = document.getElementById("opt-summary");
+      if (sumEl) sumEl.textContent = "Scan cancelled.";
+      toast("Scan cancelled.", "warn");
+      setStatus("Scan cancelled", null);
+      renderOptTable();
+    } else {
+      state.optScanError = null;
+      state.scanCandidates = (data && (data.candidates || data.items)) || [];
+      state.optLastByCategory = (data && data.by_category) || null;
+      state.optMarks.clear();
+      state.selectedScan.clear();
+      if (data && data.disk_status && data.disk_status.free_bytes != null) {
+        state.optDiskStatus = data.disk_status;
+      }
+      renderScanResults(data || {});
+      const autoSel = document.getElementById("opt-pref-auto-select");
+      if (autoSel && autoSel.checked && !data.cancelled && data.ok !== false) {
+        let autoCnt = 0;
+        for (const c of state.scanCandidates) {
+          if (state.optExcluded.has(c.path)) continue;
+          if (c.safety_tier === "safe" && !optIsDeleteOnly(c) && (Number(c.confidence ?? 0) >= 80)) {
+            optSetMark(c.path, "act");
+            autoCnt++;
+          }
+        }
+        if (autoCnt > 0) {
+          renderOptTable();
+          toast(`Auto-selected ${autoCnt} safe, >=80% confidence item(s) to Optimize (none marked Delete).`, "info");
+        }
+      }
+      const sumEl = document.getElementById("opt-summary");
+      if (sumEl && data) {
+        if (data.from_cache) {
+          const ageS = Math.max(0, Number(data.cache_age_secs || 0));
+          const ageTxt = ageS < 60 ? `${ageS}s` : `${Math.round(ageS / 60)}m`;
+          sumEl.textContent = `${sumEl.textContent} · cached ${ageTxt} ago (Rescan to refresh)`;
+        } else if (data.scan_ms != null) {
+          sumEl.textContent = `${sumEl.textContent} · ${(Number(data.scan_ms) / 1000).toFixed(2)}s`;
+        }
+      }
+      appendLog(`Scan complete: ${(data && data.total_candidates) || state.scanCandidates.length} candidates`);
+      setStatus("Scan complete", null);
+    }
   } else if (event === "bench_done") {
     document.getElementById("btn-bench-run").disabled = false;
     loadCustomBenchmarks();
@@ -773,6 +863,25 @@ function openExtractModal(archivePath, entries = null) {
     const base = destEl.value.trim().replace(/[\\/]+$/, "");
     const target = subEl.checked ? (base ? `${base}\\${subName}` : subName) : (base || "(choose folder)");
     prevEl.textContent = `Target: ${target}`;
+    const spaceEl = document.getElementById("ext-space-note");
+    if (spaceEl) {
+      const ds = state.optDiskStatus;
+      const driveMatch = target.match(/^([A-Za-z]:\\?)/);
+      const freeBytes = (ds && ds.free_bytes != null && (!driveMatch || !ds.drive || ds.drive.toLowerCase().startsWith(driveMatch[1][0].toLowerCase())))
+        ? Number(ds.free_bytes) : null;
+      const estSize = (state.archiveMeta && Number(state.archiveMeta.orig_bytes || state.archiveMeta.total_orig_bytes)) || 0;
+      if (freeBytes != null && estSize > 0) {
+        const tight = estSize > freeBytes * 0.9;
+        spaceEl.textContent = `Est. extracted: ${fmtBytes(estSize)} \u00B7 Free on drive: ${fmtBytes(freeBytes)}${tight ? " (low space warning!)" : ""}`;
+        spaceEl.classList.toggle("space-warn", tight);
+        spaceEl.classList.remove("hidden");
+      } else if (freeBytes != null) {
+        spaceEl.textContent = `Free on drive: ${fmtBytes(freeBytes)}`;
+        spaceEl.classList.remove("space-warn", "hidden");
+      } else {
+        spaceEl.classList.add("hidden");
+      }
+    }
   };
   updatePreview();
   destEl.oninput = updatePreview;
@@ -896,81 +1005,828 @@ function renderCompQueue() {
   });
 }
 
+const OPT_CATEGORY_META = {
+  dev_cache: { label: "Dev Cache", color: "#f87171" },
+  temp_cache: { label: "Temp Cache", color: "#fb923c" },
+  installer: { label: "Installer", color: "#facc15" },
+  duplicate: { label: "Duplicate", color: "#f59e0b" },
+  old_archive: { label: "Old Archive", color: "#a78bfa" },
+  large_media: { label: "Media", color: "#34d399" },
+  game_folder: { label: "Game Folder", color: "#e879f9" },
+  cold_folder: { label: "Cold Folder", color: "#60a5fa" },
+  cold_file: { label: "Cold File", color: "#94a3b8" },
+};
+
+function optSize(c) {
+  const v = Number((c && (c.size_bytes ?? c.size)) || 0);
+  return Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+function optSaved(c) {
+  const v = Number((c && c.est_saved_bytes) || 0);
+  return Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+function optPct(c) {
+  const raw = c && (c.est_savings_pct ?? c.savings_pct);
+  if (raw !== undefined && raw !== null && Number.isFinite(Number(raw))) {
+    return Math.max(0, Math.min(100, Number(raw)));
+  }
+  const sz = optSize(c);
+  if (sz <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((optSaved(c) / sz) * 100)));
+}
+
+function optCategoryKey(c) {
+  if (!c) return "cold_file";
+  const cat = String(c.category || "").toLowerCase();
+  if (OPT_CATEGORY_META[cat]) return cat;
+  if (cat.includes("dev") || cat.includes("build") || cat.includes("cache")) {
+    return cat.includes("temp") ? "temp_cache" : "dev_cache";
+  }
+  if (cat.includes("temp")) return "temp_cache";
+  if (cat.includes("install")) return "installer";
+  if (cat.includes("dup")) return "duplicate";
+  if (cat.includes("game")) return "game_folder";
+  if (cat.includes("media") || c.source_kind === "media_folder" || c.source_kind === "media_file") return "large_media";
+  if (cat.includes("archive") || c.source_kind === "archive") return "old_archive";
+  if (c.is_dir || c.source_kind === "folder") return "cold_folder";
+  return "cold_file";
+}
+
+function optVisibleCandidates() {
+  const ex = state.optExcluded;
+  if (!ex || ex.size === 0) return state.scanCandidates || [];
+  return (state.scanCandidates || []).filter((c) => !ex.has(c.path));
+}
+
+function optIsDeleteOnly(c) {
+  if (!c) return false;
+  if (c.default_action === "delete_choice") return true;
+  if (c.action_type === "delete_safe") return true;
+  const cat = optCategoryKey(c);
+  return cat === "duplicate" || cat === "dev_cache" || cat === "temp_cache" || cat === "installer";
+}
+
+function optCanOptimize(c) {
+  return !optIsDeleteOnly(c);
+}
+
+function optSyncLegacySelection() {
+  if (!state.optMarks) state.optMarks = new Map();
+  if (!state.selectedScan) state.selectedScan = new Set();
+  for (const p of Array.from(state.optMarks.keys())) {
+    if (!state.selectedScan.has(p)) state.optMarks.delete(p);
+  }
+  for (const p of state.selectedScan) {
+    if (!state.optMarks.has(p)) {
+      const cand = (state.scanCandidates || []).find((x) => x.path === p);
+      state.optMarks.set(p, optIsDeleteOnly(cand) ? "delete" : "act");
+    }
+  }
+}
+
+function optGetMark(path) {
+  if (!path) return "none";
+  if (state.optMarks && state.optMarks.has(path)) return state.optMarks.get(path);
+  if (state.selectedScan && state.selectedScan.has(path)) {
+    const cand = (state.scanCandidates || []).find((x) => x.path === path);
+    return optIsDeleteOnly(cand) ? "delete" : "act";
+  }
+  return "none";
+}
+
+function optSetMark(path, mark) {
+  if (!path) return;
+  if (!state.optMarks) state.optMarks = new Map();
+  if (!state.selectedScan) state.selectedScan = new Set();
+  if (mark === "act" || mark === "delete") {
+    state.optMarks.set(path, mark);
+    state.selectedScan.add(path);
+  } else {
+    state.optMarks.delete(path);
+    state.selectedScan.delete(path);
+  }
+}
+
+function optClearAllMarks() {
+  if (state.optMarks) state.optMarks.clear();
+  if (state.selectedScan) state.selectedScan.clear();
+}
+
+function optCycleMark(c) {
+  if (!c) return "none";
+  const cur = optGetMark(c.path);
+  let next = "none";
+  if (optCanOptimize(c)) {
+    if (cur === "none") next = "act";
+    else if (cur === "act") next = "delete";
+    else next = "none";
+  } else {
+    next = cur === "none" ? "delete" : "none";
+  }
+  optSetMark(c.path, next);
+  return next;
+}
+
+function optGetMarkedItems(markType) {
+  optSyncLegacySelection();
+  return optVisibleCandidates().filter((c) => optGetMark(c.path) === markType);
+}
+
+function normWinPath(p) {
+  return String(p || "").replace(/\//g, "\\").toLowerCase();
+}
+
+function optConfidenceInfo(c) {
+  const raw = c && c.confidence;
+  if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) return null;
+  const val = Number(raw);
+  const pct = val <= 1 ? Math.round(val * 100) : Math.round(val);
+  const clamped = Math.max(0, Math.min(100, pct));
+  let cls = "badge-conf-uncertain";
+  let fallbackTier = "Uncertain";
+  if (clamped >= 82) { cls = "badge-conf-high"; fallbackTier = "High"; }
+  else if (clamped >= 60) { cls = "badge-conf-med"; fallbackTier = "Medium"; }
+  else if (clamped >= 40) { cls = "badge-conf-low"; fallbackTier = "Low"; }
+  const tier = (c && c.confidence_label) ? String(c.confidence_label) : fallbackTier;
+  const factors = (c && Array.isArray(c.confidence_factors)) ? c.confidence_factors.filter(Boolean).map(String) : [];
+  const tipLines = [`${tier} confidence (${clamped}%)`, ...factors];
+  return {
+    pct: clamped,
+    cls,
+    tier,
+    label: `Conf ${clamped}%`,
+    factors,
+    tooltip: tipLines.join("\n"),
+  };
+}
+
+function optTickSvg(mark) {
+  if (mark === "act") {
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 8.5 6.5 12 13 4.5"/></svg>`;
+  }
+  if (mark === "delete") {
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="2.5 4.5 13.5 4.5"/><path d="M5.5 4.5V3a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.5"/><path d="M4 4.5l.7 8.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.7-8.5"/></svg>`;
+  }
+  return "";
+}
+
+function updateOptExcludedSummary() {
+  const cnt = state.optExcluded ? state.optExcluded.size : 0;
+  const el = document.getElementById("opt-excluded-summary");
+  const btn = document.getElementById("btn-opt-reset-excluded");
+  if (el) {
+    el.textContent = cnt > 0 ? `${cnt} excluded` : "";
+    el.classList.toggle("hidden", cnt === 0);
+  }
+  if (btn) btn.classList.toggle("hidden", cnt === 0);
+}
+
+function syncOptSelectAll(filtered) {
+  const selAll = document.getElementById("opt-select-all");
+  if (!selAll) return;
+  optSyncLegacySelection();
+  const list = (filtered || getFilteredOptCandidates()).filter((c) => optCanOptimize(c));
+  if (!list.length) {
+    selAll.checked = false;
+    selAll.indeterminate = false;
+    return;
+  }
+  let checkedCount = 0;
+  for (const c of list) {
+    if (optGetMark(c.path) === "act") checkedCount++;
+  }
+  selAll.checked = checkedCount === list.length;
+  selAll.indeterminate = checkedCount > 0 && checkedCount < list.length;
+}
+
 function updateOptActionButtons() {
-  const dis = state.selectedScan.size === 0;
-  ["btn-opt-reencode", "btn-opt-compress", "btn-opt-compress-together", "btn-opt-vault", "btn-opt-run-recommended"].forEach((id) => {
+  const actItems = optGetMarkedItems("act");
+  const delItems = optGetMarkedItems("delete");
+  const actSaved = actItems.reduce((a, c) => a + optSaved(c), 0);
+  const delBytes = delItems.reduce((a, c) => a + optSize(c), 0);
+  const hasAct = actItems.length > 0;
+  const hasDel = delItems.length > 0;
+  const hasAny = hasAct || hasDel;
+
+  const actBtn = document.getElementById("btn-opt-act-optimize");
+  if (actBtn) {
+    actBtn.disabled = !hasAct;
+    actBtn.textContent = `Act on Optimize (${actItems.length} \u00B7 ${fmtBytes(actSaved)})`;
+  }
+  const delBtn = document.getElementById("btn-opt-delete-selected");
+  if (delBtn) {
+    delBtn.disabled = !hasDel;
+    delBtn.textContent = `Delete Marked (${delItems.length} \u00B7 ${fmtBytes(delBytes)})...`;
+  }
+  [
+    "btn-opt-reencode", "btn-opt-compress", "btn-opt-compress-together",
+    "btn-opt-vault", "btn-opt-run-recommended",
+  ].forEach((id) => {
     const el = document.getElementById(id);
-    if (el) el.disabled = dis;
+    if (el) el.disabled = !hasAct;
   });
+  const exclBtn = document.getElementById("btn-opt-exclude-selected");
+  if (exclBtn) exclBtn.disabled = !hasAny;
+  const clearBtn = document.getElementById("btn-opt-clear-marks");
+  if (clearBtn) clearBtn.disabled = !hasAny;
+
+  const legAct = document.getElementById("opt-legend-act-cnt");
+  const legDel = document.getElementById("opt-legend-del-cnt");
+  if (legAct) legAct.textContent = String(actItems.length);
+  if (legDel) legDel.textContent = String(delItems.length);
+
+  const sumEl = document.getElementById("opt-sel-summary");
+  if (sumEl) {
+    if (!hasAny) {
+      sumEl.textContent = "0 marked";
+    } else {
+      const parts = [];
+      if (hasAct) parts.push(`${actItems.length} optimize (${fmtBytes(actSaved)} est. saved)`);
+      if (hasDel) parts.push(`${delItems.length} delete (${fmtBytes(delBytes)})`);
+      sumEl.textContent = parts.join(" \u00B7 ");
+    }
+  }
+}
+
+function renderOptBreakdown(byCategory) {
+  const card = document.getElementById("opt-breakdown-card");
+  const bar = document.getElementById("opt-breakdown-bar");
+  const legend = document.getElementById("opt-breakdown-legend");
+  if (!bar || !legend) return;
+
+  const totals = {};
+  const vis = optVisibleCandidates();
+  const hasExcluded = state.optExcluded && state.optExcluded.size > 0;
+  if (!hasExcluded && byCategory && typeof byCategory === "object" && Object.keys(byCategory).length) {
+    for (const [k, v] of Object.entries(byCategory)) {
+      const key = OPT_CATEGORY_META[k] ? k : optCategoryKey({ category: k });
+      const b = Number((v && v.bytes) || 0);
+      const cnt = Number((v && v.count) || 0);
+      if (Number.isFinite(b) && b > 0) {
+        if (!totals[key]) totals[key] = { count: 0, bytes: 0 };
+        totals[key].count += Number.isFinite(cnt) ? cnt : 0;
+        totals[key].bytes += b;
+      }
+    }
+  } else {
+    for (const c of vis) {
+      const key = optCategoryKey(c);
+      const b = optSaved(c);
+      if (!totals[key]) totals[key] = { count: 0, bytes: 0 };
+      totals[key].count += 1;
+      totals[key].bytes += b;
+    }
+  }
+
+  const entries = Object.entries(totals)
+    .filter(([, v]) => Number.isFinite(v.bytes) && v.bytes > 0)
+    .sort((a, b) => b[1].bytes - a[1].bytes);
+  const grandTotal = entries.reduce((a, [, v]) => a + v.bytes, 0);
+
+  if (!entries.length || !Number.isFinite(grandTotal) || grandTotal <= 0) {
+    bar.innerHTML = "";
+    legend.innerHTML = "";
+    if (card) card.classList.add("hidden");
+    return;
+  }
+
+  if (card) card.classList.remove("hidden");
+  bar.innerHTML = entries.map(([k, v]) => {
+    const meta = OPT_CATEGORY_META[k] || { label: k, color: "#94a3b8" };
+    const pct = Math.max(0.5, Math.min(100, (v.bytes / grandTotal) * 100));
+    const pctStr = pct.toFixed(1);
+    return `<div class="opt-bd-seg" style="width:${pctStr}%;background:${meta.color}" title="${escHtml(meta.label)}: ${fmtBytes(v.bytes)} (${pctStr}%)"></div>`;
+  }).join("");
+  legend.innerHTML = entries.map(([k, v]) => {
+    const meta = OPT_CATEGORY_META[k] || { label: k, color: "#94a3b8" };
+    return `<span class="opt-bd-leg-item"><span class="opt-bd-dot" style="background:${meta.color}"></span>${escHtml(meta.label)} (${v.count}) · ${fmtBytes(v.bytes)}</span>`;
+  }).join("");
 }
 
 function renderOptKpis() {
+  optSyncLegacySelection();
   let mediaSav = 0;
   let compSav = 0;
-  let selSav = 0;
-  for (const c of state.scanCandidates) {
-    const sav = c.est_saved_bytes || 0;
-    if (c.recommended_action === "reencode") mediaSav += sav;
-    else compSav += sav;
-    if (state.selectedScan.has(c.path)) selSav += sav;
+  let actCount = 0;
+  let actSav = 0;
+  let delCount = 0;
+  let delBytes = 0;
+  for (const c of optVisibleCandidates()) {
+    const sav = optSaved(c);
+    if (c.recommended_action === "reencode" || c.action_type === "media_native" || c.action_type === "media_lossless") {
+      mediaSav += sav;
+    } else {
+      compSav += sav;
+    }
+    const mark = optGetMark(c.path);
+    if (mark === "act") {
+      actCount++;
+      actSav += sav;
+    } else if (mark === "delete") {
+      delCount++;
+      delBytes += optSize(c);
+    }
   }
-  document.getElementById("opt-kpi-total").textContent = fmtBytes(mediaSav + compSav);
-  document.getElementById("opt-kpi-media").textContent = fmtBytes(mediaSav);
-  document.getElementById("opt-kpi-comp").textContent = fmtBytes(compSav);
-  document.getElementById("opt-kpi-sel").textContent = fmtBytes(selSav);
+  const elTot = document.getElementById("opt-kpi-total");
+  const elMed = document.getElementById("opt-kpi-media");
+  const elCmp = document.getElementById("opt-kpi-comp");
+  const elSel = document.getElementById("opt-kpi-sel");
+  const elAct = document.getElementById("opt-kpi-act");
+  const elDel = document.getElementById("opt-kpi-del");
+  const elFree = document.getElementById("opt-kpi-free-after");
+  const elFreeSub = document.getElementById("opt-kpi-free-sub");
+  if (elTot) elTot.textContent = fmtBytes(mediaSav + compSav);
+  if (elMed) elMed.textContent = fmtBytes(mediaSav);
+  if (elCmp) elCmp.textContent = fmtBytes(compSav);
+  if (elSel) elSel.textContent = fmtBytes(actSav + delBytes);
+  if (elAct) {
+    elAct.textContent = `${actCount} \u00B7 ${fmtBytes(actSav)}`;
+    const card = elAct.closest(".kpi-card");
+    if (card) card.classList.toggle("has-value", actCount > 0);
+  }
+  if (elDel) {
+    elDel.textContent = `${delCount} \u00B7 ${fmtBytes(delBytes)}`;
+    const card = elDel.closest(".kpi-card");
+    if (card) card.classList.toggle("has-value", delCount > 0);
+  }
+  if (elFree) {
+    const disk = state.optDiskStatus;
+    const gain = actSav + delBytes;
+    if (disk && disk.free_bytes != null && Number.isFinite(Number(disk.free_bytes))) {
+      const freeNow = Number(disk.free_bytes);
+      const projected = freeNow + gain;
+      elFree.textContent = fmtBytes(projected);
+      if (elFreeSub) {
+        elFreeSub.textContent = gain > 0
+          ? `+${fmtBytes(gain)} from ${fmtBytes(freeNow)} free`
+          : `Drive ${disk.drive || ""} currently free`;
+      }
+      const card = elFree.closest(".kpi-card");
+      if (card) card.classList.toggle("has-value", gain > 0);
+    } else {
+      elFree.textContent = gain > 0 ? `+${fmtBytes(gain)}` : "\u2014";
+      if (elFreeSub) elFreeSub.textContent = gain > 0 ? "Est. space gained" : "Select a drive or scan";
+      const card = elFree.closest(".kpi-card");
+      if (card) card.classList.toggle("has-value", gain > 0);
+    }
+  }
+}
+
+function updateOptFilterCounts() {
+  const vis = optVisibleCandidates();
+  const cnt = (id, n) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(n);
+  };
+  const cntAll = vis.length;
+  const cntSafe = vis.filter((it) => it.safety_tier === "safe").length;
+  const cntReview = vis.filter((it) => it.safety_tier === "review").length;
+  const cntDev = vis.filter((c) => optCategoryKey(c) === "dev_cache").length;
+  const cntTemp = vis.filter((c) => optCategoryKey(c) === "temp_cache").length;
+  const cntInst = vis.filter((c) => optCategoryKey(c) === "installer").length;
+  const cntDup = vis.filter((c) => optCategoryKey(c) === "duplicate").length;
+  const cntMedia = vis.filter((c) => c.source_kind === "media_folder" || c.source_kind === "media_file" || optCategoryKey(c) === "large_media").length;
+  const cntFolder = vis.filter((c) => c.is_dir || c.source_kind === "folder" || c.source_kind === "media_folder").length;
+  const cntArc = vis.filter((c) => c.source_kind === "archive" || optCategoryKey(c) === "old_archive").length;
+  const cntFile = vis.filter((c) => !c.is_dir && c.source_kind !== "archive" && (c.source_kind === "file" || c.source_kind === "media_file" || !c.source_kind)).length;
+
+  cnt("opt-cnt-all", cntAll);
+  cnt("opt-cnt-safe", cntSafe);
+  cnt("opt-cnt-review", cntReview);
+  cnt("opt-cnt-dev_cache", cntDev);
+  cnt("opt-cnt-temp_cache", cntTemp);
+  cnt("opt-cnt-installer", cntInst);
+  cnt("opt-cnt-duplicate", cntDup);
+  cnt("opt-cnt-media", cntMedia);
+  cnt("opt-cnt-folder", cntFolder);
+  cnt("opt-cnt-archive", cntArc);
+  cnt("opt-cnt-file", cntFile);
+
+  const btnSafe = document.getElementById("btn-opt-select-safe");
+  if (btnSafe) btnSafe.disabled = cntSafe === 0;
+  const btnMed = document.getElementById("btn-opt-select-media");
+  if (btnMed) btnMed.disabled = cntMedia === 0;
+  updateOptExcludedSummary();
 }
 
 function getFilteredOptCandidates() {
   const q = (state.optSearch || "").trim().toLowerCase();
   const f = state.optFilter || "all";
-  let list = state.scanCandidates.filter((c) => {
-    if (f === "media" && c.source_kind !== "media_folder" && c.source_kind !== "media_file") return false;
-    if (f === "folder" && c.source_kind !== "folder" && c.source_kind !== "media_folder") return false;
-    if (f === "archive" && c.source_kind !== "archive") return false;
-    if (f === "file" && c.source_kind !== "file" && c.source_kind !== "media_file") return false;
-    if (q && !c.name.toLowerCase().includes(q) && !c.path.toLowerCase().includes(q)) return false;
+  let list = optVisibleCandidates().filter((c) => {
+    const catKey = optCategoryKey(c);
+    if (f === "safe" && c.safety_tier !== "safe") return false;
+    if (f === "review" && c.safety_tier !== "review") return false;
+    if (f === "dev_cache" && catKey !== "dev_cache") return false;
+    if (f === "temp_cache" && catKey !== "temp_cache") return false;
+    if (f === "installer" && catKey !== "installer") return false;
+    if (f === "duplicate" && catKey !== "duplicate") return false;
+    if (f === "media" && c.source_kind !== "media_folder" && c.source_kind !== "media_file" && catKey !== "large_media") return false;
+    if (f === "folder" && !c.is_dir && c.source_kind !== "folder" && c.source_kind !== "media_folder") return false;
+    if (f === "archive" && c.source_kind !== "archive" && catKey !== "old_archive") return false;
+    if (f === "file" && (c.is_dir || c.source_kind === "archive" || c.source_kind === "folder" || c.source_kind === "media_folder")) return false;
+    if (q) {
+      const hay = `${c.name || ""} ${c.path || ""} ${c.category || ""} ${c.safety_reason || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   });
   const s = state.optSort || "saved";
   list = [...list].sort((a, b) => {
-    if (s === "size") return (b.size_bytes || 0) - (a.size_bytes || 0);
-    if (s === "pct") return (b.est_savings_pct || 0) - (a.est_savings_pct || 0);
-    if (s === "age") return (b.age_days || 0) - (a.age_days || 0);
+    if (s === "confidence") {
+      const diff = (Number(b.confidence) || 0) - (Number(a.confidence) || 0);
+      return diff !== 0 ? diff : (optSaved(b) - optSaved(a));
+    }
+    if (s === "size") return optSize(b) - optSize(a);
+    if (s === "pct") return optPct(b) - optPct(a);
+    if (s === "age") return (Number(b.age_days) || 0) - (Number(a.age_days) || 0);
     if (s === "name") return (a.name || "").localeCompare(b.name || "");
-    return (b.est_saved_bytes || 0) - (a.est_saved_bytes || 0);
+    return optSaved(b) - optSaved(a);
   });
   return list;
+}
+
+async function copyOptPath(pathText) {
+  if (!pathText) return;
+  try {
+    if (typeof api === "function" && api() && typeof api().copy_to_clipboard === "function") {
+      await api().copy_to_clipboard(pathText);
+      toast("Path copied to clipboard.", "success");
+      return;
+    }
+  } catch (_) { /* fall back to navigator.clipboard */ }
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(pathText)
+      .then(() => toast("Path copied to clipboard.", "success"))
+      .catch(() => toast("Failed to copy path.", "error"));
+  } else {
+    toast("Clipboard API unavailable.", "warn");
+  }
+}
+
+function handleRecommendedActionsResult(res) {
+  const donePaths = (res && Array.isArray(res.done_paths)) ? res.done_paths : [];
+  const failed = (res && Array.isArray(res.failed)) ? res.failed : [];
+  if (donePaths.length) {
+    const doneSet = new Set(donePaths);
+    state.scanCandidates = state.scanCandidates.filter((c) => !doneSet.has(c.path));
+    donePaths.forEach((p) => optSetMark(p, "none"));
+    state.optLastByCategory = null;
+    if (state.optActivePath && doneSet.has(state.optActivePath)) {
+      state.optActivePath = "";
+      const pb = document.getElementById("opt-preview-body");
+      if (pb) pb.innerHTML = `<p class="subtitle">Item processed.</p>`;
+    }
+    updateOptFilterCounts();
+    renderOptBreakdown(null);
+    renderOptTable();
+    toast(`Completed ${donePaths.length} action(s), saved ${fmtBytes((res && res.saved_bytes) || 0)}.`, "success");
+  }
+  if (failed.length) {
+    const firstErr = (failed[0] && failed[0].error) || "Action failed";
+    toast(`${failed.length} action(s) failed: ${firstErr}`, "error");
+  } else if (res && res.ok === false && !donePaths.length) {
+    toast(`Recommended actions failed: ${res.error || "Unknown error"}`, "error");
+  } else if (!donePaths.length && res && res.ok) {
+    toast("Recommended actions completed.", "success");
+  }
+  setStatus(res && res.ok === false ? `Failed: ${res.error || "Unknown error"}` : "Ready", null);
+}
+
+function excludeOptPaths(paths) {
+  if (!paths || !paths.length) return;
+  for (const p of paths) {
+    state.optExcluded.add(p);
+    optSetMark(p, "none");
+  }
+  if (state.optActivePath && state.optExcluded.has(state.optActivePath)) {
+    state.optActivePath = "";
+    const body = document.getElementById("opt-preview-body");
+    if (body) body.innerHTML = `<p class="subtitle">Item excluded from this session.</p>`;
+  }
+  updateOptFilterCounts();
+  renderOptBreakdown(state.optLastByCategory);
+  renderOptTable();
+  toast(`Excluded ${paths.length} item(s) from this session.`, "info");
+}
+
+function openOptDeleteModal(items) {
+  const list = (items || []).filter(Boolean);
+  if (!list.length) return;
+  const modal = document.getElementById("modal-opt-delete");
+  if (!modal) return;
+  const titleEl = document.getElementById("opt-del-title");
+  const sumEl = document.getElementById("opt-del-summary");
+  const warnEl = document.getElementById("opt-del-warning");
+  const listEl = document.getElementById("opt-del-list");
+  const permCb = document.getElementById("opt-del-permanent");
+  const permNote = document.getElementById("opt-del-perm-note");
+  const cancelBtn = document.getElementById("opt-del-cancel");
+  const goBtn = document.getElementById("opt-del-go");
+
+  const totalBytes = list.reduce((a, c) => a + optSize(c), 0);
+  const hasDir = list.some((c) => c.is_dir);
+  const hasReview = list.some((c) => c.safety_tier === "review");
+  const isLarge = totalBytes >= 1024 * 1024 * 1024;
+
+  if (titleEl) titleEl.textContent = list.length === 1 ? `Delete "${list[0].name}"?` : `Delete ${list.length} Selected Items?`;
+  if (sumEl) sumEl.textContent = `${list.length} item(s) · Total ${fmtBytes(totalBytes)}`;
+
+  const warnings = [];
+  if (hasDir) warnings.push("Includes folder(s) — all contents inside will be removed.");
+  if (hasReview) warnings.push("Includes item(s) marked Needs Review — verify before deleting.");
+  if (isLarge) warnings.push("Total size exceeds 1 GB.");
+  if (warnEl) {
+    warnEl.textContent = warnings.join(" ");
+    warnEl.classList.toggle("hidden", warnings.length === 0);
+  }
+
+  if (listEl) {
+    listEl.innerHTML = list.slice(0, 50).map((c) =>
+      `<div>${escHtml(c.path || c.name)} (${fmtBytes(optSize(c))})</div>`
+    ).join("") + (list.length > 50 ? `<div>...and ${list.length - 50} more</div>` : "");
+  }
+
+  // Always default to safe Recycle Bin mode (unchecked)
+  const syncPerm = () => {
+    const isPerm = Boolean(permCb && permCb.checked);
+    if (permNote) permNote.classList.toggle("hidden", !isPerm);
+    if (goBtn) goBtn.textContent = isPerm ? "Permanently Delete" : "Move to Recycle Bin";
+  };
+  if (permCb) {
+    permCb.checked = false;
+    permCb.onchange = syncPerm;
+  }
+  syncPerm();
+
+  if (cancelBtn) cancelBtn.onclick = () => modal.classList.add("hidden");
+  if (goBtn) {
+    goBtn.onclick = async () => {
+      const permanent = Boolean(permCb && permCb.checked);
+      const paths = list.map((c) => c.path);
+      modal.classList.add("hidden");
+      setStatus(permanent ? "Permanently deleting..." : "Moving to Recycle Bin...", 20);
+      let res = null;
+      try {
+        res = await api().delete_optimizer_items(paths, permanent);
+      } catch (err) {
+        res = { ok: false, deleted_paths: [], failed: paths.map((p) => ({ path: p, error: err.message || String(err) })), freed_bytes: 0, permanent };
+      }
+      const deletedPaths = (res && Array.isArray(res.deleted_paths)) ? res.deleted_paths : [];
+      const failed = (res && Array.isArray(res.failed)) ? res.failed : [];
+      const freed = Number((res && res.freed_bytes) || 0);
+
+      const skippedLocked = Number((res && res.skipped_locked_count) || 0);
+      const partialPaths = (res && Array.isArray(res.partial_paths)) ? res.partial_paths : [];
+      if (deletedPaths.length) {
+        const delSet = new Set(deletedPaths.map(normWinPath));
+        state.scanCandidates = state.scanCandidates
+          .filter((c) => !delSet.has(normWinPath(c.path)))
+          .map((c) => {
+            if (optCategoryKey(c) !== "duplicate") return c;
+            const remDups = Array.isArray(c.duplicate_paths)
+              ? c.duplicate_paths.filter((p) => !delSet.has(normWinPath(p)))
+              : [];
+            if (c.duplicate_keep_path && delSet.has(normWinPath(c.duplicate_keep_path))) return null;
+            if (remDups.length < 2) return null;
+            return { ...c, duplicate_paths: remDups };
+          })
+          .filter(Boolean);
+        deletedPaths.forEach((p) => optSetMark(p, "none"));
+        if (state.optActivePath && delSet.has(normWinPath(state.optActivePath))) {
+          state.optActivePath = "";
+          const pb = document.getElementById("opt-preview-body");
+          if (pb) pb.innerHTML = `<p class="subtitle">Item deleted.</p>`;
+        }
+        state.optLastByCategory = null;
+        updateOptFilterCounts();
+        renderOptBreakdown(null);
+        renderOptTable();
+        const verb = permanent ? "Permanently deleted" : "Moved to Recycle Bin";
+        toast(`${verb}: ${deletedPaths.length} item(s), freed ${fmtBytes(freed)}.`, "success");
+        setStatus(`${verb} ${deletedPaths.length} item(s) (${fmtBytes(freed)})`, null);
+      }
+      if (partialPaths.length) {
+        toast(`Freed ${fmtBytes(freed)} across ${partialPaths.length} folder(s); skipped ${skippedLocked} in-use file(s).`, "warn");
+        setStatus(`Freed ${fmtBytes(freed)} (${skippedLocked} in-use file(s) skipped)`, null);
+      }
+      if (failed.length && !(partialPaths.length && failed.length === partialPaths.length)) {
+        const firstErr = failed[0].error || "Permission denied or locked";
+        toast(`Failed to delete ${failed.length} item(s): ${firstErr}`, "error");
+        if (!deletedPaths.length && !partialPaths.length) setStatus(`Delete failed: ${firstErr}`, null);
+      } else if (res && res.ok === false && !deletedPaths.length && !partialPaths.length) {
+        const errMsg = res.error || "Delete failed";
+        toast(`Delete failed: ${errMsg}`, "error");
+        setStatus(`Delete failed: ${errMsg}`, null);
+      }
+    };
+  }
+  modal.classList.remove("hidden");
+}
+
+function renderOptInspector(c, mediaHtml, res) {
+  const body = document.getElementById("opt-preview-body");
+  if (!body) return;
+  const mc = c.media_counts || {};
+  const mediaDesc = (mc.jpg || mc.png || mc.video)
+    ? `${(mc.jpg || 0) + (mc.png || 0)} img, ${mc.video || 0} vid`
+    : "\u2014";
+  const isSafe = c.safety_tier === "safe";
+  const safetyBadge = c.safety_tier
+    ? `<span class="${isSafe ? "badge-safe" : "badge-review"}">${isSafe ? "Safe" : "Needs Review"}</span>`
+    : "";
+  const conf = optConfidenceInfo(c);
+  const confBadge = conf ? `<span class="badge-conf ${conf.cls}" title="${escHtml(conf.tooltip)}">${conf.label}</span>` : "";
+  const confBoxHtml = conf
+    ? `<div id="opt-prev-conf" class="opt-conf-box">
+        <div class="opt-conf-head">
+          <strong>Why this confidence?</strong>
+          <span class="badge-conf ${conf.cls}">${escHtml(conf.tier)} &middot; ${conf.pct}%</span>
+        </div>
+        ${conf.factors.length ? `<div class="opt-conf-factors">${conf.factors.map((f) => {
+          const t = f.trim();
+          const fCls = t.startsWith("+") ? "is-pos" : (t.startsWith("-") ? "is-neg" : "is-neutral");
+          return `<span class="opt-factor-chip ${fCls}">${escHtml(t)}</span>`;
+        }).join("")}</div>` : `<div class="subtitle">No additional scoring factors reported.</div>`}
+      </div>`
+    : "";
+  const catKey = optCategoryKey(c);
+  const catMeta = OPT_CATEGORY_META[catKey] || { label: c.category || catKey };
+  const reasonText = c.safety_reason || "";
+  const reasonHtml = reasonText
+    ? `<div id="opt-prev-reason" class="opt-prev-reason ${isSafe ? "" : "is-review"}"><strong>Why flagged:</strong> ${escHtml(reasonText)}</div>`
+    : `<div id="opt-prev-reason" class="opt-prev-reason hidden"></div>`;
+  const dupKeep = c.duplicate_keep_path || "";
+  const dupHtml = dupKeep
+    ? `<div id="opt-prev-dup" class="opt-prev-dup"><strong>Duplicate of:</strong> ${escHtml(dupKeep)}</div>`
+    : "";
+  const curMark = optGetMark(c.path);
+  const canOpt = optCanOptimize(c);
+  const stateSwitcherHtml = `
+    <div class="opt-state-switcher" role="group" aria-label="Mark action for item">
+      <button type="button" class="opt-state-btn is-act ${curMark === "act" ? "active" : ""}" id="opt-prev-mark-act" ${canOpt ? "" : "disabled"} title="${canOpt ? "Mark for non-destructive Optimize" : "Delete-only item: cannot compress/re-encode"}">&#10003; Mark Optimize</button>
+      <button type="button" class="opt-state-btn is-del ${curMark === "delete" ? "active" : ""}" id="opt-prev-mark-del" title="Explicitly mark for Delete (Recycle Bin default)">&#128465; Mark Delete</button>
+      ${curMark !== "none" ? `<button type="button" class="opt-state-btn is-clear" id="opt-prev-mark-clear" title="Clear mark">Clear</button>` : ""}
+    </div>
+    ${!canOpt ? `<div class="opt-state-note">Delete-only item: compressing won't help much. Use <strong>Mark Delete</strong> (Recycle Bin default).</div>` : ""}`;
+  const children = (c.top_children && c.top_children.length)
+    ? c.top_children
+    : ((res && res.largest_children) || []);
+  const childrenHtml = children.length
+    ? `<div id="opt-prev-children" class="opt-prev-children"><div class="field-label" style="margin-top:2px">Largest Items</div>${children.slice(0, 5).map((ch) => `
+        <div class="opt-prev-child-row" title="${escHtml(ch.path || ch.name || "")}">
+          <span class="opt-prev-child-name">${ch.is_dir ? "\u{1F4C1} " : ""}${escHtml(ch.name || "")}</span>
+          <strong>${fmtBytes(ch.size_bytes ?? ch.size ?? 0)}</strong>
+        </div>`).join("")}</div>`
+    : `<div id="opt-prev-children" class="opt-prev-children hidden"></div>`;
+  const recLabel = c.action_type === "delete_safe" ? "Delete (Recycle Bin)"
+    : (c.recommended_action === "reencode" ? "Re-encode Media"
+    : (c.action_type === "repack_prism" || c.source_kind === "archive" ? "Repack to .prism" : "Compress (.prism)"));
+  const fileCntStr = c.file_count != null ? Number(c.file_count).toLocaleString() : (c.is_dir ? "0" : "1");
+  const ageStr = c.age_days != null ? `${c.age_days}d ago` : "\u2014";
+
+  body.innerHTML = `
+    ${mediaHtml}
+    ${stateSwitcherHtml}
+    <div class="opt-row-badges">
+      ${safetyBadge}
+      ${confBadge}
+      <span class="badge-cat badge-cat-${escHtml(catKey)}">${escHtml(catMeta.label)}</span>
+    </div>
+    ${reasonHtml}
+    ${confBoxHtml}
+    ${dupHtml}
+    <div class="opt-prev-path-row">
+      <div class="opt-prev-path" title="${escHtml(c.path)}">${escHtml(c.path)}</div>
+      <button class="btn-ghost btn-sm" id="opt-prev-copy-path" title="Copy full path">Copy</button>
+    </div>
+    <div class="kv-list">
+      <div class="kv-row"><span>Size</span><strong>${fmtBytes(optSize(c))}</strong></div>
+      <div class="kv-row"><span>Est. Savings</span><strong>${fmtBytes(optSaved(c))} (${optPct(c)}%)</strong></div>
+      <div class="kv-row"><span>Category</span><strong>${escHtml(catMeta.label)}</strong></div>
+      <div class="kv-row"><span>File Count</span><strong>${fileCntStr}</strong></div>
+      <div class="kv-row"><span>Age</span><strong>${ageStr}</strong></div>
+      <div class="kv-row"><span>Recommended</span><strong>${escHtml(recLabel)}</strong></div>
+      <div class="kv-row"><span>Media</span><strong>${mediaDesc}</strong></div>
+    </div>
+    ${childrenHtml}
+    <div class="opt-prev-actions">
+      <button class="btn-secondary btn-sm" id="opt-prev-open">Reveal</button>
+      ${c.is_dir ? `<button class="btn-secondary btn-sm" id="opt-prev-drill">Drill In</button>` : ""}
+      ${(c.recommended_action === "reencode" || catKey === "large_media") ? `<button class="btn-secondary btn-sm" id="opt-prev-media">Media Tab</button>` : ""}
+      <button class="btn-secondary btn-sm" id="opt-prev-compress" ${canOpt ? "" : "disabled"}>Compress</button>
+      <button class="btn-danger-outline" id="opt-prev-delete">Delete</button>
+      <button class="btn-ghost btn-sm" id="opt-prev-exclude">Exclude</button>
+    </div>
+  `;
+
+  const markActBtn = document.getElementById("opt-prev-mark-act");
+  if (markActBtn) {
+    markActBtn.onclick = () => {
+      optSetMark(c.path, optGetMark(c.path) === "act" ? "none" : "act");
+      renderOptTable();
+      renderOptInspector(c, mediaHtml, res);
+    };
+  }
+  const markDelBtn = document.getElementById("opt-prev-mark-del");
+  if (markDelBtn) {
+    markDelBtn.onclick = () => {
+      optSetMark(c.path, optGetMark(c.path) === "delete" ? "none" : "delete");
+      renderOptTable();
+      renderOptInspector(c, mediaHtml, res);
+    };
+  }
+  const markClrBtn = document.getElementById("opt-prev-mark-clear");
+  if (markClrBtn) {
+    markClrBtn.onclick = () => {
+      optSetMark(c.path, "none");
+      renderOptTable();
+      renderOptInspector(c, mediaHtml, res);
+    };
+  }
+
+  const imgEl = document.getElementById("opt-prev-img");
+  if (imgEl) imgEl.onclick = () => openMediaLightbox(c.path, [c.path]);
+  const copyBtn = document.getElementById("opt-prev-copy-path");
+  if (copyBtn) copyBtn.onclick = () => copyOptPath(c.path);
+  const openBtn = document.getElementById("opt-prev-open");
+  if (openBtn) openBtn.onclick = () => api().fs_open_in_explorer(c.path);
+  const drillBtn = document.getElementById("opt-prev-drill");
+  if (drillBtn) drillBtn.onclick = () => { if (window.__drillIntoOptFolder) window.__drillIntoOptFolder(c.path); };
+  const medBtn = document.getElementById("opt-prev-media");
+  if (medBtn) {
+    medBtn.onclick = () => {
+      if (window.__addPathsToMediaQueue) {
+        window.__addPathsToMediaQueue([c.path]);
+        switchView("media");
+      }
+    };
+  }
+  const compBtn = document.getElementById("opt-prev-compress");
+  if (compBtn) {
+    compBtn.onclick = () => {
+      optClearAllMarks();
+      optSetMark(c.path, "act");
+      renderOptTable();
+      const b = document.getElementById("btn-opt-compress");
+      if (b) b.click();
+    };
+  }
+  const delBtn = document.getElementById("opt-prev-delete");
+  if (delBtn) delBtn.onclick = () => openOptDeleteModal([c]);
+  const exclBtn = document.getElementById("opt-prev-exclude");
+  if (exclBtn) exclBtn.onclick = () => excludeOptPaths([c.path]);
+}
+
+function closeOptPreview() {
+  const panel = document.getElementById("opt-preview-panel");
+  if (panel) panel.classList.add("hidden");
+  const backdrop = document.getElementById("opt-preview-backdrop");
+  if (backdrop) backdrop.classList.add("hidden");
 }
 
 async function showOptPreview(c) {
   if (!c) return;
   state.optActivePath = c.path;
+  const panel = document.getElementById("opt-preview-panel");
+  if (panel) panel.classList.remove("hidden");
+  const backdrop = document.getElementById("opt-preview-backdrop");
+  if (backdrop) backdrop.classList.remove("hidden");
   document.querySelectorAll("#opt-tbody tr").forEach((tr) => {
     tr.classList.toggle("row-active", tr.dataset.path === c.path);
   });
   const body = document.getElementById("opt-preview-body");
   const fullBtn = document.getElementById("btn-opt-preview-full");
   if (!body) return;
-  fullBtn.classList.add("hidden");
-  body.innerHTML = `<p class="subtitle">Loading preview for ${escHtml(c.name)}...</p>`;
+  if (fullBtn) fullBtn.classList.add("hidden");
 
-  const res = await api().get_media_preview(c.path, 640);
+  renderOptInspector(c, `<p class="subtitle">Loading preview for ${escHtml(c.name)}...</p>`, null);
+
+  let res = null;
+  try {
+    res = await api().get_media_preview(c.path, 640);
+  } catch (_) { /* preview optional */ }
   if (state.optActivePath !== c.path) return;
 
   let mediaHtml = "";
   if (res && res.ok) {
     if (res.kind === "image" && res.data_url) {
       mediaHtml = `<div class="preview-media-stage"><img id="opt-prev-img" src="${res.data_url}" alt="${escHtml(c.name)}" /></div>`;
-      fullBtn.classList.remove("hidden");
-      fullBtn.onclick = () => openMediaLightbox(c.path, [c.path]);
+      if (fullBtn) {
+        fullBtn.classList.remove("hidden");
+        fullBtn.onclick = () => openMediaLightbox(c.path, [c.path]);
+      }
     } else if (res.kind === "video") {
       if (res.video_url) {
         mediaHtml = `<div class="preview-media-stage"><video controls playsinline ${res.poster_data_url ? `poster="${res.poster_data_url}"` : ""} src="${res.video_url}"></video></div>`;
       } else if (res.poster_data_url) {
         mediaHtml = `<div class="preview-media-stage"><img id="opt-prev-img" src="${res.poster_data_url}" alt="${escHtml(c.name)}" /></div>`;
       }
-      fullBtn.classList.remove("hidden");
-      fullBtn.onclick = () => openMediaLightbox(c.path, [c.path]);
+      if (fullBtn) {
+        fullBtn.classList.remove("hidden");
+        fullBtn.onclick = () => openMediaLightbox(c.path, [c.path]);
+      }
     } else if (res.kind === "folder") {
       const samples = res.samples || [];
       if (samples.length) {
@@ -991,79 +1847,102 @@ async function showOptPreview(c) {
       }
     }
   }
-
-  const mc = c.media_counts || {};
-  const mediaDesc = (mc.jpg || mc.png || mc.video)
-    ? `${(mc.jpg || 0) + (mc.png || 0)} img, ${mc.video || 0} vid`
-    : "—";
-  body.innerHTML = `
-    ${mediaHtml}
-    <div class="kv-list">
-      <div class="kv-row"><span>Name</span><strong>${escHtml(c.name)}</strong></div>
-      <div class="kv-row"><span>Size</span><strong>${fmtBytes(c.size_bytes)}</strong></div>
-      <div class="kv-row"><span>Est. Savings</span><strong>${fmtBytes(c.est_saved_bytes)} (${c.est_savings_pct}%)</strong></div>
-      <div class="kv-row"><span>Age</span><strong>${c.age_days} days</strong></div>
-      <div class="kv-row"><span>Media</span><strong>${mediaDesc}</strong></div>
-    </div>
-    <div class="input-row" style="flex-wrap:wrap;margin-top:4px">
-      <button class="btn-secondary btn-sm" id="opt-prev-open">Open in Explorer</button>
-      ${c.is_dir ? `<button class="btn-secondary btn-sm" id="opt-prev-drill">Drill In</button>` : ""}
-      ${c.recommended_action === "reencode" ? `<button class="btn-secondary btn-sm" id="opt-prev-media">Media Tab</button>` : ""}
-    </div>
-  `;
-  const imgEl = document.getElementById("opt-prev-img");
-  if (imgEl) imgEl.onclick = () => openMediaLightbox(c.path, [c.path]);
-  document.getElementById("opt-prev-open").onclick = () => api().fs_open_in_explorer(c.path);
-  const drillBtn = document.getElementById("opt-prev-drill");
-  if (drillBtn) drillBtn.onclick = () => { if (window.__drillIntoOptFolder) window.__drillIntoOptFolder(c.path); };
-  const medBtn = document.getElementById("opt-prev-media");
-  if (medBtn) medBtn.onclick = () => {
-    if (window.__addPathsToMediaQueue) {
-      window.__addPathsToMediaQueue([c.path]);
-      switchView("media");
-    }
-  };
+  renderOptInspector(c, mediaHtml, res);
 }
 
 function renderOptTable() {
   const filtered = getFilteredOptCandidates();
   const tbody = document.getElementById("opt-tbody");
-  tbody.innerHTML = !filtered.length ? emptyRow(6, "\u{1F50D}", state.scanCandidates.length ? "No results match this filter" : "No scan results yet", state.scanCandidates.length ? "Try another category tab or clear the filter box." : "Pick folders on the left and scan to find reclaimable space.", state.scanCandidates.length ? [] : [["btn-opt-scan", "Scan Now"]]) : filtered.map((c) => {
-    let badge = "";
+  if (!tbody) return;
+  const visCount = optVisibleCandidates().length;
+
+  let emptyHtml = "";
+  if (!filtered.length) {
+    if (state.optScanError) {
+      emptyHtml = `<tr class="empty-row"><td colspan="6"><div class="empty-state opt-error-state"><div class="empty-icon">\u26A0\uFE0F</div><strong>Scan failed</strong><span>${escHtml(state.optScanError)}</span><div class="empty-actions"><button class="btn-primary btn-sm empty-cta" data-click="btn-opt-scan">Retry Scan</button></div></div></td></tr>`;
+    } else if (visCount > 0) {
+      emptyHtml = emptyRow(6, "\u{1F50D}", "No results match this filter", "Try another category tab or clear the filter box.", []);
+    } else if (state.optHasScanned && state.scanCandidates.length === 0) {
+      emptyHtml = emptyRow(6, "\u2728", "All clean!", "No reclaimable junk, caches, or stale files matched your scan options.", []);
+    } else {
+      emptyHtml = emptyRow(6, "\u{1F50D}", "No scan results yet", "Pick a preset or folders above and scan to find reclaimable space.", [["btn-opt-scan", "Scan Now"]]);
+    }
+  }
+
+  tbody.innerHTML = !filtered.length ? emptyHtml : filtered.map((c) => {
+    const catKey = optCategoryKey(c);
+    const catMeta = OPT_CATEGORY_META[catKey] || { label: c.category || catKey };
+    const isSafe = c.safety_tier === "safe";
+    const safetyBadge = c.safety_tier
+      ? `<span class="${isSafe ? "badge-safe" : "badge-review"}" title="${escHtml(c.safety_reason || "")}">${isSafe ? "Safe" : "Review"}</span>`
+      : "";
+    const conf = optConfidenceInfo(c);
+    const confBadge = conf ? `<span class="badge-conf ${conf.cls}" title="${escHtml(conf.tooltip)}">${conf.label}</span>` : "";
+    const metaParts = [];
+    if (c.is_dir && c.file_count != null) metaParts.push(`${Number(c.file_count).toLocaleString()} files`);
+    if (c.age_days != null) metaParts.push(`${c.age_days}d ago`);
     if (c.source_kind === "media_folder") {
       const mc = c.media_counts || {};
-      const imgCnt = (mc.jpg || 0) + (mc.png || 0);
-      const vidCnt = mc.video || 0;
-      badge = `[Media · ${imgCnt} img, ${vidCnt} vid]`;
-    } else if (c.source_kind === "media_file") {
-      badge = `[Media File]`;
-    } else if (c.source_kind === "folder") {
-      badge = `[Folder · ${c.file_count || 0} files]`;
-    } else if (c.source_kind === "archive") {
-      badge = `[Archive Verified]`;
+      metaParts.push(`${(mc.jpg || 0) + (mc.png || 0)} img, ${mc.video || 0} vid`);
     }
-    const stratBadge = c.recommended_action === "reencode"
-      ? `<span class="badge-pill badge-media">Re-encode</span>`
-      : (c.source_kind === "archive"
-          ? `<span class="badge-pill badge-archive">Repack</span>`
-          : `<span class="badge-pill badge-compress">Compress</span>`);
-    const parentDir = c.path.replace(/[\\/][^\\/]+$/, "");
-    const checked = state.selectedScan.has(c.path) ? "checked" : "";
+    const metaText = metaParts.join(" \u00B7 ");
+    const delOnly = optIsDeleteOnly(c);
+    const mark = optGetMark(c.path);
+    const tickTitle = delOnly
+      ? "Delete-only item: click to mark for Recycle Bin"
+      : "Click to cycle: Optimize \u2192 Delete \u2192 Clear";
+    const tickAria = `${c.name}: ${mark === "act" ? "marked for Optimize" : (mark === "delete" ? "marked for Delete" : "unmarked")}`;
+    const stratTip = delOnly
+      ? "Delete-only item: compressing won't help much. Click tick or Del to recycle/delete (your choice only)."
+      : (c.recommended_action === "reencode" || c.action_type === "media_native" || c.action_type === "media_lossless"
+          ? "Non-destructive media re-encode (lossless JXL/WebP or visual-lossless AV1/HEVC)"
+          : (c.source_kind === "archive" || c.action_type === "repack_prism"
+              ? "Lossless repack into a smaller .prism archive"
+              : "Lossless reversible .prism archive with SHA-256 verification"));
+    const stratBadge = delOnly
+      ? `<span class="badge-pill badge-delete" title="${escHtml(stratTip)}">Delete choice</span>`
+      : (c.recommended_action === "reencode" || c.action_type === "media_native" || c.action_type === "media_lossless"
+          ? `<span class="badge-pill badge-media" title="${escHtml(stratTip)}">Re-encode</span>`
+          : (c.source_kind === "archive" || c.action_type === "repack_prism"
+              ? `<span class="badge-pill badge-archive" title="${escHtml(stratTip)}">Repack</span>`
+              : `<span class="badge-pill badge-compress" title="${escHtml(stratTip)}">Compress</span>`));
+    const parentDir = (c.path || "").replace(/[\\/][^\\/]+$/, "");
+    const dupBase = c.duplicate_keep_path ? String(c.duplicate_keep_path).split(/[\\/]/).pop() : "";
+    const dupLine = c.duplicate_keep_path
+      ? `<div class="opt-row-dup" title="Duplicate of ${escHtml(c.duplicate_keep_path)}">Duplicate of ${escHtml(dupBase || c.duplicate_keep_path)}</div>`
+      : "";
+    const reasonLine = c.safety_reason || dupLine || parentDir;
+    const subParts = [];
+    if (c.duplicate_keep_path) subParts.push(`Dup of ${dupBase || c.duplicate_keep_path}`);
+    if (metaText) subParts.push(metaText);
+    if (c.safety_reason) subParts.push(c.safety_reason);
+    const fullTip = [c.path, c.safety_reason, c.duplicate_keep_path ? `Duplicate of ${c.duplicate_keep_path}` : ""].filter(Boolean).join("\n");
     return `
-      <tr data-path="${escHtml(c.path)}" class="${state.optActivePath === c.path ? "row-active" : ""}">
-        <td><input type="checkbox" class="opt-cb" data-path="${escHtml(c.path)}" ${checked} /></td>
-        <td title="${escHtml(c.path)}" class="opt-row-click" style="cursor:pointer">
-          <div>${escHtml(c.name)} <small style="color:var(--text-muted)">${badge}</small></div>
-          <small style="color:var(--text-muted)">${escHtml(parentDir)}</small>
+      <tr data-path="${escHtml(c.path)}" data-opt-state="${mark}" class="${state.optActivePath === c.path ? "row-active" : ""}">
+        <td>
+          <button type="button" class="opt-tick opt-tick-${mark} ${delOnly ? "opt-tick-del-only" : ""}" data-path="${escHtml(c.path)}" data-opt-state="${mark}" title="${escHtml(tickTitle)}" aria-label="${escHtml(tickAria)}">${optTickSvg(mark)}</button>
+        </td>
+        <td title="${escHtml(fullTip)}" class="opt-row-click" style="cursor:pointer">
+          <div class="opt-row-title">
+            <strong>${escHtml(c.name)}</strong>
+            ${safetyBadge}
+            ${confBadge}
+            <span class="badge-cat badge-cat-${escHtml(catKey)}">${escHtml(catMeta.label)}</span>
+            ${delOnly ? `<span class="opt-row-del-hint">Del-only</span>` : ""}
+          </div>
+          <div class="opt-row-sub">
+            <span class="opt-row-reason-inline">${escHtml(subParts.join(" \u00B7 ") || parentDir)}</span>
+          </div>
         </td>
         <td>${stratBadge}</td>
-        <td>${fmtBytes(c.size_bytes)}</td>
-        <td>${fmtBytes(c.est_saved_bytes)} (${c.est_savings_pct}%)</td>
+        <td>${fmtBytes(optSize(c))}</td>
+        <td>${fmtBytes(optSaved(c))} <small style="color:var(--text-muted)">(${optPct(c)}%)</small></td>
         <td>
           <div class="action-cell">
-            <button class="btn-secondary btn-sm btn-opt-preview" data-path="${escHtml(c.path)}">Preview</button>
-            <button class="btn-ghost btn-sm btn-opt-open" data-path="${escHtml(c.path)}" title="Open in Explorer">Open</button>
-            ${c.is_dir ? `<button class="btn-secondary btn-sm btn-opt-drill" data-path="${escHtml(c.path)}">Drill</button>` : ""}
+            <button class="btn-secondary btn-sm btn-opt-preview" data-path="${escHtml(c.path)}" title="Inspect item">View</button>
+            <button class="btn-ghost btn-sm btn-opt-open" data-path="${escHtml(c.path)}" title="Reveal in Explorer">Open</button>
+            ${c.is_dir ? `<button class="btn-secondary btn-sm btn-opt-drill" data-path="${escHtml(c.path)}" title="Scan inside folder">Drill</button>` : ""}
+            <button class="btn-danger-outline btn-opt-delete" data-path="${escHtml(c.path)}" title="Delete item">Del</button>
           </div>
         </td>
       </tr>
@@ -1071,10 +1950,8 @@ function renderOptTable() {
   }).join("");
 
   bindEmptyCtas(tbody);
-  const selAll = document.getElementById("opt-select-all");
-  if (selAll) {
-    selAll.checked = filtered.length > 0 && filtered.every((c) => state.selectedScan.has(c.path));
-  }
+  syncOptSelectAll(filtered);
+
   tbody.querySelectorAll(".btn-opt-preview").forEach((b) => {
     b.onclick = () => {
       const cand = filtered.find((x) => x.path === b.dataset.path);
@@ -1096,20 +1973,20 @@ function renderOptTable() {
       if (window.__drillIntoOptFolder) window.__drillIntoOptFolder(b.dataset.path);
     };
   });
-  tbody.querySelectorAll(".btn-opt-to-media").forEach((b) => {
+  tbody.querySelectorAll(".btn-opt-delete").forEach((b) => {
     b.onclick = () => {
-      if (window.__addPathsToMediaQueue) {
-        window.__addPathsToMediaQueue([b.dataset.path]);
-        switchView("media");
-      }
+      const cand = filtered.find((x) => x.path === b.dataset.path);
+      if (cand) openOptDeleteModal([cand]);
     };
   });
-  tbody.querySelectorAll(".opt-cb").forEach((cb) => {
-    cb.onchange = () => {
-      if (cb.checked) state.selectedScan.add(cb.dataset.path);
-      else state.selectedScan.delete(cb.dataset.path);
-      renderOptKpis();
-      updateOptActionButtons();
+  tbody.querySelectorAll(".opt-tick").forEach((btn) => {
+    btn.onclick = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      const cand = filtered.find((x) => x.path === btn.dataset.path);
+      if (!cand) return;
+      optCycleMark(cand);
+      state.optActivePath = cand.path;
+      renderOptTable();
     };
   });
   renderOptKpis();
@@ -1117,14 +1994,23 @@ function renderOptTable() {
 }
 
 function renderScanResults(data) {
-  const sf = data.scanned_folders ? `${data.scanned_folders} folders, ` : "";
-  const sysSk = data.skipped_system_dirs ? `, ${data.skipped_system_dirs} system dirs` : "";
-  const denSk = data.skipped_access_denied ? `, ${data.skipped_access_denied} access denied` : "";
-  const optSk = data.skipped_already_optimized ? `, ${data.skipped_already_optimized} already optimized` : "";
+  const stats = (data && data.stats) || data || {};
+  const scannedFolders = stats.scanned_folders || data.scanned_folders || 0;
+  const scannedFiles = stats.scanned_files || data.scanned_files || 0;
+  const scannedBytes = stats.scanned_bytes || data.scanned_bytes || 0;
+  const sf = scannedFolders ? `${scannedFolders} folders, ` : "";
+  const sysSk = stats.skipped_system_dirs ? `, ${stats.skipped_system_dirs} system dirs` : "";
+  const denSk = stats.skipped_access_denied ? `, ${stats.skipped_access_denied} access denied` : "";
+  const repSk = stats.skipped_reparse ? `, ${stats.skipped_reparse} symlinks` : "";
+  const cldSk = stats.skipped_cloud_placeholders ? `, ${stats.skipped_cloud_placeholders} cloud placeholders` : "";
+  const optSk = stats.skipped_already_optimized ? `, ${stats.skipped_already_optimized} already optimized` : "";
+  const totalReclaim = data.total_reclaimable_bytes ?? data.total_est_saved_bytes ?? data.total_est_saved ?? state.scanCandidates.reduce((a, c) => a + optSaved(c), 0);
+  const totalCands = data.total_candidates ?? state.scanCandidates.length;
+
   document.getElementById("opt-summary").textContent =
-    `Scanned ${sf}${data.scanned_files} files (${fmtBytes(data.scanned_bytes)}) in ${data.elapsed_sec || 0}s · ` +
-    `Found ${data.total_candidates} optimizable (${fmtBytes(data.total_est_saved_bytes)} reclaimable) · ` +
-    `Skipped: ${data.skipped_too_new || 0} too new, ${data.skipped_too_small || 0} too small, ${data.skipped_incompressible || 0} incompressible${sysSk}${denSk}${optSk}` +
+    `Scanned ${sf}${scannedFiles} files (${fmtBytes(scannedBytes)}) in ${data.elapsed_sec || 0}s · ` +
+    `Found ${totalCands} optimizable (${fmtBytes(totalReclaim)} reclaimable) · ` +
+    `Skipped: ${stats.skipped_too_new || 0} too new, ${stats.skipped_too_small || 0} too small, ${stats.skipped_incompressible || 0} incompressible${sysSk}${denSk}${repSk}${cldSk}${optSk}` +
     (data.archives_probed ? `, ${data.archives_rejected || 0}/${data.archives_probed} archives rejected.` : ".");
 
   const notesEl = document.getElementById("opt-notes");
@@ -1141,26 +2027,18 @@ function renderScanResults(data) {
     if (notesBtn) notesBtn.classList.add("hidden");
   }
 
-  const cntAll = state.scanCandidates.length;
-  const cntMedia = state.scanCandidates.filter((c) => c.source_kind === "media_folder" || c.source_kind === "media_file").length;
-  const cntFolder = state.scanCandidates.filter((c) => c.source_kind === "folder" || c.source_kind === "media_folder").length;
-  const cntArc = state.scanCandidates.filter((c) => c.source_kind === "archive").length;
-  const cntFile = state.scanCandidates.filter((c) => c.source_kind === "file" || c.source_kind === "media_file").length;
-  document.getElementById("opt-cnt-all").textContent = String(cntAll);
-  document.getElementById("opt-cnt-media").textContent = String(cntMedia);
-  document.getElementById("opt-cnt-folder").textContent = String(cntFolder);
-  document.getElementById("opt-cnt-archive").textContent = String(cntArc);
-  document.getElementById("opt-cnt-file").textContent = String(cntFile);
-  const cntSafe = (state.scanCandidates || []).filter((it) => it.safety_tier === "safe").length;
-  const cntReview = (state.scanCandidates || []).filter((it) => it.safety_tier === "review").length;
-  const elCntSafe = document.getElementById("opt-cnt-safe");
-  if (elCntSafe) elCntSafe.textContent = String(cntSafe);
-  const elCntRev = document.getElementById("opt-cnt-review");
-  if (elCntRev) elCntRev.textContent = String(cntReview);
-  const btnSafe = document.getElementById("btn-opt-select-safe");
-  if (btnSafe) btnSafe.disabled = cntSafe === 0;
-  document.getElementById("btn-opt-select-media").disabled = cntMedia === 0;
-
+  updateOptFilterCounts();
+  renderOptBreakdown(data.by_category || state.optLastByCategory);
+  // Auto-collapse pre-scan setup card after scan so the results table gets full viewport height!
+  const scopeCard = document.getElementById("opt-scope-card");
+  const toggleSetupBtn = document.getElementById("btn-opt-toggle-setup");
+  if (scopeCard && state.scanCandidates.length > 0) {
+    scopeCard.classList.add("is-collapsed");
+    if (toggleSetupBtn) {
+      toggleSetupBtn.classList.remove("hidden");
+      toggleSetupBtn.textContent = "Edit Setup";
+    }
+  }
   renderOptTable();
 }
 
@@ -1181,7 +2059,7 @@ async function refreshVault() {
       <td title="${escHtml(it.original_path)}">${escHtml(it.name)}</td>
       <td>${fmtBytes(it.orig_bytes)}</td>
       <td>${fmtBytes(it.comp_bytes)}</td>
-      <td>${fmtBytes(it.saved_bytes)}</td>
+      <td>${fmtBytes(it.saved_bytes)}${it.orig_bytes > 0 ? `<br><small class="vault-saved-pct">${Math.round((Number(it.saved_bytes) || 0) / Number(it.orig_bytes) * 100)}%</small>` : ""}</td>
       <td>
         <button class="btn-primary btn-sm v-open" data-id="${escHtml(it.id)}">Open</button>
         <button class="btn-secondary btn-sm v-rest" data-id="${escHtml(it.id)}">Restore</button>
@@ -1211,6 +2089,10 @@ function renderBenchChart() {
   const rows = state.corpusBench;
   const metric = document.getElementById("bench-metric").value;
   const chart = document.getElementById("bench-chart");
+  const dirNote = document.getElementById("bench-direction-note");
+  if (dirNote) {
+    dirNote.textContent = (metric === "enc" || metric === "dec") ? "Higher is better" : "Lower is better";
+  }
   if (!rows.length) { chart.innerHTML = "<div class='subtitle'>No corpus data</div>"; return; }
   const getVal = (obj) => {
     if (metric === "ratio") return obj.ratio_pct || 0;
@@ -1325,11 +2207,20 @@ function populateThreadSelect(el, cpuInfo, selectedVal) {
   el.value = String(vals.has(clamped) ? clamped : 0);
 }
 
+function updateThemeQuickBtn(theme) {
+  const btn = document.getElementById("btn-theme-quick");
+  if (!btn) return;
+  const isLight = theme === "light";
+  btn.textContent = isLight ? "\u2600 Theme: Light" : "\u263E Theme: Dark";
+}
+
 async function loadSettings() {
   const s = await api().get_settings();
   state.settings = s;
-  document.documentElement.setAttribute("data-theme", s.theme || "dark");
-  document.getElementById("set-theme").value = s.theme || "dark";
+  const theme = s.theme || "dark";
+  document.documentElement.setAttribute("data-theme", theme);
+  document.getElementById("set-theme").value = theme;
+  updateThemeQuickBtn(theme);
   document.getElementById("set-unit").value = s.size_unit || "MB (1024)";
   document.getElementById("set-level").value = String(s.default_level || 9);
   const cpu = s.cpu_info || { physical_cores: 1, logical_threads: 1 };
@@ -1424,6 +2315,9 @@ window.addEventListener("pywebviewready", async () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
     await api().save_settings({ theme: next });
     document.documentElement.setAttribute("data-theme", next);
+    const setThemeEl = document.getElementById("set-theme");
+    if (setThemeEl) setThemeEl.value = next;
+    updateThemeQuickBtn(next);
   };
   document.getElementById("btn-cancel-task").onclick = () => api().cancel_task();
   document.getElementById("btn-toggle-drawer").onclick = () => {
@@ -1730,17 +2624,72 @@ window.addEventListener("pywebviewready", async () => {
       };
     });
   }
+  async function loadOptDrivePills() {
+    state.optDrivesLoaded = true;
+    const bar = document.getElementById("opt-drive-pills");
+    if (!bar) return;
+    let drives = [];
+    try {
+      const res = await api().get_drives();
+      if (Array.isArray(res) && res.length) {
+        drives = res.map((d) => (typeof d === "string" ? d : (d.path || d.drive || d.name || ""))).filter(Boolean);
+      }
+    } catch (_) { /* optional */ }
+    if (!drives.length) drives = ["C:\\"];
+    const statuses = await Promise.all(drives.map(async (dr) => {
+      let info = null;
+      try { info = await api().get_disk_status(dr); } catch (_) { /* optional */ }
+      return { drive: dr, info };
+    }));
+    const firstValid = statuses.find((s) => s.info && s.info.free_bytes != null);
+    if (firstValid && !state.optDiskStatus) {
+      state.optDiskStatus = firstValid.info;
+      renderOptKpis();
+    }
+    bar.innerHTML = statuses.map(({ drive, info }) => {
+      const norm = drive.endsWith("\\") ? drive : `${drive}\\`;
+      const active = state.optRoots.some((r) => r.toLowerCase() === norm.toLowerCase()) ? "active" : "";
+      const hasInfo = info && info.total_bytes > 0 && info.free_bytes != null;
+      const usedPct = hasInfo ? Math.max(0, Math.min(100, Math.round(((info.total_bytes - info.free_bytes) / info.total_bytes) * 100))) : 0;
+      const fillCls = usedPct >= 90 ? "crit" : (usedPct >= 75 ? "warn" : "");
+      const meta = hasInfo ? `${fmtBytes(info.free_bytes)} free / ${fmtBytes(info.total_bytes)}` : "Click to scan";
+      return `<button type="button" class="drive-pill ${active}" data-drive="${escHtml(norm)}" title="Toggle ${escHtml(norm)} as scan root">
+        <div class="drive-pill-head"><strong>${escHtml(norm)}</strong><span>${escHtml(meta)}</span></div>
+        ${hasInfo ? `<div class="drive-pill-track"><div class="drive-pill-fill ${fillCls}" style="width:${usedPct}%"></div></div>` : ""}
+      </button>`;
+    }).join("");
+    bar.querySelectorAll(".drive-pill").forEach((b) => {
+      b.onclick = async () => {
+        const dr = b.dataset.drive;
+        const exists = state.optRoots.some((x) => x.toLowerCase() === dr.toLowerCase());
+        if (exists) {
+          state.optRoots = state.optRoots.filter((x) => x.toLowerCase() !== dr.toLowerCase());
+        } else {
+          state.optRoots.push(dr);
+          try {
+            const disk = await api().get_disk_status(dr);
+            if (disk && disk.free_bytes != null) state.optDiskStatus = disk;
+          } catch (_) { /* optional */ }
+        }
+        renderOptRoots();
+        loadOptQuickFolders();
+        loadOptDrivePills();
+        renderOptKpis();
+      };
+    });
+  }
   renderOptRoots();
   loadOptQuickFolders();
+  loadOptDrivePills();
   const removeCompletedFromScan = async (donePaths) => {
     const doneSet = new Set(donePaths);
     state.scanCandidates = state.scanCandidates.filter((c) => !doneSet.has(c.path));
-    donePaths.forEach((p) => state.selectedScan.delete(p));
+    donePaths.forEach((p) => optSetMark(p, "none"));
     renderScanResults({
       elapsed_sec: 0, scanned_files: state.scanCandidates.length,
-      scanned_bytes: state.scanCandidates.reduce((a, c) => a + c.size_bytes, 0),
+      scanned_bytes: state.scanCandidates.reduce((a, c) => a + optSize(c), 0),
       total_candidates: state.scanCandidates.length,
-      total_est_saved_bytes: state.scanCandidates.reduce((a, c) => a + c.est_saved_bytes, 0), notes: [],
+      total_est_saved_bytes: state.scanCandidates.reduce((a, c) => a + optSaved(c), 0), notes: [],
     });
   };
   document.getElementById("btn-opt-browse").onclick = async () => {
@@ -1790,46 +2739,214 @@ window.addEventListener("pywebviewready", async () => {
     updateOptBackBtn();
     document.getElementById("btn-opt-scan").click();
   };
+  const toggleSetupBtn = document.getElementById("btn-opt-toggle-setup");
+  if (toggleSetupBtn) {
+    toggleSetupBtn.onclick = () => {
+      const sc = document.getElementById("opt-scope-card");
+      if (!sc) return;
+      const collapsed = sc.classList.toggle("is-collapsed");
+      toggleSetupBtn.textContent = collapsed ? "Edit Setup" : "Hide Setup";
+    };
+  }
+  const closePrevBtn = document.getElementById("btn-opt-close-preview");
+  if (closePrevBtn) {
+    closePrevBtn.onclick = () => closeOptPreview();
+  }
+  const prevBackdrop = document.getElementById("opt-preview-backdrop");
+  if (prevBackdrop) {
+    prevBackdrop.onclick = () => closeOptPreview();
+  }
   document.getElementById("btn-opt-toggle-opts").onclick = () => {
+    const sc = document.getElementById("opt-scope-card");
+    if (sc && sc.classList.contains("is-collapsed")) {
+      sc.classList.remove("is-collapsed");
+      if (toggleSetupBtn) toggleSetupBtn.textContent = "Hide Setup";
+    }
     document.getElementById("opt-advanced-opts").classList.toggle("hidden");
   };
   document.getElementById("opt-select-all").onchange = (e) => {
     const checked = e.target.checked;
     for (const c of getFilteredOptCandidates()) {
-      if (checked) state.selectedScan.add(c.path);
-      else state.selectedScan.delete(c.path);
+      if (checked) {
+        if (optCanOptimize(c)) optSetMark(c.path, "act");
+      } else {
+        optSetMark(c.path, "none");
+      }
     }
     renderOptTable();
   };
   const btnSelectSafe = document.getElementById("btn-opt-select-safe");
   if (btnSelectSafe) {
     btnSelectSafe.onclick = () => {
-      state.selectedScan.clear();
-      state.scanCandidates.forEach((it) => { if (it.safety_tier === "safe") state.selectedScan.add(it.path); });
+      optClearAllMarks();
+      optVisibleCandidates().forEach((it) => {
+        if (it.safety_tier === "safe" && optCanOptimize(it) && (Number(it.confidence ?? 0) >= 80)) {
+          optSetMark(it.path, "act");
+        }
+      });
       renderOptTable();
     };
   }
-  const btnRunRec = document.getElementById("btn-opt-run-recommended");
-  if (btnRunRec) {
-    btnRunRec.onclick = async () => {
-      const sel = state.scanCandidates.filter((it) => state.selectedScan.has(it.path));
-      if (!sel.length) return;
-      const lvl = parseInt(document.getElementById("opt-comp-level")?.value || "5", 10);
-      const lowStorage = !!document.getElementById("opt-low-storage")?.checked;
-      const imgMode = document.getElementById("opt-img-mode")?.value || "hybrid";
-      const vidMode = document.getElementById("opt-vid-mode")?.value || "visual_lossless";
-      await api().execute_recommended_actions(sel, lvl, !lowStorage, lowStorage, imgMode, vidMode);
+  const btnClearMarks = document.getElementById("btn-opt-clear-marks");
+  if (btnClearMarks) {
+    btnClearMarks.onclick = () => {
+      optClearAllMarks();
+      renderOptTable();
     };
   }
+  const runOptimizeActions = async () => {
+    const sel = optGetMarkedItems("act").filter((it) => optCanOptimize(it));
+    if (!sel.length) return;
+    const conf = await openOptConfirmModal("recommended");
+    if (!conf) return;
+    const lvl = parseInt(document.getElementById("opt-comp-level")?.value || "5", 10);
+    const lowStorage = conf.origPolicy === "delete" || !!document.getElementById("opt-low-storage")?.checked;
+    const recycle = conf.origPolicy === "recycle";
+    const imgMode = document.getElementById("opt-img-mode")?.value || "hybrid";
+    const vidMode = document.getElementById("opt-vid-mode")?.value || "visual_lossless";
+
+    const isMediaItem = (it) =>
+      it.action_type === "media_native" ||
+      it.action_type === "media_lossless" ||
+      it.recommended_action === "reencode";
+    const mediaItems = sel.filter(isMediaItem);
+    const archiveItems = sel.filter((it) => !isMediaItem(it));
+
+    setStatus("Running recommended actions...", 10);
+
+    if (mediaItems.length) {
+      const mediaPaths = mediaItems.map((it) => it.path);
+      const reencPolicy = conf.origPolicy === "keep" ? "folder" : "inplace";
+      let mRes = null;
+      try {
+        mRes = await api().reencode_optimizer_items(mediaPaths, imgMode, vidMode, reencPolicy, conf.outDir || "", true);
+      } catch (err) {
+        mRes = { ok: false, error: err.message || String(err) };
+      }
+      if (mRes && mRes.ok) {
+        const doneMedia = Array.isArray(mRes.done_paths) ? mRes.done_paths : mediaPaths;
+        await removeCompletedFromScan(doneMedia);
+        toast(`Re-encoded ${mRes.converted_count || doneMedia.length} media item(s), saved ${fmtBytes(mRes.saved_bytes || 0)}.`, "success");
+        if (!archiveItems.length) setStatus(`Re-encoded ${mRes.converted_count || doneMedia.length} item(s)`, null);
+      } else if (mRes && !mRes.cancelled) {
+        toast(`Media re-encode failed: ${mRes.error || "Unknown error"}`, "error");
+        if (!archiveItems.length) setStatus(`Re-encode failed: ${mRes.error || "Unknown error"}`, null);
+      }
+    }
+
+    if (archiveItems.length) {
+      let res = null;
+      try {
+        res = await api().execute_recommended_actions(archiveItems, lvl, recycle, lowStorage, imgMode, vidMode);
+      } catch (err) {
+        res = { ok: false, error: err.message || String(err), done_paths: [], failed: [] };
+      }
+      const hasImmediatePayload = Boolean(res && (Array.isArray(res.done_paths) || Array.isArray(res.failed) || res.ok === false));
+      if (hasImmediatePayload) {
+        handleRecommendedActionsResult(res);
+      }
+    }
+  };
+  const btnActOpt = document.getElementById("btn-opt-act-optimize");
+  if (btnActOpt) btnActOpt.onclick = runOptimizeActions;
+  const btnRunRec = document.getElementById("btn-opt-run-recommended");
+  if (btnRunRec) btnRunRec.onclick = runOptimizeActions;
+  const btnDelSel = document.getElementById("btn-opt-delete-selected");
+  if (btnDelSel) {
+    btnDelSel.onclick = () => {
+      const sel = optGetMarkedItems("delete");
+      if (sel.length) openOptDeleteModal(sel);
+    };
+  }
+  const btnExclSel = document.getElementById("btn-opt-exclude-selected");
+  if (btnExclSel) {
+    btnExclSel.onclick = () => {
+      optSyncLegacySelection();
+      excludeOptPaths(Array.from(state.selectedScan));
+    };
+  }
+  const btnResetExcl = document.getElementById("btn-opt-reset-excluded");
+  if (btnResetExcl) {
+    btnResetExcl.onclick = () => {
+      state.optExcluded.clear();
+      updateOptFilterCounts();
+      renderOptBreakdown(state.optLastByCategory);
+      renderOptTable();
+      toast("Excluded items restored.", "info");
+    };
+  }
+  const btnCancelScan = document.getElementById("btn-opt-cancel-scan");
+  if (btnCancelScan) {
+    btnCancelScan.onclick = async () => {
+      btnCancelScan.disabled = true;
+      try {
+        await api().cancel_cold_scan();
+      } catch (_) { /* ignore */ }
+      btnCancelScan.disabled = false;
+      btnCancelScan.classList.add("hidden");
+      const scanBtn = document.getElementById("btn-opt-scan");
+      if (scanBtn) scanBtn.disabled = false;
+      const rescanBtn = document.getElementById("btn-opt-force-rescan");
+      if (rescanBtn) rescanBtn.disabled = false;
+      const pWrap = document.getElementById("opt-scan-progress-wrap");
+      if (pWrap) pWrap.classList.add("hidden");
+      state.optScanning = false;
+      setStatus("Scan cancelled", null);
+    };
+  }
+  const optPresetBar = document.getElementById("opt-preset-bar");
+  (optPresetBar ? optPresetBar.querySelectorAll(".preset-chip") : []).forEach((b) => {
+    b.onclick = async () => {
+      const preset = b.dataset.optPreset;
+      let qf = [];
+      try { qf = await api().get_quick_folders() || []; } catch (_) {}
+      const findLabel = (re) => (qf.find((f) => re.test(f.label || "")) || {}).path;
+      if (preset === "downloads") {
+        const dl = findLabel(/download/i) || "C:\\Users";
+        state.optRoots = [dl];
+        document.getElementById("opt-age").value = "30";
+        document.getElementById("opt-age-val").textContent = "30";
+      } else if (preset === "dev") {
+        const devPaths = qf.filter((f) => /code|dev|project|repo|doc/i.test(f.label || "")).map((f) => f.path);
+        state.optRoots = devPaths.length ? devPaths : (qf.slice(0, 2).map((f) => f.path).filter(Boolean));
+        if (!state.optRoots.length) state.optRoots = ["C:\\Users"];
+        document.getElementById("opt-age").value = "0";
+        document.getElementById("opt-age-val").textContent = "Any";
+        document.getElementById("opt-scan-folders").checked = true;
+      } else if (preset === "drive") {
+        state.optRoots = ["C:\\"];
+        document.getElementById("opt-scan-folders").checked = true;
+      } else {
+        const prof = qf.map((f) => f.path).filter(Boolean);
+        state.optRoots = prof.length ? prof : ["C:\\Users"];
+      }
+      renderOptRoots();
+      loadOptQuickFolders();
+      toast(`Preset applied: ${b.textContent}`, "info");
+    };
+  });
+  document.querySelectorAll(".opt-sort-th").forEach((th) => {
+    th.onclick = () => {
+      const k = th.dataset.optSort;
+      if (!k) return;
+      state.optSort = k;
+      const sel = document.getElementById("opt-sort");
+      if (sel) sel.value = k;
+      renderOptTable();
+    };
+  });
   document.getElementById("btn-opt-select-media").onclick = () => {
-    for (const c of state.scanCandidates) {
-      if (c.recommended_action === "reencode") state.selectedScan.add(c.path);
+    for (const c of optVisibleCandidates()) {
+      if ((c.recommended_action === "reencode" || optCategoryKey(c) === "large_media") && optCanOptimize(c)) {
+        optSetMark(c.path, "act");
+      }
     }
     renderOptTable();
   };
-  document.querySelectorAll("#opt-filter-pills .filter-pill").forEach((b) => {
+  const optFilterPillsEl = document.getElementById("opt-filter-pills");
+  (optFilterPillsEl ? optFilterPillsEl.querySelectorAll(".filter-pill") : []).forEach((b) => {
     b.onclick = () => {
-      document.querySelectorAll("#opt-filter-pills .filter-pill").forEach((x) => x.classList.remove("active"));
+      (optFilterPillsEl ? optFilterPillsEl.querySelectorAll(".filter-pill") : []).forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
       state.optFilter = b.dataset.optFilter || "all";
       renderOptTable();
@@ -1843,21 +2960,49 @@ window.addEventListener("pywebviewready", async () => {
     state.optSort = e.target.value || "saved";
     renderOptTable();
   };
-  document.getElementById("btn-opt-scan").onclick = async () => {
+  async function runOptScan(forceRescan = false) {
     const roots = state.optRoots.length ? state.optRoots : ["C:\\Users"];
-    const disk = await api().get_disk_status(roots[0]);
-    document.getElementById("opt-disk-banner").textContent = `Drive ${disk.drive} Free: ${fmtBytes(disk.free_bytes)} / ${fmtBytes(disk.total_bytes)}`;
+    state.optScanError = null;
+    try {
+      const disk = await api().get_disk_status(roots[0]);
+      if (disk && disk.total_bytes != null) {
+        state.optDiskStatus = disk;
+        document.getElementById("opt-disk-banner").textContent = `Drive ${disk.drive || ""} Free: ${fmtBytes(disk.free_bytes)} / ${fmtBytes(disk.total_bytes)}`;
+        renderOptKpis();
+      }
+    } catch (_) { /* disk banner optional */ }
     document.getElementById("btn-opt-scan").disabled = true;
-    setStatus("Scanning...", 10);
+    const rescanBtn = document.getElementById("btn-opt-force-rescan");
+    if (rescanBtn) rescanBtn.disabled = true;
+    const cancelBtn = document.getElementById("btn-opt-cancel-scan");
+    if (cancelBtn) cancelBtn.classList.remove("hidden");
+    const pWrap = document.getElementById("opt-scan-progress-wrap");
+    if (pWrap) pWrap.classList.remove("hidden");
+    state.optScanning = true;
+    setStatus(forceRescan ? "Rescanning..." : "Scanning...", 10);
+    const scanPrefs = {
+      include_dev_caches: !!document.getElementById("opt-pref-dev")?.checked,
+      include_temp_caches: !!document.getElementById("opt-pref-temp")?.checked,
+      include_installers: !!document.getElementById("opt-pref-installers")?.checked,
+      include_duplicates: !!document.getElementById("opt-pref-dups")?.checked,
+      include_cold_files: !!document.getElementById("opt-pref-cold-files")?.checked,
+      high_trust_only: !!document.getElementById("opt-pref-high-trust")?.checked,
+      include_archives: !!document.getElementById("opt-include-archives")?.checked,
+      scan_folders: !!document.getElementById("opt-scan-folders")?.checked,
+      include_media: !!document.getElementById("opt-include-media")?.checked,
+      force_rescan: !!forceRescan,
+    };
     api().start_cold_scan(
       roots, Number(document.getElementById("opt-age").value), Number(document.getElementById("opt-min").value),
-      document.getElementById("opt-include-archives").checked, document.getElementById("opt-scan-folders").checked,
-      document.getElementById("opt-include-media").checked
+      scanPrefs.include_archives, scanPrefs.scan_folders, scanPrefs.include_media, scanPrefs
     );
-  };
+  }
+  document.getElementById("btn-opt-scan").onclick = () => runOptScan(false);
+  const btnForceRescan = document.getElementById("btn-opt-force-rescan");
+  if (btnForceRescan) btnForceRescan.onclick = () => runOptScan(true);
   function openOptConfirmModal(actionType) {
     return new Promise((resolve) => {
-      const selected = state.scanCandidates.filter((c) => state.selectedScan.has(c.path));
+      const selected = optGetMarkedItems("act");
       if (!selected.length) return resolve(null);
       const modal = document.getElementById("modal-opt-confirm");
       const titleEl = document.getElementById("opt-conf-title");
@@ -1913,6 +3058,12 @@ window.addEventListener("pywebviewready", async () => {
           detEl.innerHTML = `
             <li>Packs all ${selected.length} selected items into one solid <code>prism_bundle_*.prism</code> (Level ${escHtml(lvl)}) for maximum cross-file savings.</li>
             <li>No-Waste Gate: skips if savings are &lt; 2%. Verifies SHA-256 before touching originals.</li>`;
+        } else if (actionType === "recommended") {
+          titleEl.textContent = "Confirm: Act on Optimize";
+          goBtn.textContent = "Run Optimize";
+          detEl.innerHTML = `
+            <li>Runs non-destructive actions <strong>ONLY</strong> on Optimize-marked items (re-encode media, repack archives, or compress cold items at Level ${escHtml(lvl)}).</li>
+            <li>Never deletes items marked with the Delete tick. Verifies SHA-256 before removing originals for archived items.</li>`;
         } else {
           titleEl.textContent = "Confirm: Move to Direct-Use Vault";
           goBtn.textContent = "Move to Vault";
@@ -1944,7 +3095,7 @@ window.addEventListener("pywebviewready", async () => {
   document.getElementById("btn-opt-reencode").onclick = async () => {
     const conf = await openOptConfirmModal("reencode");
     if (!conf) return;
-    const paths = Array.from(state.selectedScan);
+    const paths = optGetMarkedItems("act").map((c) => c.path);
     const imgMode = document.getElementById("opt-img-mode").value;
     const vidMode = document.getElementById("opt-vid-mode").value;
     setStatus("Re-encoding selected media...", 10);
@@ -1959,7 +3110,7 @@ window.addEventListener("pywebviewready", async () => {
   document.getElementById("btn-opt-compress").onclick = async () => {
     const conf = await openOptConfirmModal("compress");
     if (!conf) return;
-    const items = state.scanCandidates.filter((c) => state.selectedScan.has(c.path));
+    const items = optGetMarkedItems("act");
     const lvl = Number(document.getElementById("opt-comp-level").value || 5);
     const imgMode = document.getElementById("opt-img-mode").value;
     const vidMode = document.getElementById("opt-vid-mode").value;
@@ -1985,7 +3136,7 @@ window.addEventListener("pywebviewready", async () => {
   document.getElementById("btn-opt-compress-together").onclick = async () => {
     const conf = await openOptConfirmModal("compress_together");
     if (!conf) return;
-    const paths = Array.from(state.selectedScan);
+    const paths = optGetMarkedItems("act").map((c) => c.path);
     const lvl = Number(document.getElementById("opt-comp-level").value || 5);
     const imgMode = document.getElementById("opt-img-mode").value;
     const vidMode = document.getElementById("opt-vid-mode").value;
@@ -1999,7 +3150,7 @@ window.addEventListener("pywebviewready", async () => {
   document.getElementById("btn-opt-vault").onclick = async () => {
     const conf = await openOptConfirmModal("vault");
     if (!conf) return;
-    const paths = Array.from(state.selectedScan);
+    const paths = optGetMarkedItems("act").map((c) => c.path);
     const lvl = Number(document.getElementById("opt-comp-level").value || state.settings.default_level || 5);
     const recycle = conf.origPolicy === "recycle";
     const permDel = conf.origPolicy === "delete";
@@ -2050,6 +3201,7 @@ window.addEventListener("pywebviewready", async () => {
   document.getElementById("set-theme").onchange = async (e) => {
     await saveSet({ theme: e.target.value });
     document.documentElement.setAttribute("data-theme", e.target.value);
+    updateThemeQuickBtn(e.target.value);
   };
   document.getElementById("set-unit").onchange = async (e) => {
     await saveSet({ size_unit: e.target.value });
@@ -2430,6 +3582,10 @@ function updateSelBar() {
 function clearSelection() {
   state.fsSelected && state.fsSelected.clear();
   state.selectedEntries && state.selectedEntries.clear && state.selectedEntries.clear();
+  if (activeView() === "optimizer") {
+    optClearAllMarks();
+    renderOptTable();
+  }
   document.querySelectorAll("#exp-tbody input[type=checkbox]").forEach((c) => (c.checked = false));
   document.querySelectorAll("#exp-tbody input[type=checkbox]").forEach((c) => c.dispatchEvent(new Event("change", { bubbles: true })));
   updateSelBar();
@@ -2504,6 +3660,8 @@ function wireShortcuts() {
     if (e.key === "Escape") {
       if ($id("ctx-menu") && !$id("ctx-menu").classList.contains("hidden")) { closeCtxMenu(); return; }
       if (closeTopModal()) return;
+      const optPanel = $id("opt-preview-panel");
+      if (optPanel && !optPanel.classList.contains("hidden")) { closeOptPreview(); return; }
       if (typing && t.blur) t.blur();
       clearSelection();
       return;
@@ -2528,6 +3686,42 @@ function wireShortcuts() {
     if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); $id("btn-exp-hist-back").click(); return; }
     if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); $id("btn-exp-hist-fwd").click(); return; }
     if (e.key === "Backspace" && activeView() === "explorer") { e.preventDefault(); $id("btn-exp-up").click(); return; }
+    if (activeView() === "optimizer" && !ctrl && !e.altKey) {
+      const k = (e.key || "").toLowerCase();
+      if (e.key === " " || e.key === "Spacebar" || k === "o" || k === "d" || e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const list = getFilteredOptCandidates();
+        if (list.length) {
+          let idx = list.findIndex((c) => c.path === state.optActivePath);
+          if (idx < 0) idx = 0;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            const next = list[Math.min(list.length - 1, idx + 1)];
+            if (next) showOptPreview(next);
+            return;
+          }
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            const prev = list[Math.max(0, idx - 1)];
+            if (prev) showOptPreview(prev);
+            return;
+          }
+          const cand = list[idx];
+          if (cand) {
+            e.preventDefault();
+            state.optActivePath = cand.path;
+            if (e.key === " " || e.key === "Spacebar") {
+              optCycleMark(cand);
+            } else if (k === "o" && optCanOptimize(cand)) {
+              optSetMark(cand.path, optGetMark(cand.path) === "act" ? "none" : "act");
+            } else if (k === "d") {
+              optSetMark(cand.path, optGetMark(cand.path) === "delete" ? "none" : "delete");
+            }
+            renderOptTable();
+            return;
+          }
+        }
+      }
+    }
     if (ctrl && e.key.toLowerCase() === "a") {
       const sa = { explorer: "exp-select-all", optimizer: "opt-select-all" }[activeView()];
       const el = sa && $id(sa);

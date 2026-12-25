@@ -70,7 +70,10 @@ fn dispatch_api(
     emit: &EventEmitter,
 ) -> Value {
     match method {
-        "cancel_task" => prism_cli::cancel_task(task_state),
+        "cancel_task" => {
+            let _ = scanner::cancel_cold_scan();
+            prism_cli::cancel_task(task_state)
+        }
         "start_compress" => prism_cli::start_compress(task_state.clone(), emit.clone(), args),
         "start_extract" => prism_cli::start_extract(task_state.clone(), emit.clone(), args),
         "start_verify" => prism_cli::start_verify(task_state.clone(), emit.clone(), args),
@@ -93,7 +96,12 @@ fn dispatch_api(
         "pick_save_archive" => fs_api::pick_save_archive(args),
 
         "get_disk_status" => scanner::get_disk_status(args),
+        "list_drives" => scanner::list_drives(),
+        "get_drives" => scanner::list_drives(),
         "start_cold_scan" => scanner::start_cold_scan(emit.clone(), args),
+        "cancel_cold_scan" => scanner::cancel_cold_scan(),
+        "clear_scan_cache" => scanner::clear_scan_cache(),
+        "delete_optimizer_items" => scanner::delete_optimizer_items(args),
         "compress_cold_items" => scanner::compress_cold_items(emit.clone(), args),
         "compress_cold_together" => scanner::compress_cold_together(emit.clone(), args),
         "execute_recommended_actions" => scanner::execute_recommended_actions(task_state.clone(), emit.clone(), args),
@@ -303,7 +311,7 @@ mod tests {
             "cancel_task","start_compress","start_extract","start_verify","open_archive","open_entry_direct",
             "fs_list","fs_resolve_path","fs_create_folder","fs_open_in_explorer","fs_open_os","fs_folder_sizes",
             "get_quick_folders","inspect_paths","list_folder","check_conflicts","check_extract_conflicts",
-            "pick_files","pick_folder","pick_save_archive","get_disk_status","start_cold_scan",
+            "pick_files","pick_folder","pick_save_archive","get_disk_status","list_drives","get_drives","start_cold_scan","cancel_cold_scan","clear_scan_cache","delete_optimizer_items",
             "compress_cold_items","compress_cold_together","execute_recommended_actions","vault_list","vault_add","vault_open",
             "vault_restore","vault_remove","scan_media_in_sources","inspect_archive_media","get_media_preview",
             "start_media_reencode","start_media_restore","reencode_optimizer_items","install_native_media_tool",
@@ -312,7 +320,7 @@ mod tests {
             "unregister_shell","set_prism_association","get_benchmark_data","get_custom_benchmarks",
             "start_custom_benchmark","delete_custom_benchmark","clear_custom_benchmarks",
         ];
-        assert_eq!(methods.len(), 53);
+        assert_eq!(methods.len(), 58);
         for m in methods {
             assert!(src.contains(&format!("\"{}\" =>", m)), "method {} not wired", m);
         }
@@ -355,6 +363,8 @@ mod tests {
     fn vault_disk_benchmarks_and_lists() {
         assert!(call("vault_list", vec![]).is_array());
         assert!(not_unknown(&call("get_disk_status", vec![])));
+        assert!(call("list_drives", vec![]).is_array());
+        assert!(call("get_drives", vec![]).is_array());
         assert!(not_unknown(&call("get_benchmark_data", vec![])));
         assert!(call("get_custom_benchmarks", vec![]).is_array());
         assert!(not_unknown(&call("get_quick_folders", vec![])));

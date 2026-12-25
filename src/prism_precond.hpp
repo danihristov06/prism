@@ -180,15 +180,30 @@ inline ExecType detect_executable(const uint8_t* data, size_t len) {
                     data[e_lfanew + 2] == 0 && data[e_lfanew + 3] == 0) {
                     if (e_lfanew + 6 <= len) {
                         uint16_t machine = read_le16(data + e_lfanew + 4);
-                        if (machine == 0x014c || machine == 0x8664) {
+                        if (machine == 0x014c || machine == 0x8664 || machine == 0xAA64) {
                             if (e_lfanew + 22 <= len) {
                                 uint16_t opt_sz = read_le16(data + e_lfanew + 20);
-                                if (opt_sz >= 8 && e_lfanew + 32 <= len) {
-                                    uint32_t size_of_code = read_le32(data + e_lfanew + 28);
+                                const size_t opt_off = static_cast<size_t>(e_lfanew) + 24;
+                                if (opt_sz >= 8 && opt_off + 8 <= len) {
+                                    uint32_t size_of_code = read_le32(data + opt_off + 4);
                                     if (size_of_code < 16384) return EXEC_NONE;
+                                    // Skip managed .NET / Mono / Unity IL PEs (CLR Runtime Header DataDirectory[14])
+                                    uint16_t magic = read_le16(data + opt_off);
+                                    if (magic == 0x010b || magic == 0x020b) {
+                                        const size_t rva_cnt_rel = (magic == 0x020b) ? 108 : 92;
+                                        const size_t clr_rel = (magic == 0x020b) ? (112 + 14 * 8) : (96 + 14 * 8);
+                                        if (opt_sz >= clr_rel + 8 && opt_off + clr_rel + 8 <= len) {
+                                            uint32_t num_rva = read_le32(data + opt_off + rva_cnt_rel);
+                                            if (num_rva > 14) {
+                                                uint32_t clr_va = read_le32(data + opt_off + clr_rel);
+                                                uint32_t clr_sz = read_le32(data + opt_off + clr_rel + 4);
+                                                if (clr_va != 0 && clr_sz >= 72) return EXEC_NONE;
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            return EXEC_X86;
+                            return (machine == 0xAA64) ? EXEC_ARM64 : EXEC_X86;
                         }
                     }
                 }

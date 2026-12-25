@@ -1,106 +1,106 @@
 {
-  "total_ms": 33332.3,
+  "total_ms": 31086.8,
   "tests": {
     "edge_empty_file": {
       "ok": true,
       "orig_bytes": 0,
       "comp_bytes": 44,
-      "enc_ms": 75.5,
-      "dec_ms": 69.8
+      "enc_ms": 87.3,
+      "dec_ms": 74.3
     },
     "edge_one_byte": {
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 81,
       "enc_ms": 73.4,
-      "dec_ms": 70.4
+      "dec_ms": 73.7
     },
     "edge_unicode_dir": {
       "ok": true,
       "orig_bytes": 4200,
-      "comp_bytes": 764,
-      "enc_ms": 88.7,
-      "dec_ms": 72.4
-    },
-    "codec_incompressible": {
-      "ok": true,
-      "orig_bytes": 524288,
-      "comp_bytes": 524316,
-      "ratio_pct": 100.01,
-      "enc_ms": 1839.6,
-      "dec_ms": 104.0
+      "comp_bytes": 763,
+      "enc_ms": 87.1,
+      "dec_ms": 76.6
     },
     "codec_ress_repeat": {
       "ok": true,
       "orig_bytes": 1024000,
       "comp_bytes": 168,
       "ratio_pct": 0.02,
-      "enc_ms": 1850.7,
-      "dec_ms": 109.6
+      "enc_ms": 529.8,
+      "dec_ms": 208.1
     },
-    "codec_zip_preflate": {
+    "codec_incompressible": {
       "ok": true,
-      "orig_bytes": 1020,
-      "comp_bytes": 798,
-      "ratio_pct": 78.24,
-      "enc_ms": 1825.8,
-      "dec_ms": 121.3
-    },
-    "codec_pcm16_wav": {
-      "ok": true,
-      "orig_bytes": 240044,
-      "comp_bytes": 406,
-      "ratio_pct": 0.17,
-      "enc_ms": 1897.9,
-      "dec_ms": 105.7
+      "orig_bytes": 524288,
+      "comp_bytes": 524316,
+      "ratio_pct": 100.01,
+      "enc_ms": 661.2,
+      "dec_ms": 121.1
     },
     "codec_text": {
       "ok": true,
       "orig_bytes": 1525000,
       "comp_bytes": 290,
       "ratio_pct": 0.02,
-      "enc_ms": 2049.3,
-      "dec_ms": 100.8
+      "enc_ms": 532.2,
+      "dec_ms": 250.2
+    },
+    "codec_zip_preflate": {
+      "ok": true,
+      "orig_bytes": 1020,
+      "comp_bytes": 790,
+      "ratio_pct": 77.45,
+      "enc_ms": 715.4,
+      "dec_ms": 136.3
+    },
+    "codec_pcm16_wav": {
+      "ok": true,
+      "orig_bytes": 240044,
+      "comp_bytes": 406,
+      "ratio_pct": 0.17,
+      "enc_ms": 757.9,
+      "dec_ms": 170.4
     },
     "codec_stride64": {
       "ok": true,
       "orig_bytes": 960000,
       "comp_bytes": 74197,
       "ratio_pct": 7.73,
-      "enc_ms": 2311.9,
-      "dec_ms": 164.7
+      "enc_ms": 910.4,
+      "dec_ms": 326.8
     },
     "codec_exec_x86": {
       "ok": true,
-      "orig_bytes": 3593216,
-      "comp_bytes": 1261363,
-      "ratio_pct": 35.1,
-      "enc_ms": 3725.6,
-      "dec_ms": 319.6
+      "orig_bytes": 3736064,
+      "comp_bytes": 1288026,
+      "ratio_pct": 34.48,
+      "enc_ms": 2809.9,
+      "dec_ms": 277.6
     },
     "media_batch_img_native": {
       "ok": true,
       "orig_bytes": 414238,
       "comp_bytes": 378558,
-      "enc_ms": 1086.2
+      "enc_ms": 1052.0
     },
     "media_batch_aud_lossless": {
       "ok": true,
       "orig_bytes": 1058664,
       "comp_bytes": 50568,
-      "enc_ms": 615.6
+      "enc_ms": 589.2
     },
     "media_batch_mixed": {
       "ok": true,
       "orig_bytes": 1472902,
       "comp_bytes": 429126,
-      "enc_ms": 1532.1
+      "enc_ms": 1560.4
     },
     "media_vid_lossless": {
       "ok": true,
       "orig_bytes": 545800,
       "comp_bytes": 475601,
-      "enc_ms": 854.6
+      "enc_ms": 848.6
     },
     "eta_dual_progress": {
       "ok": true,
@@ -118,37 +118,37 @@
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 1,
-      "enc_ms": 16825.8
+      "enc_ms": 15779.2
     },
     "test_prism_mcp": {
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 1,
-      "enc_ms": 3482.8
+      "enc_ms": 3412.2
     },
     "node_check_app_js": {
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 1,
-      "enc_ms": 198.4
+      "enc_ms": 145.6
     },
     "telemetry_progress_contract": {
       "ok": true,
       "orig_bytes": 328000,
       "comp_bytes": 244,
-      "enc_ms": 99.3
+      "enc_ms": 101.3
     },
     "edge_corrupted_archive": {
       "ok": true,
       "orig_bytes": 244,
       "comp_bytes": 244,
-      "enc_ms": 177.5
+      "enc_ms": 153.1
     },
     "edge_deep_path": {
       "ok": true,
       "orig_bytes": 8400,
       "comp_bytes": 382,
-      "enc_ms": 226.3
+      "enc_ms": 202.4
     }
   }
 }

@@ -347,3 +347,82 @@ PRISM is a high-ratio Windows archive & compression suite built around two parts
   - **TOTAL (14 real-world runs):** `1,733.69 -> 1,734.08 MB` (`+0.02%`), enc **`563.29 -> 494.59s` (-12.2% faster)**, dec **`86.21 -> 79.40s` (-7.9% faster)**.
   - **Suites:** `tools/full_tests.py --save-baseline` **22/22 `ok=True`**; `node tools/test_ui_e2e.mjs` **92/92 buttons, 0 dead, 0 uncaught errors**; `studio-rs` `cargo test --release` **41/41 passed**.
 - **Lesson:** Per-chunk Shannon screening inside `lzma2_media_compress` + `basename_stem` sort + allocator cleanups preserves real-world compression ratios across repos and Steam games while delivering substantial encode (`-12.2%`) and decode (`-7.9%`) speedups.
+
+
+### 2026-12-25 — v2.0.6 Batch 1 Attempt 1 (LRM `far_d`/`min_loc` + `lzma2_parallel_compress` ctx/`bsc_thresh` + PE CLR IL skip + `ext_cluster_rank`) [Refined]
+- **Hypothesis:** Aligning LRM `far_d`/`min_loc` (`4 MiB / 128` L5, `96` L9 in `lrm_bsc_compress`; `4–8 MiB` L5 in `lrm_lzma2_compress`), preserving caller `(lc,lp,pb)` + raising L9 `bsc_thresh` (`92/80 -> 96/94`) + `should_use_lzma2_for_binary` (`108 -> 101`) + `FMT_MESH_3D` zero-ctx, and skipping managed .NET/Mono/Unity CLR IL PEs in `detect_executable` + expanding `ext_cluster_rank` will cut size and speed up L5/L9.
+- **Data (vs `baseline_v205.json`, 14 real-world runs, `--threads 10 --verify-mode test`, 14/14 SHA-256 PASS):**
+  - `CodePack_L5`: `1.84 -> 1.98 MB` (`+7.48%`), enc `1.44 -> 1.37s` (`-5.2%`), dec `0.47 -> 0.41s` (`-13.5%`)
+  - `CodePack_L9`: `1.85 -> 2.11 MB` (`+14.27%`), enc `2.11 -> 2.01s` (`-4.7%`), dec `0.43 -> 0.47s` (`+10.8%`)
+  - `Spendy_L5`: `64.27 -> 63.97 MB` (`-0.47%`), enc `14.24 -> 12.10s` (`-15.1%`), dec `2.54 -> 2.15s` (`-15.5%`)
+  - `Spendy_L9`: `60.08 -> 60.16 MB` (`+0.14%`), enc `37.76 -> 30.88s` (`-18.2%`), dec `5.70 -> 6.23s` (`+9.2%`)
+  - `GuessTheChar_L5`: `90.50 -> 90.45 MB` (`-0.05%`), enc `26.98 -> 24.66s` (`-8.6%`), dec `6.00 -> 5.62s` (`-6.3%`)
+  - `GuessTheChar_L9`: `83.45 -> 83.10 MB` (`-0.42%`), enc `57.39 -> 48.84s` (`-14.9%`), dec `6.34 -> 6.82s` (`+7.5%`)
+  - `PeerMesh_L5`: `190.91 -> 190.28 MB` (`-0.33%`), enc `60.09 -> 39.21s` (`-34.8%`), dec `9.53 -> 8.72s` (`-8.5%`)
+  - `PeerMesh_L9`: `170.97 -> 170.64 MB` (`-0.19%`), enc `81.02 -> 79.34s` (`-2.1%`), dec `16.27 -> 15.84s` (`-2.6%`)
+  - `SteamWorldHeist_L5`: `177.76 -> 177.95 MB` (`+0.11%`), enc `10.98 -> 9.26s` (`-15.6%`), dec `1.54 -> 1.44s` (`-6.4%`)
+  - `SteamWorldHeist_L9`: `176.40 -> 176.40 MB` (`-0.00%`), enc `40.09 -> 37.62s` (`-6.2%`), dec `9.33 -> 9.18s` (`-1.6%`)
+  - `GeometryDash_L5`: `273.09 -> 273.37 MB` (`+0.10%`), enc `29.36 -> 14.47s` (`-50.7%`), dec `1.92 -> 1.70s` (`-11.4%`)
+  - `GeometryDash_L9`: `267.21 -> 267.36 MB` (`+0.06%`), enc `38.97 -> 37.52s` (`-3.7%`), dec `6.33 -> 6.27s` (`-0.9%`)
+  - `Awaria_L5`: `131.44 -> 131.52 MB` (`+0.07%`), enc `21.77 -> 23.17s` (`+6.4%`), dec `1.18 -> 1.20s` (`+1.4%`)
+  - `Awaria_L9`: `128.55 -> 128.47 MB` (`-0.06%`), enc `46.78 -> 52.24s` (`+11.7%`), dec `2.25 -> 2.69s` (`+20.0%`)
+  - **TOTAL:** `1818.33 -> 1817.77 MB` (`-0.56 MB / -0.03%`), enc **`468.98 -> 412.69s` (-12.0%)**, dec `69.83 -> 68.74s` (`-1.6%`).
+- **Lesson:** Lowering `lrm_bsc_compress` `min_loc` (`192 -> 96` L9, `256 -> 128` L5) and `far_d` (`48 -> 4 MiB` L5) hurt BWT context on pure repetitive text (`CodePack_L5 +7.48%`, `CodePack_L9 +14.27%`, `GeometryDash_L5 +0.10%`). Reverted `lrm_bsc_compress` `far_d`/`min_loc` back to `48 MiB / 256` (L5) and `32 MiB / 192` (L9) while keeping `lrm_lzma2_compress` L5 `far_d = 8 MiB` + #3 + #4 for Attempt 2.
+
+
+### 2026-12-25 — v2.0.6 Batch 1 Attempt 2 (Reverted `lrm_bsc_compress` `far_d`/`min_loc`; kept `lrm_lzma2_compress` L5 `far_d=8 MiB` + #3 + #4) [Kept]
+- **Hypothesis:** Reverting `lrm_bsc_compress` `far_d`/`min_loc` restores BWT context on repetitive text (`CodePack`, `GeometryDash` `.plist`) while keeping all #3 (`lzma2_parallel_compress` caller `(lc,lp,pb)` preservation, L9 `bsc_thresh = 96/94`, `should_use_lzma2_for_binary = 101`, `FMT_MESH_3D` zero-ctx), #4 (PE CLR IL skip + PE ARM64 + expanded `ext_cluster_rank`), and `lrm_lzma2_compress` L5 `far_d = 8 MiB`.
+- **Data (vs `baseline_v205.json`, 14 real-world runs, `--threads 10 --verify-mode test`, 14/14 SHA-256 PASS; `Awaria` re-verified cleanly in `cand_v206_b1_awaria.json` after a Windows sleep pause inflated the first `Awaria` wall-clock):**
+  - `CodePack_L5`: `1.84 -> 1.84 MB` (`+0.00%`), enc `1.44 -> 1.31s` (**-9.1%**), dec `0.47 -> 0.38s` (**-20.0%**)
+  - `CodePack_L9`: `1.85 -> 1.85 MB` (`+0.00%`), enc `2.11 -> 1.93s` (**-8.4%**), dec `0.43 -> 0.42s` (`-0.9%`)
+  - `Spendy_L5`: `64.27 -> 63.81 MB` (**-0.46 MB / -0.71%**), enc `14.24 -> 11.43s` (**-19.8%**), dec `2.54 -> 2.26s` (**-11.3%**)
+  - `Spendy_L9`: `60.08 -> 60.15 MB` (`+0.11%`), enc `37.76 -> 34.11s` (**-9.6%**), dec `5.70 -> 5.44s` (`-4.5%`)
+  - `GuessTheChar_L5`: `90.50 -> 90.24 MB` (**-0.26 MB / -0.29%**), enc `26.98 -> 28.58s` (`+5.9%`), dec `6.00 -> 5.77s` (`-3.9%`)
+  - `GuessTheChar_L9`: `83.45 -> 83.42 MB` (`-0.04%`), enc `57.39 -> 54.22s` (**-5.5%**), dec `6.34 -> 6.29s` (`-0.8%`)
+  - `PeerMesh_L5`: `190.91 -> 190.11 MB` (**-0.80 MB / -0.42%**), enc `60.09 -> 46.27s` (**-23.0%**), dec `9.53 -> 9.31s` (`-2.3%`)
+  - `PeerMesh_L9`: `170.97 -> 170.65 MB` (**-0.32 MB / -0.19%**), enc `81.02 -> 82.50s` (`+1.8%`), dec `16.27 -> 16.78s` (`+3.2%`)
+  - `SteamWorldHeist_L5`: `177.76 -> 177.95 MB` (`+0.11%`), enc `10.98 -> 10.69s` (`-2.6%`), dec `1.54 -> 1.59s` (`+3.2%`)
+  - `SteamWorldHeist_L9`: `176.40 -> 176.40 MB` (`-0.00%`), enc `40.09 -> 41.32s` (`+3.1%`), dec `9.33 -> 9.22s` (`-1.1%`)
+  - `GeometryDash_L5`: `273.09 -> 273.11 MB` (`+0.01%`), enc `29.36 -> 14.89s` (**-49.3%**), dec `1.92 -> 1.75s` (**-8.6%**)
+  - `GeometryDash_L9`: `267.21 -> 267.21 MB` (`-0.00%`), enc `38.97 -> 38.71s` (`-0.7%`), dec `6.33 -> 6.48s` (`+2.5%`)
+  - `Awaria_L5`: `131.44 -> 131.51 MB` (`+0.05%`), enc `21.77 -> 18.76s` (**-13.8%**), dec `1.18 -> 1.10s` (**-7.0%**)
+  - `Awaria_L9`: `128.55 -> 128.47 MB` (`-0.06%`), enc `46.78 -> 55.48s` (`+18.6%`), dec `2.25 -> 2.70s` (`+20.3%`)
+  - **TOTAL:** **`1818.33 -> 1816.72 MB` (-1.61 MB / -0.09%)**, enc **`468.98 -> 440.21s` (-6.1%)**, dec **`69.83 -> 69.50s` (-0.5%)**.
+- **Lesson:** Keeping `lrm_bsc_compress` thresholds untouched while aligning `lrm_lzma2_compress` L5 `far_d = 8 MiB`, preserving caller `(lc,lp,pb)`, raising L9 `bsc_thresh` to `96/94`, skipping managed CLR PEs, and expanding `ext_cluster_rank` delivers `-1.61 MB` smaller archives and `-6.1%` faster encode with 0 text regressions.
+
+
+### 2026-12-25 — v2.0.6 Batch 2 (Size-Neutral Speed Wins: Parallel Stat/Dir-Creation, Concurrent Small Buckets, Pipelined Decode->Write) [Kept]
+- **Hypothesis:** Parallelizing `ensure_can_overwrite_list` (`>=32` targets) + shallow-first depth-grouped parallel directory creation in `write_entries_parallel`, allowing a 2nd worker to drain `<2 MiB` small buckets concurrently with a solo dominant bucket in `compress_tar_demux_core` and `decode_tar_demux_parts`, and pipelining bucket decode directly into per-bucket file writes (plus immediate bucket buffer release) in `decompress_tar_demux_to_directory` will cut encode & decode wall time with zero size penalty.
+- **Data (vs `baseline_v205.json`, 14 real-world runs, `--threads 10 --verify-mode test`, 14/14 SHA-256 PASS, `tools/full_tests.py` 22/22 `ok=True`):**
+  - `CodePack_L5`: `1.84 -> 1.84 MB` (`+0.00%`), enc `1.44 -> 1.29s` (**-10.7%**), dec `0.47 -> 0.35s` (**-26.2%**)
+  - `CodePack_L9`: `1.85 -> 1.85 MB` (`+0.00%`), enc `2.11 -> 1.91s` (**-9.3%**), dec `0.43 -> 0.38s` (**-10.3%**)
+  - `Spendy_L5`: `64.27 -> 63.81 MB` (**-0.71%**), enc `14.24 -> 11.58s` (**-18.7%**), dec `2.54 -> 2.33s` (**-8.3%**)
+  - `Spendy_L9`: `60.08 -> 60.15 MB` (`+0.11%`), enc `37.76 -> 33.39s` (**-11.6%**), dec `5.70 -> 5.43s` (**-4.7%**)
+  - `GuessTheChar_L5`: `90.50 -> 90.24 MB` (**-0.29%**), enc `26.98 -> 26.04s` (`-3.5%`), dec `6.00 -> 5.82s` (`-3.0%`)
+  - `GuessTheChar_L9`: `83.45 -> 83.42 MB` (`-0.04%`), enc `57.39 -> 52.61s` (**-8.3%**), dec `6.34 -> 6.07s` (`-4.3%`)
+  - `PeerMesh_L5`: `190.91 -> 190.11 MB` (**-0.42%**), enc `60.09 -> 40.26s` (**-33.0%**), dec `9.53 -> 8.27s` (**-13.2%**)
+  - `PeerMesh_L9`: `170.97 -> 170.66 MB` (**-0.18%**), enc `81.02 -> 75.56s` (**-6.7%**), dec `16.27 -> 15.82s` (`-2.7%`)
+  - `SteamWorldHeist_L5`: `177.76 -> 177.95 MB` (`+0.11%`), enc `10.98 -> 9.10s` (**-17.1%**), dec `1.54 -> 1.46s` (`-5.1%`)
+  - `SteamWorldHeist_L9`: `176.40 -> 176.40 MB` (`-0.00%`), enc `40.09 -> 36.88s` (**-8.0%**), dec `9.33 -> 9.18s` (`-1.6%`)
+  - `GeometryDash_L5`: `273.09 -> 273.11 MB` (`+0.01%`), enc `29.36 -> 14.11s` (**-51.9%**), dec `1.92 -> 1.70s` (**-11.1%**)
+  - `GeometryDash_L9`: `267.21 -> 267.21 MB` (`-0.00%`), enc `38.97 -> 36.83s` (**-5.5%**), dec `6.33 -> 6.06s` (`-4.2%`)
+  - `Awaria_L5`: `131.44 -> 131.51 MB` (`+0.05%`), enc `21.77 -> 19.94s` (**-8.4%**), dec `1.18 -> 1.15s` (`-2.6%`)
+  - `Awaria_L9`: `128.55 -> 128.47 MB` (`-0.06%`), enc `46.78 -> 49.12s` (`+5.0%`), dec `2.25 -> 2.45s` (`+9.0%`)
+  - **TOTAL:** **`1818.33 -> 1816.72 MB` (-1.61 MB / -0.09%)**, enc **`468.98 -> 408.62s` (-12.9%)**, dec **`69.83 -> 66.49s` (-4.8%)**.
+- **Lesson:** Draining small buckets concurrently alongside a solo dominant bucket + pipelining decode->write + parallelizing NTFS stat/dir prep is 100% size-neutral vs Batch 1 (`1816.72 MB`) while cutting another `-31.6s` off encode and `-3.0s` off decode (`13/14` faster on both enc and dec).
+
+
+### 2026-12-25 — v2.0.6 Batch 3 Attempt 1 (`\x89PNG\r\n\x1a\n` Anchor + Multi-IDAT `0xD0` Preflate with 2×2 Stock-Zlib Guard) [Reverted]
+- **Hypothesis:** Fixing the dead-code AVX2 `'I'` bug via `\x89PNG\r\n\x1a\n` anchor, inflating PNGs in parallel, capping stock-zlib retries to 2 flevel-matched levels × 2 strategies, and enabling multi-IDAT `0xD0` preflate (`<= 4 MiB` L5, `<= 16 MiB` L9) will deliver big PNG savings without v2.0.5's `+488%` slowdown.
+- **Data (screen on `GeometryDash` vs `baseline_v205.json` / Batch 2, `--threads 10 --verify-mode test`):**
+  - `GeometryDash_L5`: `273.09 -> 268.11 MB` (`-4.98 MB / -1.82%`, SHA-256 PASS), but enc `29.36 -> 40.10s` (**+36.6%** vs baseline, **+184%** vs Batch 2's `14.11s`) and dec `1.92 -> 13.00s` (**+577%** vs baseline, **+665%** vs Batch 2's `1.70s`!).
+  - `GeometryDash_L9`: killed after **>260s** (vs `38.97s` baseline / `36.83s` Batch 2 — **>6.7x slower**!) because inflating 600+ MB of uncompressed PNG scanlines into `BUCKET_TAR_ARCHIVE` forces L9 `lrm_lzma2_compress` over 4x more bytes plus `preflate_decode`/`preflate_reencode` on 4,635 PNGs.
+- **Lesson:** Even with strict `\x89PNG` anchoring, parallel inflate, and 2×2 stock-zlib caps, `preflate_decode` + `preflate_reencode` on thousands of game sprite-sheet PNGs causes an unacceptable `6–7x` encode/decode slowdown. Testing stock-zlib-only PNG IDAT (no `preflate` fallback on PNGs) in Attempt 2.
+
+
+### 2026-12-25 — v2.0.6 Batch 3 Attempt 2 (`\x89PNG\r\n\x1a\n` Anchor + Stock-Zlib-Only PNG IDAT, Zero Preflate) [Reverted]
+- **Hypothesis:** Disabling `preflate_decode` fallback on PNGs (using strictly stock-zlib `2×2` flevel-matched retries + `\x89PNG` anchor + parallel inflate) will keep PNG size wins without `preflate` encode/decode overhead.
+- **Data (screen on `GeometryDash` vs `baseline_v205.json` / Batch 2, `--threads 10 --verify-mode test`):**
+  - `GeometryDash_L5`: `273.09 -> 265.37 MB` (`-7.72 MB / -2.83%`, SHA-256 PASS), but enc `29.36 -> 42.34s` (**+44.2%** vs baseline, **3.0x slower** than Batch 2's `14.11s`), dec `1.92 -> 13.54s` (**+605%** vs baseline, **8.0x slower** than Batch 2's `1.70s`), and Peak RAM jumped `747 -> 1,886 MB` (`+1.14 GB`).
+  - `GeometryDash_L9`: killed after **>180s** (vs `38.97s` baseline / `36.83s` Batch 2 — **>5x slower**!) due to `lrm_lzma2_compress` running over 500+ MB of inflated PNG scanlines.
+- **Lesson:** Even with 100% stock-zlib (zero `preflate`, zero raw `0x78` scanning), inflating & re-deflating 4,635 game sprite-sheet PNGs causes `3–5x` slower encode, `8x` slower decode, and `+1.14 GB` Peak RAM on `GeometryDash`. Reverted all Batch 3 PNG changes in `prism_precond.hpp`, keeping the clean, 100% backcompat **Batch 1 + Batch 2** build (`-1.61 MB`, `-12.9%` enc, `-4.8%` dec, 14/14 SHA-256 PASS).

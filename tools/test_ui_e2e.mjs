@@ -95,6 +95,7 @@ class MockElement {
     else if (k === "class") this.classList._syncFromAttr(val);
     else if (k === "value") this.value = val;
     else if (k === "type") this.type = val;
+    else if (k === "checked") this.checked = true;
     else if (k === "disabled") this.disabled = true;
     else if (k.startsWith("data-")) {
       const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -446,6 +447,7 @@ const scanResults = {
       category: "Personal Media",
       action_type: "media_native",
       safety_tier: "safe",
+      confidence: 90,
       safety_reason: "Standalone personal image in Pictures; keeps .png extension losslessly.",
       size: 10000000,
       est_saved_bytes: 4000000,
@@ -510,8 +512,11 @@ assert.equal(mockDocument.getElementById("btn-opt-run-recommended").disabled, fa
 apiCalls.length = 0;
 mockDocument.getElementById("btn-opt-run-recommended").click();
 await tick();
-assert.ok(apiCalls.some((c) => c.method === "execute_recommended_actions" && c.args[0].length === 1), "Run Recommended should call execute_recommended_actions with 1 item");
-console.log("[PASS] Optimizer Select Safe / Run Recommended wiring.");
+assert.ok(!mockDocument.getElementById("modal-opt-confirm").classList.contains("hidden"), "Run Recommended should open confirmation modal first");
+mockDocument.getElementById("opt-conf-go").click();
+await tick();
+assert.ok(apiCalls.some((c) => c.method === "reencode_optimizer_items" && c.args[0].length === 1), "Confirming Run Recommended on media item should call reencode_optimizer_items with 1 item");
+console.log("[PASS] Optimizer Select Safe / Run Recommended wiring (with confirmation modal).");
 
 // ---------------------------------------------------------------------------
 // 6. XSS escaping + empty states + vault restore errors
@@ -578,6 +583,563 @@ ev("os_drag_leave", {});
 assert.ok(dropOv.classList.contains("hidden"), "os_drag_leave should hide overlay");
 assert.ok(mockDocument.getElementById("status-speed").classList.contains("hidden") || true);
 console.log("[PASS] Drag overlay and toast container.");
+
+// ---------------------------------------------------------------------------
+// 8. Storage Optimizer v2 Suite (filters, safety badges, delete UX, exclude, cancel, breakdown, mojibake)
+// ---------------------------------------------------------------------------
+const v2ScanPayload = {
+  ok: true,
+  cancelled: false,
+  total_candidates: 3,
+  total_reclaimable_bytes: 1600000000,
+  by_category: {
+    dev_cache: { count: 1, bytes: 500000000 },
+    game_folder: { count: 1, bytes: 1050000000 },
+    large_media: { count: 1, bytes: 50000000 },
+  },
+  stats: { scanned_files: 1200, scanned_folders: 40, scanned_bytes: 2000000000 },
+  candidates: [
+    {
+      path: "C:\\Users\\Test\\Proj\\node_modules",
+      name: "node_modules",
+      category: "dev_cache",
+      action_type: "delete_safe",
+      safety_tier: "safe",
+      safety_reason: "Rebuildable npm dependencies (3,412 files, 64d ago)",
+      is_dir: true,
+      file_count: 3412,
+      age_days: 64,
+      size_bytes: 500000000,
+      est_saved_bytes: 500000000,
+      savings_pct: 100,
+      top_children: [{ name: "typescript", path: "C:\\Users\\Test\\Proj\\node_modules\\typescript", size_bytes: 62000000, is_dir: true }],
+    },
+    {
+      path: "C:\\Games\\OldGame",
+      name: "OldGame",
+      category: "game_folder",
+      action_type: "archive_prism",
+      safety_tier: "review",
+      safety_reason: "Game folder; verify before deleting or archiving.",
+      is_dir: true,
+      file_count: 850,
+      age_days: 120,
+      size_bytes: 1500000000,
+      est_saved_bytes: 1050000000,
+      savings_pct: 70,
+    },
+    {
+      path: "C:\\Users\\Test\\Pictures\\shot.png",
+      name: "shot.png",
+      category: "large_media",
+      action_type: "media_native",
+      recommended_action: "reencode",
+      safety_tier: "safe",
+      safety_reason: "Standalone PNG image; lossless optimization.",
+      is_dir: false,
+      age_days: 45,
+      size_bytes: 100000000,
+      est_saved_bytes: 50000000,
+      savings_pct: 50,
+    },
+  ],
+};
+ev("scan_done", v2ScanPayload);
+
+// 8.1 safe and review filter pills strictly filter
+const pills = mockDocument.getElementById("opt-filter-pills").querySelectorAll(".filter-pill");
+pills.find((p) => p.dataset.optFilter === "safe").click();
+assert.equal(inCtx("getFilteredOptCandidates().length"), 2, "Safe filter should return exactly 2 safe items");
+pills.find((p) => p.dataset.optFilter === "review").click();
+assert.equal(inCtx("getFilteredOptCandidates().length"), 1, "Review filter should return exactly 1 review item");
+pills.find((p) => p.dataset.optFilter === "all").click();
+assert.equal(inCtx("getFilteredOptCandidates().length"), 3, "All filter should return all 3 items");
+console.log("[PASS] 8.1 safe/review filter pills strictly filter.");
+
+// 8.2 Safety badge + safety_reason render in #opt-tbody and inspector #opt-preview-body
+const optTbodyHtml = mockDocument.getElementById("opt-tbody").innerHTML;
+assert.ok(optTbodyHtml.includes("badge-safe") && optTbodyHtml.includes("badge-review"), "Safety badges must render in #opt-tbody");
+assert.ok(optTbodyHtml.includes("Rebuildable npm dependencies"), "safety_reason tooltip must render in #opt-tbody");
+await inCtx("showOptPreview(state.scanCandidates[0])");
+const inspHtml = mockDocument.getElementById("opt-preview-body").innerHTML;
+assert.ok(inspHtml.includes("Rebuildable npm dependencies"), "safety_reason must render in inspector #opt-preview-body");
+assert.ok(inspHtml.includes("typescript"), "top_children must render in inspector #opt-preview-body");
+assert.ok(inspHtml.includes("opt-prev-copy-path") && inspHtml.includes("opt-prev-delete") && inspHtml.includes("opt-prev-exclude"), "Inspector quick action buttons must exist");
+console.log("[PASS] 8.2 Safety badges, safety_reason, and top_children render in table & inspector.");
+
+// 8.3 Per-row .btn-opt-delete opens #modal-opt-delete with #opt-del-permanent unchecked by default
+const realApi2 = sandbox.pywebview.api;
+let lastDelArgs = null;
+let mockDelResp = { ok: true, deleted_paths: ["C:\\Users\\Test\\Pictures\\shot.png"], failed: [], freed_bytes: 50000000, permanent: false };
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    if (prop === "delete_optimizer_items") return async (paths, permanent) => {
+      lastDelArgs = { paths, permanent };
+      return mockDelResp;
+    };
+    return realApi2[prop];
+  },
+});
+const delBtns = mockDocument.getElementById("opt-tbody").querySelectorAll(".btn-opt-delete");
+const shotDelBtn = delBtns.find((b) => b.dataset.path === "C:\\Users\\Test\\Pictures\\shot.png");
+assert.ok(shotDelBtn, "Per-row .btn-opt-delete must exist for shot.png");
+shotDelBtn.click();
+assert.ok(!mockDocument.getElementById("modal-opt-delete").classList.contains("hidden"), "#modal-opt-delete must open");
+assert.equal(mockDocument.getElementById("opt-del-permanent").checked, false, "#opt-del-permanent MUST be unchecked by default");
+assert.equal(mockDocument.getElementById("opt-del-go").textContent, "Move to Recycle Bin", "Default delete CTA should say Move to Recycle Bin");
+mockDocument.getElementById("opt-del-go").click();
+await tick();
+assert.equal(JSON.stringify(lastDelArgs), JSON.stringify({ paths: ["C:\\Users\\Test\\Pictures\\shot.png"], permanent: false }), "Should call delete_optimizer_items([path], false)");
+assert.equal(inCtx("state.scanCandidates.length"), 2, "Deleted row should be removed from state.scanCandidates");
+assert.ok(mockDocument.getElementById("toast-container").children.some((t) => t.classList.contains("toast-success") && t.textContent.includes("Recycle Bin")), "Success toast should mention Recycle Bin");
+console.log("[PASS] 8.3 Per-row safe delete (Recycle Bin default) works end-to-end.");
+
+// 8.4 Bulk #btn-opt-delete-selected warning, permanent toggle, and partial failure retention
+inCtx("state.selectedScan.clear(); state.scanCandidates.forEach(c => state.selectedScan.add(c.path)); renderOptTable();");
+assert.equal(mockDocument.getElementById("btn-opt-delete-selected").disabled, false, "#btn-opt-delete-selected should be enabled");
+mockDocument.getElementById("btn-opt-delete-selected").click();
+assert.ok(!mockDocument.getElementById("opt-del-warning").classList.contains("hidden"), "Warning should show for folder/review/>1GB items");
+const permCb = mockDocument.getElementById("opt-del-permanent");
+permCb.checked = true;
+permCb.dispatchEvent({ type: "change", target: permCb, bubbles: true });
+assert.equal(mockDocument.getElementById("opt-del-go").textContent, "Permanently Delete", "CTA should flip to Permanently Delete when checked");
+mockDelResp = {
+  ok: true,
+  deleted_paths: ["C:\\Users\\Test\\Proj\\node_modules"],
+  failed: [{ path: "C:\\Games\\OldGame", error: "Access denied" }],
+  freed_bytes: 500000000,
+  permanent: true,
+};
+mockDocument.getElementById("opt-del-go").click();
+await tick();
+assert.equal(lastDelArgs.permanent, true, "Should pass permanent=true when checkbox is checked");
+assert.equal(inCtx("state.scanCandidates.length"), 1, "Only deleted_paths removed; failed item remains");
+assert.equal(inCtx("state.scanCandidates[0].path"), "C:\\Games\\OldGame", "Failed item must stay visible");
+assert.ok(mockDocument.getElementById("toast-container").children.some((t) => t.classList.contains("toast-error") && t.textContent.includes("Access denied")), "Failed item should emit error toast");
+sandbox.pywebview.api = realApi2;
+console.log("[PASS] 8.4 Bulk delete warning, permanent toggle, and partial failure retention.");
+
+// 8.5 Exclude hides item from table/KPIs and #btn-opt-reset-excluded restores it
+inCtx("excludeOptPaths(['C:\\\\Games\\\\OldGame']);");
+assert.equal(inCtx("getFilteredOptCandidates().length"), 0, "Excluded item should be hidden from table");
+assert.equal(mockDocument.getElementById("opt-kpi-total").textContent, "0 B", "KPI total should exclude hidden items");
+assert.ok(!mockDocument.getElementById("btn-opt-reset-excluded").classList.contains("hidden"), "#btn-opt-reset-excluded should be visible");
+mockDocument.getElementById("btn-opt-reset-excluded").click();
+assert.equal(inCtx("getFilteredOptCandidates().length"), 1, "Reset Excluded should restore hidden item");
+console.log("[PASS] 8.5 Exclude & Reset Excluded work cleanly.");
+
+// 8.6 #btn-opt-cancel-scan triggers cancel_cold_scan() and re-enables #btn-opt-scan
+apiCalls.length = 0;
+ev("scan_progress", { phase: "walking", scanned_files: 50, scanned_folders: 5, scanned_bytes: 1024, files_per_sec: 10, current_dir: "C:\\", pct: 20 });
+assert.ok(!mockDocument.getElementById("btn-opt-cancel-scan").classList.contains("hidden"), "Cancel Scan should show while scanning");
+mockDocument.getElementById("btn-opt-cancel-scan").click();
+await tick();
+assert.ok(apiCalls.some((c) => c.method === "cancel_cold_scan"), "Should call cancel_cold_scan()");
+assert.equal(mockDocument.getElementById("btn-opt-scan").disabled, false, "#btn-opt-scan should be re-enabled after cancel");
+console.log("[PASS] 8.6 #btn-opt-cancel-scan triggers cancel_cold_scan() and re-enables scan button.");
+
+// 8.7 Breakdown bar renders without NaN/Infinity for empty, zero-byte, and mixed-category payloads
+ev("scan_done", { ok: true, candidates: [], by_category: {}, total_candidates: 0, total_reclaimable_bytes: 0 });
+const bdEmpty = mockDocument.getElementById("opt-breakdown-bar").innerHTML;
+assert.ok(!/NaN|Infinity/i.test(bdEmpty), "Empty breakdown bar must not contain NaN/Infinity");
+ev("scan_done", { ok: true, candidates: [{ path: "C:\\z", name: "z", size_bytes: 0, est_saved_bytes: 0, category: "cold_file" }], by_category: { cold_file: { count: 1, bytes: 0 } } });
+const bdZero = mockDocument.getElementById("opt-breakdown-bar").innerHTML;
+assert.ok(!/NaN|Infinity/i.test(bdZero), "Zero-byte breakdown bar must not contain NaN/Infinity");
+ev("scan_done", v2ScanPayload);
+const bdMixed = mockDocument.getElementById("opt-breakdown-bar").innerHTML;
+assert.ok(bdMixed.includes("opt-bd-seg") && !/NaN|Infinity/i.test(bdMixed), "Mixed-category breakdown bar must render valid segments");
+console.log("[PASS] 8.7 Breakdown bar safe against empty, zero-byte, and mixed payloads.");
+
+// 8.8 Mojibake regression check
+const renderedBody = mockDocument.getElementById("opt-tbody").innerHTML;
+const renderedSummary = mockDocument.getElementById("opt-summary").textContent;
+assert.ok(!/â€|Â·/.test(renderedBody) && !/â€|Â·/.test(renderedSummary), "Rendered optimizer UI must not contain UTF-8 mojibake");
+console.log("[PASS] 8.8 Mojibake regression check passed.");
+
+// 8.9 Async execute_recommended_actions ({ ok: true } immediate -> task_done later)
+// Strictly uses an optimizable non-media item (OldGame), never delete_safe (node_modules)!
+ev("scan_done", v2ScanPayload);
+const toastBox2 = mockDocument.getElementById("toast-container");
+const beforeRecToasts = toastBox2.children.length;
+inCtx("optClearAllMarks(); optSetMark('C:\\\\Games\\\\OldGame', 'act'); renderOptTable();");
+mockDocument.getElementById("btn-opt-run-recommended").click();
+await tick();
+mockDocument.getElementById("opt-conf-go").click();
+await tick();
+assert.equal(toastBox2.children.length, beforeRecToasts, "Immediate { ok: true } without done_paths should NOT toast prematurely");
+assert.equal(mockDocument.getElementById("status-text").textContent, "Running recommended actions...", "Should stay in running state until task_done arrives");
+ev("task_done", {
+  ok: true,
+  task: "execute_recommended_actions",
+  completed: 1,
+  done_paths: ["C:\\Games\\OldGame"],
+  failed_count: 0,
+  failed: [],
+  saved_bytes: 1050000000,
+  elapsed: 1.4,
+});
+assert.equal(inCtx("state.scanCandidates.length"), 2, "task_done should remove done_paths from state.scanCandidates");
+assert.ok(toastBox2.children.some((t) => t.classList.contains("toast-success") && t.textContent.includes("Completed 1 action")), "task_done should toast completed count & savings");
+console.log("[PASS] 8.9 Async execute_recommended_actions waits for task_done and updates UI.");
+
+// ---------------------------------------------------------------------------
+// 9. Run 2 Suite: Tri-State 2-Tick System, Strict Safety & Pre-Scan Prefs
+// ---------------------------------------------------------------------------
+const r2ScanPayload = {
+  ok: true,
+  cancelled: false,
+  total_candidates: 4,
+  total_reclaimable_bytes: 1650000000,
+  disk_status: { drive: "C:\\", free_bytes: 100000000000, total_bytes: 500000000000 },
+  by_category: {
+    dev_cache: { count: 1, bytes: 500000000 },
+    game_folder: { count: 1, bytes: 1050000000 },
+    large_media: { count: 1, bytes: 50000000 },
+    duplicate: { count: 1, bytes: 50000000 },
+  },
+  candidates: [
+    {
+      path: "C:\\Users\\Test\\Pictures\\shot.png",
+      name: "shot.png",
+      category: "large_media",
+      action_type: "media_native",
+      recommended_action: "reencode",
+      safety_tier: "safe",
+      confidence: 96,
+      safety_reason: "Standalone PNG; lossless optimization.",
+      is_dir: false,
+      age_days: 45,
+      size_bytes: 100000000,
+      est_saved_bytes: 50000000,
+      savings_pct: 50,
+    },
+    {
+      path: "C:\\Users\\Test\\Proj\\node_modules",
+      name: "node_modules",
+      category: "dev_cache",
+      action_type: "delete_safe",
+      default_action: "delete_choice",
+      safety_tier: "safe",
+      confidence: 98,
+      safety_reason: "Rebuildable npm dependencies.",
+      is_dir: true,
+      file_count: 3412,
+      age_days: 64,
+      size_bytes: 500000000,
+      est_saved_bytes: 500000000,
+      savings_pct: 100,
+    },
+    {
+      path: "C:\\Games\\OldGame",
+      name: "OldGame",
+      category: "game_folder",
+      action_type: "archive_prism",
+      safety_tier: "review",
+      confidence: 65,
+      safety_reason: "Game folder; verify before archiving.",
+      is_dir: true,
+      file_count: 850,
+      age_days: 120,
+      size_bytes: 1500000000,
+      est_saved_bytes: 1050000000,
+      savings_pct: 70,
+    },
+    {
+      path: "C:\\Users\\Test\\Downloads\\copy.pdf",
+      name: "copy.pdf",
+      category: "duplicate",
+      action_type: "delete_safe",
+      default_action: "delete_choice",
+      duplicate_keep_path: "C:\\Users\\Test\\Documents\\original.pdf",
+      safety_tier: "safe",
+      confidence: 100,
+      safety_reason: "Exact SHA-256 duplicate.",
+      is_dir: false,
+      age_days: 30,
+      size_bytes: 50000000,
+      est_saved_bytes: 50000000,
+      savings_pct: 100,
+    },
+  ],
+};
+ev("scan_done", r2ScanPayload);
+
+// 9.1 Optimizable row tri-state cycle: none -> act -> delete -> none
+const getTick = (p) => mockDocument.getElementById("opt-tbody").querySelectorAll(".opt-tick").find((b) => b.dataset.path === p);
+const shotPath = "C:\\Users\\Test\\Pictures\\shot.png";
+const nmPath = "C:\\Users\\Test\\Proj\\node_modules";
+const dupPath = "C:\\Users\\Test\\Downloads\\copy.pdf";
+assert.equal(getTick(shotPath).getAttribute("data-opt-state"), "none", "shot.png starts unmarked");
+getTick(shotPath).click();
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "act", "1st click on optimizable row sets act");
+assert.equal(getTick(shotPath).getAttribute("data-opt-state"), "act", "data-opt-state should be act");
+getTick(shotPath).click();
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "delete", "2nd click on optimizable row sets delete");
+assert.equal(getTick(shotPath).getAttribute("data-opt-state"), "delete", "data-opt-state should be delete");
+getTick(shotPath).click();
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "none", "3rd click clears mark to none");
+console.log("[PASS] 9.1 Tri-state tick cycling (none -> act -> delete -> none) on optimizable items.");
+
+// 9.2 Delete-only row cycle: none -> delete -> none (never act!)
+getTick(nmPath).click();
+assert.equal(inCtx(`optGetMark(${JSON.stringify(nmPath)})`), "delete", "1st click on delete-only row sets delete");
+assert.equal(mockDocument.getElementById("btn-opt-act-optimize").disabled, true, "Act on Optimize MUST stay disabled when only delete is marked");
+assert.equal(mockDocument.getElementById("btn-opt-delete-selected").disabled, false, "Delete Marked MUST enable when delete is marked");
+getTick(nmPath).click();
+assert.equal(inCtx(`optGetMark(${JSON.stringify(nmPath)})`), "none", "2nd click on delete-only row clears to none");
+console.log("[PASS] 9.2 Delete-only row cycles none -> delete -> none and never enables Act on Optimize.");
+
+// 9.3 Select Recommended ONLY sets act on safe optimizable items, NEVER delete!
+mockDocument.getElementById("btn-opt-select-safe").click();
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "act", "Select Recommended marks shot.png as act");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(nmPath)})`), "none", "Select Recommended NEVER marks delete-only node_modules");
+assert.equal(inCtx(`optGetMark(${JSON.stringify(dupPath)})`), "none", "Select Recommended NEVER marks duplicate copy.pdf");
+assert.equal(inCtx("optGetMarkedItems('delete').length"), 0, "Select Recommended MUST leave delete count at 0");
+assert.equal(mockDocument.getElementById("btn-opt-act-optimize").disabled, false, "Act on Optimize enabled for shot.png");
+assert.equal(mockDocument.getElementById("btn-opt-delete-selected").disabled, true, "Delete Marked stays disabled after Select Recommended");
+console.log("[PASS] 9.3 Select Recommended strictly marks ONLY act, NEVER delete.");
+
+// 9.4 Act on Optimize routes media items to reencode_optimizer_items & non-media act items to execute_recommended_actions;
+// NEVER sends delete-marked items to either; Delete Marked ONLY opens delete items!
+const gamePath = "C:\\Games\\OldGame";
+getTick(gamePath).click(); // mark OldGame (non-media archive_prism) as act alongside shot.png (media)
+getTick(nmPath).click();   // mark node_modules as delete
+assert.equal(inCtx("optGetMarkedItems('act').length"), 2, "2 act items (1 media + 1 non-media)");
+assert.equal(inCtx("optGetMarkedItems('delete').length"), 1, "1 delete item");
+apiCalls.length = 0;
+mockDocument.getElementById("btn-opt-act-optimize").click();
+await tick();
+mockDocument.getElementById("opt-conf-go").click();
+await tick();
+const reencCall = apiCalls.find((c) => c.method === "reencode_optimizer_items");
+assert.ok(reencCall, "Act on Optimize should route media items to reencode_optimizer_items");
+assert.equal(JSON.stringify(reencCall.args[0]), JSON.stringify([shotPath]), "reencode_optimizer_items MUST receive ONLY shot.png");
+const actCall = apiCalls.find((c) => c.method === "execute_recommended_actions");
+assert.ok(actCall, "Act on Optimize should route non-media act items to execute_recommended_actions");
+assert.equal(actCall.args[0].length, 1, "execute_recommended_actions MUST pass only 1 non-media act item");
+assert.equal(actCall.args[0][0].path, gamePath, "execute_recommended_actions MUST pass ONLY OldGame, never shot.png or node_modules");
+
+mockDocument.getElementById("btn-opt-delete-selected").click();
+assert.ok(!mockDocument.getElementById("modal-opt-delete").classList.contains("hidden"), "Delete Marked opens #modal-opt-delete");
+assert.equal(mockDocument.getElementById("opt-del-permanent").checked, false, "Recycle Bin default unchecked");
+assert.ok(mockDocument.getElementById("opt-del-list").innerHTML.includes("node_modules"), "Delete modal lists node_modules");
+assert.ok(!mockDocument.getElementById("opt-del-list").innerHTML.includes("shot.png"), "Delete modal MUST NOT list act-marked shot.png");
+assert.ok(!mockDocument.getElementById("opt-del-list").innerHTML.includes("OldGame"), "Delete modal MUST NOT list act-marked OldGame");
+mockDocument.getElementById("opt-del-cancel").click();
+console.log("[PASS] 9.4 Strict separation & media/archive routing in Act on Optimize vs Delete Marked.");
+
+// 9.5 Pre-scan preference checkboxes passed properly to start_cold_scan
+apiCalls.length = 0;
+mockDocument.getElementById("opt-pref-dev").checked = false;
+mockDocument.getElementById("opt-pref-high-trust").checked = true;
+mockDocument.getElementById("btn-opt-scan").click();
+await tick();
+const scanCall = apiCalls.find((c) => c.method === "start_cold_scan");
+assert.ok(scanCall, "start_cold_scan must be called");
+const prefs = scanCall.args[6];
+assert.ok(prefs && typeof prefs === "object", "7th arg scanPrefs object must be passed to start_cold_scan");
+assert.equal(prefs.include_dev_caches, false, "include_dev_caches must reflect unchecked #opt-pref-dev");
+assert.equal(prefs.high_trust_only, true, "high_trust_only must reflect checked #opt-pref-high-trust");
+assert.equal(prefs.include_temp_caches, true, "include_temp_caches must reflect checked #opt-pref-temp");
+assert.equal(prefs.include_installers, true, "include_installers must reflect checked #opt-pref-installers");
+assert.equal(prefs.include_duplicates, true, "include_duplicates must reflect checked #opt-pref-dups");
+assert.equal(prefs.include_cold_files, true, "include_cold_files must reflect checked #opt-pref-cold-files");
+console.log("[PASS] 9.5 Pre-scan preference flags passed cleanly to start_cold_scan.");
+
+// 9.6 Drive Free After Action KPI projection updates live
+const freeAfter = mockDocument.getElementById("opt-kpi-free-after").textContent;
+assert.ok(freeAfter && freeAfter !== "\u2014" && !/NaN|Infinity/i.test(freeAfter), `Expected projected free space, got: ${freeAfter}`);
+assert.ok(mockDocument.getElementById("opt-kpi-free-sub").textContent.includes("+"), "Projected delta subtitle should show + gain");
+console.log("[PASS] 9.6 Drive Free After Action KPI updates live.");
+
+// 9.7 Keyboard shortcuts (O, D, Space) & Clear Marks
+ev("scan_done", r2ScanPayload);
+mockDocument.querySelectorAll(".nav-item").find((n) => n.dataset.view === "optimizer").click();
+inCtx(`optClearAllMarks(); state.optActivePath = ${JSON.stringify(shotPath)}; renderOptTable();`);
+mockDocument.dispatchEvent({ type: "keydown", key: "o", target: body, preventDefault() {} });
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "act", "O key toggles Optimize mark on active row");
+mockDocument.dispatchEvent({ type: "keydown", key: "d", target: body, preventDefault() {} });
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "delete", "D key toggles Delete mark on active row");
+mockDocument.dispatchEvent({ type: "keydown", key: " ", target: body, preventDefault() {} });
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "none", "Space cycles delete -> none");
+mockDocument.dispatchEvent({ type: "keydown", key: " ", target: body, preventDefault() {} });
+assert.equal(inCtx(`optGetMark(${JSON.stringify(shotPath)})`), "act", "Space cycles none -> act");
+assert.equal(mockDocument.getElementById("btn-opt-clear-marks").disabled, false, "Clear Marks enabled");
+mockDocument.getElementById("btn-opt-clear-marks").click();
+assert.equal(inCtx("optGetMarkedItems('act').length + optGetMarkedItems('delete').length"), 0, "Clear Marks empties all marks");
+console.log("[PASS] 9.7 Keyboard shortcuts (O, D, Space) and Clear Marks work cleanly.");
+
+// 9.8 Inspector 2-button state switcher, confidence badge & duplicate_keep_path notice
+await inCtx(`showOptPreview(state.scanCandidates.find(c => c.path === ${JSON.stringify(dupPath)}))`);
+const dupInspHtml = mockDocument.getElementById("opt-preview-body").innerHTML;
+assert.ok(dupInspHtml.includes("opt-prev-dup") && dupInspHtml.includes("original.pdf"), "Inspector must show duplicate_keep_path notice");
+assert.ok(dupInspHtml.includes("opt-prev-mark-act") && dupInspHtml.includes("opt-prev-mark-del"), "Inspector must render 2-button state switcher");
+assert.ok(dupInspHtml.includes("badge-conf-high") && dupInspHtml.includes("100%"), "Inspector must render confidence badge");
+// copyOptPath uses native api().copy_to_clipboard first
+apiCalls.length = 0;
+await inCtx(`copyOptPath(${JSON.stringify(dupPath)})`);
+assert.ok(apiCalls.some((c) => c.method === "copy_to_clipboard" && c.args[0] === dupPath), "copyOptPath must call native api().copy_to_clipboard");
+console.log("[PASS] 9.8 Inspector state switcher, confidence badge, duplicate_keep_path & native clipboard copy.");
+
+// ---------------------------------------------------------------------------
+// 10. Calibrated Confidence UX, Sort, Gating & Case-Insensitive Dup Pruning
+// ---------------------------------------------------------------------------
+const confPayload = {
+  ok: true,
+  total_candidates: 4,
+  candidates: [
+    {
+      path: "C:\\Data\\high.zip",
+      name: "high.zip",
+      category: "old_archive",
+      action_type: "repack_prism",
+      safety_tier: "safe",
+      confidence: 88,
+      confidence_label: "High",
+      confidence_factors: ["+10 Inactive >180d", "+8 Stored uncompressed entries"],
+      size_bytes: 100000000,
+      est_saved_bytes: 40000000,
+      savings_pct: 40,
+    },
+    {
+      path: "C:\\Data\\med.png",
+      name: "med.png",
+      category: "large_media",
+      action_type: "media_native",
+      safety_tier: "safe",
+      confidence: 72,
+      confidence_label: "Medium",
+      confidence_factors: ["+3 Inactive >=30d", "-10 Modified recently"],
+      size_bytes: 80000000,
+      est_saved_bytes: 20000000,
+      savings_pct: 25,
+    },
+    {
+      path: "C:\\Data\\low.bin",
+      name: "low.bin",
+      category: "cold_file",
+      action_type: "archive_prism",
+      safety_tier: "review",
+      confidence: 48,
+      confidence_label: "Low",
+      confidence_factors: ["-12 Low measured savings"],
+      size_bytes: 60000000,
+      est_saved_bytes: 15000000,
+      savings_pct: 25,
+    },
+    {
+      path: "C:\\Data\\uncert.tmp",
+      name: "uncert.tmp",
+      category: "temp_cache",
+      action_type: "delete_safe",
+      default_action: "delete_choice",
+      safety_tier: "review",
+      confidence: 30,
+      confidence_label: "Uncertain",
+      confidence_factors: ["-20 Inside active repo"],
+      size_bytes: 50000000,
+      est_saved_bytes: 50000000,
+      savings_pct: 100,
+    },
+  ],
+};
+ev("scan_done", confPayload);
+
+// 10.1 4-tier confidence badge + "Conf XX%" label + factors tooltip
+const cTbody = mockDocument.getElementById("opt-tbody").innerHTML;
+assert.ok(cTbody.includes("badge-conf-high") && cTbody.includes("Conf 88%"), "High tier badge + Conf 88% must render");
+assert.ok(cTbody.includes("badge-conf-med") && cTbody.includes("Conf 72%"), "Medium tier badge + Conf 72% must render");
+assert.ok(cTbody.includes("badge-conf-low") && cTbody.includes("Conf 48%"), "Low tier badge + Conf 48% must render");
+assert.ok(cTbody.includes("badge-conf-uncertain") && cTbody.includes("Conf 30%"), "Uncertain tier badge + Conf 30% must render");
+assert.ok(cTbody.includes("Inactive &gt;180d") || cTbody.includes("Inactive >180d"), "Confidence factors tooltip must render");
+console.log("[PASS] 10.1 4-tier confidence badges (High/Medium/Low/Uncertain) + factors tooltip.");
+
+// 10.2 Inspector "Why this confidence?" + delete-only inline explanation
+await inCtx("showOptPreview(state.scanCandidates.find(c => c.path === 'C:\\\\Data\\\\uncert.tmp'))");
+const uncInsp = mockDocument.getElementById("opt-preview-body").innerHTML;
+assert.ok(uncInsp.includes("Why this confidence?") && uncInsp.includes("Uncertain"), "Inspector must render Why this confidence? box");
+assert.ok(uncInsp.includes("opt-factor-chip is-neg") && uncInsp.includes("Inside active repo"), "Inspector must render negative factor chip");
+assert.ok(uncInsp.includes("opt-state-note") && uncInsp.includes("Delete-only item"), "Inspector must explain disabled Mark Optimize inline");
+await inCtx("showOptPreview(state.scanCandidates.find(c => c.path === 'C:\\\\Data\\\\high.zip'))");
+const hiInsp = mockDocument.getElementById("opt-preview-body").innerHTML;
+assert.ok(hiInsp.includes("opt-factor-chip is-pos") && hiInsp.includes("Inactive &gt;180d"), "Inspector must render positive factor chip");
+console.log("[PASS] 10.2 Inspector Why this confidence? box, factor chips & inline delete-only note.");
+
+// 10.3 Sort by Confidence
+const sortEl = mockDocument.getElementById("opt-sort");
+sortEl.value = "confidence";
+sortEl.dispatchEvent({ type: "change", target: sortEl, bubbles: true });
+const sortedConfs = inCtx("getFilteredOptCandidates().map(c => c.confidence)");
+assert.equal(JSON.stringify(sortedConfs), JSON.stringify([88, 72, 48, 30]), "Sort: Confidence must order descending");
+console.log("[PASS] 10.3 Sort by Confidence orders descending.");
+
+// 10.4 Auto-select & Select Recommended gate on safety_tier === "safe" && !deleteOnly && confidence >= 80
+const autoCb = mockDocument.getElementById("opt-pref-auto-select");
+autoCb.checked = true;
+ev("scan_done", confPayload);
+assert.equal(inCtx("optGetMark('C:\\\\Data\\\\high.zip')"), "act", "Auto-select must mark safe 88% optimizable item");
+assert.equal(inCtx("optGetMark('C:\\\\Data\\\\med.png')"), "none", "Auto-select must NOT mark safe 72% (<80%) item");
+assert.equal(inCtx("optGetMark('C:\\\\Data\\\\uncert.tmp')"), "none", "Auto-select must NEVER mark delete-only item");
+assert.equal(inCtx("optGetMarkedItems('delete').length"), 0, "Auto-select must leave delete count 0");
+autoCb.checked = false;
+mockDocument.getElementById("btn-opt-select-safe").click();
+assert.equal(inCtx("optGetMark('C:\\\\Data\\\\high.zip')"), "act", "Select Rec must mark safe 88% optimizable item");
+assert.equal(inCtx("optGetMark('C:\\\\Data\\\\med.png')"), "none", "Select Rec must NOT mark safe 72% (<80%) item");
+console.log("[PASS] 10.4 Auto-select & Select Recommended gate on safe + optimizable + confidence >= 80.");
+
+// 10.5 Windows case-insensitive duplicate pruning in delSet
+const realApi3 = sandbox.pywebview.api;
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    if (prop === "delete_optimizer_items") return async () => ({
+      ok: true,
+      deleted_paths: ["c:/users/test/downloads/dup1.pdf"],
+      failed: [],
+      freed_bytes: 50000000,
+      permanent: false,
+    });
+    return realApi3[prop];
+  },
+});
+ev("scan_done", {
+  ok: true,
+  total_candidates: 1,
+  candidates: [
+    {
+      path: "C:\\Users\\Test\\Downloads\\dup1.pdf",
+      name: "dup1.pdf",
+      category: "duplicate",
+      action_type: "delete_safe",
+      default_action: "delete_choice",
+      duplicate_keep_path: "C:\\Users\\Test\\Documents\\orig.pdf",
+      duplicate_paths: ["C:\\Users\\Test\\Documents\\orig.pdf", "C:\\Users\\Test\\Downloads\\dup1.pdf"],
+      safety_tier: "review",
+      confidence: 76,
+      size_bytes: 50000000,
+      est_saved_bytes: 50000000,
+      savings_pct: 100,
+    },
+  ],
+});
+inCtx("openOptDeleteModal(state.scanCandidates.slice(0, 1))");
+mockDocument.getElementById("opt-del-go").click();
+await tick();
+assert.equal(inCtx("state.scanCandidates.length"), 0, "Case/slash-normalized delSet must prune matching duplicate row");
+sandbox.pywebview.api = realApi3;
+console.log("[PASS] 10.5 Windows case-insensitive duplicate pruning works.");
+
+// 10.6 Overlay Inspector closes via Escape and backdrop click
+ev("scan_done", confPayload);
+await inCtx("showOptPreview(state.scanCandidates[0])");
+const optPanel = mockDocument.getElementById("opt-preview-panel");
+const optBackdrop = mockDocument.getElementById("opt-preview-backdrop");
+assert.ok(!optPanel.classList.contains("hidden") && !optBackdrop.classList.contains("hidden"), "Inspector and backdrop must show together");
+mockDocument.dispatchEvent({ type: "keydown", key: "Escape", target: body, preventDefault() {} });
+assert.ok(optPanel.classList.contains("hidden") && optBackdrop.classList.contains("hidden"), "Escape must close Inspector and backdrop");
+await inCtx("showOptPreview(state.scanCandidates[0])");
+optBackdrop.click();
+assert.ok(optPanel.classList.contains("hidden") && optBackdrop.classList.contains("hidden"), "Backdrop click must close Inspector and backdrop");
+console.log("[PASS] 10.6 Inspector overlay closes on Escape and backdrop click.");
 
 console.log("ALL UI E2E TESTS PASSED!");
 process.exit(0);

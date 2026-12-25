@@ -1022,7 +1022,9 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                 std::memcpy(sample_buf + s * SL, src + chunk_off + so, SL);
             }
 
-            static constexpr int kCtx[4][3] = {
+            const bool custom_ctx = (lc != 3 || lp != 0 || pb != 2);
+            const int kCtx[5][3] = {
+                {lc, lp, pb},
                 {3, 0, 2},
                 {1, 2, 2},
                 {0, 2, 2},
@@ -1052,7 +1054,8 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
             }
             const bool try_mod4 = (l1_4 * 100ULL >= SAMPLE_SZ * 10ULL);
             const bool try_mod2 = (l1_2 * 100ULL >= SAMPLE_SZ * 10ULL);
-            const bool run_ctx[4] = { true, try_mod4, try_mod4, try_mod2 };
+            const bool run_ctx[5] = { custom_ctx, true, try_mod4, try_mod4, try_mod2 };
+            const int first_ci = custom_ctx ? 0 : 1;
 
             size_t best_lz_sz = SAMPLE_SZ + 1024;
             uint8_t probe_out[SAMPLE_SZ + LIBBSC_HEADER_SIZE + 128];
@@ -1060,7 +1063,7 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
             bsc_init_once();
             int bsc_r = bsc_compress(sample_buf, probe_out, static_cast<int>(SAMPLE_SZ), 15, 72, LIBBSC_BLOCKSORTER_BWT, LIBBSC_CODER_QLFC_FAST, LIBBSC_FEATURE_FASTMODE);
 
-            for (int ci = 0; ci < 4; ++ci) {
+            for (int ci = 0; ci < 5; ++ci) {
                 if (!run_ctx[ci]) continue;
                 CLzmaEncProps p;
                 LzmaEncProps_Init(&p);
@@ -1087,15 +1090,15 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                     }
                 }
                 const size_t incomp_num = (g_comp_level < 7) ? 990ULL : 994ULL;
-                if (ci == 0 && g_comp_level < 9 && best_lz_sz >= SAMPLE_SZ * incomp_num / 1000ULL && (bsc_r <= 0 || static_cast<size_t>(bsc_r) >= SAMPLE_SZ * incomp_num / 1000ULL)) {
+                if (ci == first_ci && g_comp_level < 9 && best_lz_sz >= SAMPLE_SZ * incomp_num / 1000ULL && (bsc_r <= 0 || static_cast<size_t>(bsc_r) >= SAMPLE_SZ * incomp_num / 1000ULL)) {
                     incomp_chunk = true;
                     break;
                 }
             }
 
             const size_t bsc_thresh = (len > 128ULL * 1024 * 1024)
-                ? ((g_comp_level >= 9) ? 80ULL : 94ULL)
-                : ((g_comp_level >= 9) ? 92ULL : 97ULL);
+                ? ((g_comp_level >= 9) ? 94ULL : 94ULL)
+                : ((g_comp_level >= 9) ? 96ULL : 97ULL);
             const size_t incomp_num = (g_comp_level < 7) ? 990ULL : 994ULL;
             if (!incomp_chunk && g_comp_level < 9 && best_lz_sz >= SAMPLE_SZ * incomp_num / 1000ULL && (bsc_r <= 0 || static_cast<size_t>(bsc_r) >= SAMPLE_SZ * incomp_num / 1000ULL)) {
                 incomp_chunk = true;
@@ -2065,11 +2068,15 @@ inline ByteVec lrm_lzma2_compress(const uint8_t* src, size_t len, int dict_mb = 
         if (is_sparse_4 && lrm_avail_r < static_cast<uint64_t>(len) + (2ULL << 30)) {
             return lzma2_parallel_compress(src, len, dict_mb, fb, mc, 0, lc, lp, pb, level, prog_scale);
         }
+        const int lrm_max_t = worker_thread_limit();
+        const bool l5_multichunk = (g_comp_level >= 5 && g_comp_level < 7 && lrm_max_t > 1);
         size_t far_d = is_sparse_4
             ? (64ULL * 1024 * 1024)
             : ((g_comp_level >= 9)
                 ? ((len > 128ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : (32ULL * 1024 * 1024))
-                : ((len > 128ULL * 1024 * 1024) ? (48ULL * 1024 * 1024) : ((g_comp_level >= 5) ? (32ULL * 1024 * 1024) : (4ULL * 1024 * 1024))));
+                : (l5_multichunk
+                    ? (8ULL * 1024 * 1024)
+                    : ((len > 128ULL * 1024 * 1024) ? (48ULL * 1024 * 1024) : ((g_comp_level >= 5) ? (32ULL * 1024 * 1024) : (4ULL * 1024 * 1024)))));
         size_t min_loc = is_sparse_4
             ? 256
             : ((g_comp_level >= 9)
@@ -2294,7 +2301,7 @@ inline bool should_use_lzma2_for_binary(const uint8_t* data, size_t len) {
     const size_t incompressible = sample_len * 985 / 1000;
     if (bsc_sz >= incompressible && lz_sz >= incompressible) return true;
     if (large_stream) return lz_sz * 100ULL <= bsc_sz * 125ULL;
-    if (len >= 16ULL * 1024 * 1024) return lz_sz * 100ULL <= bsc_sz * (g_ultra_mode ? 108ULL : 102ULL);
+    if (len >= 16ULL * 1024 * 1024) return lz_sz * 100ULL <= bsc_sz * (g_ultra_mode ? 101ULL : 102ULL);
     return lz_sz * 100ULL <= bsc_sz * 98ULL;
 }
 

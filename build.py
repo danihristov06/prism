@@ -212,7 +212,7 @@ def main() -> None:
 
     bsc_c_flags = [*opt_flags, "-fopenmp", "-DLIBSAIS_OPENMP", "-DLIBBSC_OPENMP_SUPPORT", f"-I{paths['bsc_root']}"]
     bsc_cpp_flags = ["-std=c++17", *bsc_c_flags]
-    bsc_jobs = [(gcc, os.path.join(paths["bsc_root"], "libbsc/bwt/libsais/libsais.c"), bsc_c_flags)]
+    bsc_jobs = [(gcc, os.path.join(paths["bsc_root"], "libbsc/bwt/libsais/libsais.c"), [*bsc_c_flags, "-mno-avx"])]
     for s in [
         "libbsc/adler32/adler32.cpp", "libbsc/bwt/bwt.cpp", "libbsc/coder/coder.cpp",
         "libbsc/coder/qlfc/qlfc.cpp", "libbsc/coder/qlfc/qlfc_model.cpp",

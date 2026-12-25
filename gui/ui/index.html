@@ -57,7 +57,7 @@
       </nav>
 
       <div class="sidebar-footer">
-        <button id="btn-theme-quick" class="btn-ghost btn-sm" title="Toggle Dark/Light Theme">Toggle Theme</button>
+        <button id="btn-theme-quick" class="btn-ghost btn-sm" title="Toggle Dark/Light Theme">&#9790; Theme: Dark</button>
         <button id="btn-shortcuts-open" class="btn-ghost btn-sm" title="Keyboard shortcuts (?)"><kbd>?</kbd> Shortcuts</button>
       </div>
     </aside>
@@ -97,7 +97,7 @@
                 <button class="btn-secondary btn-sm" id="btn-exp-drives">Drives</button>
               </div>
               <div class="address-wrap">
-                <input type="text" id="exp-address" class="input" placeholder="Type path or shortcut (e.g. downloads, documents, desktop, C:\Users) and press Enter" />
+                <input type="text" id="exp-address" class="input" placeholder="Path or shortcut (downloads, desktop, C:\...)" />
                 <button class="btn-secondary btn-sm" id="btn-exp-go">Go</button>
               </div>
               <div class="path-actions">
@@ -188,9 +188,9 @@
           <div class="card">
             <h3>Compression Settings</h3>
             <div class="preset-cards">
-              <button class="preset-card" data-level="1"><strong>Fast</strong><span>Max speed, larger output</span></button>
-              <button class="preset-card active" data-level="5"><strong>Normal</strong><span>Balanced speed &amp; size</span></button>
-              <button class="preset-card" data-level="9"><strong>Ultra</strong><span>Smallest size, slowest</span></button>
+              <button class="preset-card" data-level="1"><strong>Fast</strong><span>Max speed</span></button>
+              <button class="preset-card active" data-level="5"><strong>Normal</strong><span>Balanced</span></button>
+              <button class="preset-card" data-level="9"><strong>Ultra</strong><span>Smallest size</span></button>
             </div>
             <label class="field-label">Level: <span id="comp-level-val">5</span></label>
             <input type="range" id="comp-level" min="1" max="9" value="5" class="slider" />
@@ -221,7 +221,7 @@
             </select>
 
             <div class="toggles">
-              <label><input type="checkbox" id="comp-meta" checked /> Embed metadata (--meta)</label>
+              <label><input type="checkbox" id="comp-meta" checked /> Embed metadata</label>
               <label><input type="checkbox" id="comp-verify" checked /> Verify SHA-256 after pack</label>
             </div>
 
@@ -343,47 +343,90 @@
         <header class="view-header">
           <div>
             <h1>Storage Optimizer</h1>
-            <p class="subtitle">Find &amp; reclaim disk space via lossless media re-encoding, solid archiving, or archive repacking</p>
+            <p class="subtitle">Choose what to scan first, then mark items to <strong>Optimize</strong> (non-destructive) or <strong>Delete</strong> (your choice only)</p>
           </div>
           <div class="header-actions">
-            <button class="btn-secondary hidden" id="btn-opt-back">&larr; Back</button>
-            <button class="btn-secondary" id="btn-opt-browse">+ Add Folder</button>
-            <button class="btn-ghost" id="btn-opt-toggle-opts">Scan Options</button>
-            <button class="btn-primary" id="btn-opt-scan">Scan Now</button>
+            <button class="btn-secondary hidden" id="btn-opt-back" title="Go back to the previous folder you drilled from">&larr; Back</button>
+            <button class="btn-ghost btn-sm hidden" id="btn-opt-toggle-setup" title="Expand or collapse scan targets and pre-scan preference options">Edit Setup</button>
+            <button class="btn-secondary btn-sm" id="btn-opt-browse" title="Pick a custom folder to add to your scan targets">+ Folder</button>
+            <button class="btn-ghost btn-sm" id="btn-opt-toggle-opts" title="Show advanced low-storage options">Advanced</button>
+            <button class="btn-danger btn-sm hidden" id="btn-opt-cancel-scan" title="Stop the currently running scan immediately">Cancel</button>
+            <button class="btn-ghost btn-sm" id="btn-opt-force-rescan" title="Bypass cached scan results and re-read everything fresh from disk">Rescan</button>
+            <button class="btn-primary btn-sm" id="btn-opt-scan" title="Scan selected drives/folders using your preferences below (uses fresh cache if available)">Scan Now</button>
           </div>
         </header>
 
-        <div class="card opt-scope-card">
-          <div class="opt-scope-row">
-            <div class="pill-bar" id="opt-quick-folders" style="margin-top:0"></div>
-          </div>
-          <div class="opt-scope-row">
-            <div class="pill-bar" id="opt-root-pills" style="margin-top:0;flex:1"></div>
-            <button class="btn-ghost btn-sm" id="btn-opt-clear-roots">Clear</button>
+        <div class="card opt-scope-card" id="opt-scope-card">
+          <div class="opt-setup-grid" id="opt-setup-body">
+            <!-- Section 1: Target Roots & Drives -->
+            <div class="opt-pref-section">
+              <div class="opt-pref-label">1. Target Drives &amp; Folders</div>
+              <div class="opt-drive-bar" id="opt-drive-pills"></div>
+              <div class="opt-scope-row">
+                <div class="opt-preset-bar" id="opt-preset-bar">
+                  <button class="preset-chip" data-opt-preset="drive" title="Scan whole drive root C:\ (system folders safely skipped)">Whole Drive</button>
+                  <button class="preset-chip" data-opt-preset="profile" title="Scan your user profile folders">User Profile</button>
+                  <button class="preset-chip" data-opt-preset="downloads" title="Scan Downloads for old installers &amp; archives">Downloads</button>
+                  <button class="preset-chip" data-opt-preset="dev" title="Scan common dev cache &amp; build artifact roots">Dev Caches</button>
+                </div>
+                <div class="pill-bar" id="opt-quick-folders" style="margin-top:0"></div>
+              </div>
+              <div class="opt-scope-row">
+                <div class="pill-bar" id="opt-root-pills" style="margin-top:0;flex:1"></div>
+                <button class="btn-ghost btn-sm" id="btn-opt-clear-roots">Clear</button>
+              </div>
+            </div>
+
+            <!-- Section 2: Pre-Scan Preferences -->
+            <div class="opt-pref-section opt-pref-col-right">
+              <div class="opt-pref-head">
+                <span class="opt-pref-label">2. What to Find (Before Scanning)</span>
+              </div>
+              <div class="opt-pref-chips">
+                <label class="pref-chip" title="Find rebuildable dev folders like node_modules, Cargo target, __pycache__, .venv, .gradle, and stale dist/build"><input type="checkbox" id="opt-pref-dev" checked /><span>Dev Caches</span></label>
+                <label class="pref-chip" title="Find temporary &amp; browser/GPU cache folders (Temp, Code Cache, GPUCache, CrashDumps)"><input type="checkbox" id="opt-pref-temp" checked /><span>Temp</span></label>
+                <label class="pref-chip" title="Find old setup files (.exe, .msi, .msix, .iso, .dmg, .zip) sitting in Downloads"><input type="checkbox" id="opt-pref-installers" checked /><span>Installers</span></label>
+                <label class="pref-chip" title="Find exact SHA-256 duplicate copies (newest/shallowest copy is always kept safe)"><input type="checkbox" id="opt-pref-dups" checked /><span>Duplicates</span></label>
+                <label class="pref-chip" title="Find older .zip/.tar/.gz archives that can be repacked smaller with PRISM (lossless)"><input type="checkbox" id="opt-include-archives" checked /><span>Archives</span></label>
+                <label class="pref-chip" title="Find large photos and videos suited for lossless JXL/WebP or visual-lossless AV1/HEVC"><input type="checkbox" id="opt-include-media" checked /><span>Media</span></label>
+                <label class="pref-chip" title="Find stale whole folders &amp; game folders to pack into reversible .prism archives"><input type="checkbox" id="opt-scan-folders" checked /><span>Folders</span></label>
+                <label class="pref-chip" title="Find large remaining stale files outside protected system/app folders"><input type="checkbox" id="opt-pref-cold-files" checked /><span>Stale Files</span></label>
+                <label class="pref-chip pref-chip-trust" title="Hide Review/ambiguous items and return only high-confidence Safe recommendations"><input type="checkbox" id="opt-pref-high-trust" /><span>High-Trust Only</span></label>
+                <label class="pref-chip pref-chip-trust" title="Automatically tick Safe non-destructive Optimize items with Confidence >= 80% when scan finishes. NEVER auto-marks Delete!"><input type="checkbox" id="opt-pref-auto-select" /><span>Auto-Select Optimize</span></label>
+              </div>
+              <div class="opt-sliders-inline">
+                <div class="opt-slider-item" title="Only flag items not modified in at least this many days (0 = any age)">
+                  <label class="field-label" for="opt-age">Min Age (d): <span id="opt-age-val">Any</span></label>
+                  <input type="range" id="opt-age" min="0" max="365" value="0" class="slider" />
+                </div>
+                <div class="opt-slider-item" title="Ignore files and folders smaller than this threshold (in MB)">
+                  <label class="field-label" for="opt-min">Min Size (MB): <span id="opt-min-val">5</span></label>
+                  <input type="range" id="opt-min" min="1" max="200" value="5" class="slider" />
+                </div>
+              </div>
+            </div>
           </div>
 
           <div id="opt-advanced-opts" class="opt-adv-grid hidden">
-            <div style="display:flex;flex-direction:column;gap:8px">
-              <div>
-                <label class="field-label">Unused For (Days): <span id="opt-age-val">Any</span></label>
-                <input type="range" id="opt-age" min="0" max="365" value="0" class="slider" />
-              </div>
-              <div>
-                <label class="field-label">Min Size (MB): <span id="opt-min-val">5</span></label>
-                <input type="range" id="opt-min" min="1" max="200" value="5" class="slider" />
-              </div>
+            <div class="toggles" style="grid-column:1 / -1">
+              <label><input type="checkbox" id="opt-low-storage" /> Low-storage mode: free archived originals immediately after SHA-256 verify (bypass Recycle Bin)</label>
             </div>
-            <div class="toggles">
-              <label><input type="checkbox" id="opt-include-media" checked /> Scan photos &amp; videos for Media Re-encoding (JXL/WebP Lossless + AV1/HEVC)</label>
-              <label><input type="checkbox" id="opt-scan-folders" checked /> Group &amp; scan whole subfolders (games / projects / photo albums)</label>
-              <label><input type="checkbox" id="opt-include-archives" checked /> Scan existing archives (.7z, .zip, .tar, .gz, .xz) &mdash; PRISM vs LZMA2 probe</label>
-              <label><input type="checkbox" id="opt-low-storage" /> Low-storage mode: free space immediately after SHA-256 verify (bypass Recycle Bin)</label>
+          </div>
+
+          <div id="opt-scan-progress-wrap" class="opt-scan-progress-wrap hidden">
+            <div class="opt-scan-progress-head">
+              <span id="opt-scan-phase" class="subtitle">Preparing scan...</span>
+            </div>
+            <div class="opt-progress-track">
+              <div class="opt-progress-fill" id="opt-scan-progress-fill"></div>
             </div>
           </div>
 
           <div class="opt-status-row">
             <div class="opt-summary" id="opt-summary">Ready to scan.</div>
             <div class="input-row">
+              <span class="subtitle hidden" id="opt-excluded-summary"></span>
+              <button class="btn-ghost btn-sm hidden" id="btn-opt-reset-excluded">Reset Excluded</button>
               <div class="opt-summary" id="opt-disk-banner"></div>
               <button class="btn-ghost btn-sm hidden" id="btn-opt-toggle-notes">Scan Log</button>
             </div>
@@ -392,48 +435,80 @@
         </div>
 
         <div class="kpi-row kpi-row-4" id="opt-kpis">
-          <div class="kpi-card"><small>Total Reclaimable</small><strong id="opt-kpi-total">0 B</strong></div>
-          <div class="kpi-card"><small>Media Re-encode</small><strong id="opt-kpi-media">0 B</strong></div>
-          <div class="kpi-card"><small>Archive / Compress</small><strong id="opt-kpi-comp">0 B</strong></div>
-          <div class="kpi-card"><small>Selected Savings</small><strong id="opt-kpi-sel">0 B</strong></div>
+          <div class="kpi-card" title="Estimated total space reclaimable across all currently visible scan results">
+            <small>Total Found</small>
+            <strong id="opt-kpi-total">0 B</strong>
+            <span class="kpi-sub" id="opt-kpi-total-sub">Media <span id="opt-kpi-media">0 B</span> &middot; Archive <span id="opt-kpi-comp">0 B</span></span>
+          </div>
+          <div class="kpi-card kpi-card-act" title="Items marked with the green Optimize tick (Compress / Re-encode / Repack — non-destructive)">
+            <small>Optimize Marked</small>
+            <strong id="opt-kpi-act">0 &middot; 0 B</strong>
+            <span class="kpi-sub" id="opt-kpi-act-sub">Non-destructive est. saved</span>
+            <span class="hidden" id="opt-kpi-sel">0 B</span>
+          </div>
+          <div class="kpi-card kpi-card-del" title="Items explicitly marked with the red Delete tick (your choice only — Recycle Bin default)">
+            <small>Delete Marked</small>
+            <strong id="opt-kpi-del">0 &middot; 0 B</strong>
+            <span class="kpi-sub" id="opt-kpi-del-sub">Explicit choice only</span>
+          </div>
+          <div class="kpi-card kpi-card-free" title="Projected free space on the scanned drive after applying Optimize + Delete marks">
+            <small>Drive Free After Action</small>
+            <strong id="opt-kpi-free-after">&mdash;</strong>
+            <span class="kpi-sub" id="opt-kpi-free-sub">Select a drive or scan</span>
+          </div>
         </div>
 
-        <div class="opt-workspace">
+        <div class="card opt-breakdown-card hidden" id="opt-breakdown-card">
+          <div id="opt-breakdown-bar" class="opt-breakdown-bar" role="img" aria-label="Reclaimable space breakdown by category"></div>
+          <div id="opt-breakdown-legend" class="opt-breakdown-legend"></div>
+        </div>
+
+        <div class="opt-workspace" id="opt-workspace">
           <div class="card card-fill opt-results-card">
-            <div class="filter-bar">
-              <div class="filter-pills" id="opt-filter-pills">
-                <button class="filter-pill active" data-opt-filter="all">All (<span id="opt-cnt-all">0</span>)</button>
-                <button class="filter-pill" data-opt-filter="safe">Safe (<span id="opt-cnt-safe">0</span>)</button>
-                <button class="filter-pill" data-opt-filter="review">Needs Review (<span id="opt-cnt-review">0</span>)</button>
-                <button class="filter-pill" data-opt-filter="media">Media (<span id="opt-cnt-media">0</span>)</button>
-                <button class="filter-pill" data-opt-filter="folder">Folders (<span id="opt-cnt-folder">0</span>)</button>
-                <button class="filter-pill" data-opt-filter="archive">Archives (<span id="opt-cnt-archive">0</span>)</button>
-                <button class="filter-pill" data-opt-filter="file">Files (<span id="opt-cnt-file">0</span>)</button>
+            <div class="filter-bar opt-filter-bar">
+              <div class="filter-pills opt-filter-pills-scroll" id="opt-filter-pills">
+                <button class="filter-pill active" data-opt-filter="all" title="Show all discovered items">All (<span id="opt-cnt-all">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="safe" title="High-confidence recommendations safe to optimize or recycle">Safe (<span id="opt-cnt-safe">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="review" title="Items to double-check before acting (e.g. duplicates, recent installers, game folders)">Review (<span id="opt-cnt-review">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="dev_cache" title="Rebuildable dev folders (node_modules, target, __pycache__, .venv, etc.)">Dev (<span id="opt-cnt-dev_cache">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="temp_cache" title="Temporary files, browser caches, shader caches, and crash dumps">Temp (<span id="opt-cnt-temp_cache">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="installer" title="Downloaded .exe/.msi/.iso/.zip installers in Downloads">Installers (<span id="opt-cnt-installer">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="duplicate" title="Exact SHA-256 duplicate copies (kept original is never listed for deletion)">Duplicates (<span id="opt-cnt-duplicate">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="media" title="Large images and videos suited for re-encoding">Media (<span id="opt-cnt-media">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="folder" title="Whole cold or game folders suited for reversible PRISM archives">Folders (<span id="opt-cnt-folder">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="archive" title="Older ZIP/TAR/GZ archives suited for lossless PRISM repacking">Archives (<span id="opt-cnt-archive">0</span>)</button>
+                <button class="filter-pill" data-opt-filter="file" title="Large stale standalone files">Files (<span id="opt-cnt-file">0</span>)</button>
               </div>
-              <div class="input-row">
-                <input type="text" id="opt-filter-search" class="input" placeholder="Filter results..." style="max-width:165px" />
-                <select id="opt-sort" class="input" style="max-width:155px">
+              <div class="opt-toolbar-controls">
+                <input type="text" id="opt-filter-search" class="input input-sm" placeholder="Filter results..." title="Filter visible items by name, path, category, or reason (Ctrl+F)" />
+                <select id="opt-sort" class="input input-sm" title="Choose how scan results are sorted">
                   <option value="saved">Sort: Est. Savings</option>
+                  <option value="confidence">Sort: Confidence</option>
                   <option value="size">Sort: Size</option>
                   <option value="pct">Sort: Savings %</option>
                   <option value="age">Sort: Age</option>
                   <option value="name">Sort: Name</option>
                 </select>
-                <button class="btn-primary btn-sm" id="btn-opt-select-safe" disabled title="Select only 100% safe recommendations (excludes games, apps, and review items)">Select All Safe</button>
-                <button class="btn-secondary btn-sm" id="btn-opt-select-media" disabled>Select Media</button>
+                <button class="btn-primary btn-sm" id="btn-opt-select-safe" disabled title="Marks ONLY optimizable safe items with Confidence >= 80% for Optimize (never marks Delete)">Select Rec.</button>
+                <button class="btn-secondary btn-sm" id="btn-opt-select-media" disabled title="Marks media items for Optimize (never marks Delete)">Media</button>
+                <span class="opt-legend-inline" aria-label="Tick legend">
+                  <span class="opt-tick-swatch opt-tick-swatch-act" title="Optimize (non-destructive)">&#10003;</span><strong id="opt-legend-act-cnt">0</strong>
+                  <span class="opt-tick-swatch opt-tick-swatch-del" title="Delete (explicit choice)">&#128465;</span><strong id="opt-legend-del-cnt">0</strong>
+                </span>
+                <button class="btn-ghost btn-sm" id="btn-opt-clear-marks" disabled title="Clear all Optimize and Delete marks">Clear</button>
               </div>
             </div>
 
-            <div class="table-wrap">
-              <table class="data-table">
+            <div class="table-wrap opt-table-wrap">
+              <table class="data-table opt-data-table">
                 <thead>
                   <tr>
-                    <th style="width:32px"><input type="checkbox" id="opt-select-all" /></th>
-                    <th>Item</th>
-                    <th style="width:95px">Strategy</th>
-                    <th style="width:95px">Size</th>
-                    <th style="width:125px">Est. Savings</th>
-                    <th style="width:165px">Actions</th>
+                    <th style="width:36px" title="Toggle Optimize mark on all visible optimizable rows"><input type="checkbox" id="opt-select-all" aria-label="Select all visible optimizable items" /></th>
+                    <th class="sortable opt-sort-th" data-opt-sort="name">Item</th>
+                    <th style="width:90px">Strategy</th>
+                    <th class="sortable opt-sort-th" data-opt-sort="size" style="width:74px">Size</th>
+                    <th class="sortable opt-sort-th" data-opt-sort="saved" style="width:108px" title="Delete reclaims 100% of size; Optimize shows est. compression savings">Est. Savings</th>
+                    <th style="width:176px">Actions</th>
                   </tr>
                 </thead>
                 <tbody id="opt-tbody"></tbody>
@@ -441,38 +516,53 @@
             </div>
 
             <div class="opt-action-footer">
-              <div class="opt-media-opts">
-                <select id="opt-img-mode" class="input" title="Image Re-encode Mode">
-                  <option value="hybrid" selected>Img: Hybrid (JXL+WebP)</option>
-                  <option value="jxl">Img: JXL Lossless</option>
-                  <option value="webp">Img: WebP Lossless</option>
-                  <option value="native">Img: Native (.jpg/.png)</option>
-                  <option value="off">Img: Off</option>
-                </select>
-                <select id="opt-vid-mode" class="input" title="Video Re-encode Mode">
-                  <option value="visual_lossless" selected>Vid: AV1 / HEVC</option>
-                  <option value="off">Vid: Off</option>
-                </select>
-                <select id="opt-comp-level" class="input" title="Archive Compression Level">
-                  <option value="1">Archive: L1</option>
-                  <option value="5" selected>Archive: L5</option>
-                  <option value="9">Archive: L9</option>
-                </select>
+              <div class="opt-footer-primary">
+                <div class="opt-footer-left">
+                  <button class="btn-opt-act btn-sm" id="btn-opt-act-optimize" disabled title="Compress, re-encode, or repack ONLY items marked with Optimize tick (never deletes)">Act on Optimize (0 &middot; 0 B)</button>
+                  <span class="subtitle opt-sel-summary" id="opt-sel-summary">0 marked</span>
+                  <span class="subtitle opt-savings-hint" title="Delete reclaims 100% of file size; Optimize shows estimated compression savings">Delete = 100% size &middot; Optimize = est. savings</span>
+                </div>
+                <button class="btn-danger btn-sm" id="btn-opt-delete-selected" disabled title="Open confirmation to delete ONLY items explicitly marked with Delete tick (Recycle Bin default)">Delete Marked (0 &middot; 0 B)...</button>
               </div>
-              <div class="input-row" style="flex-wrap:wrap">
-                <button class="btn-primary btn-sm" id="btn-opt-run-recommended" disabled title="Execute selected recommendations with SHA-256 verification before Recycle Bin">Run Recommended Actions</button>
-                <button class="btn-secondary btn-sm" id="btn-opt-reencode" disabled title="Shrink images/videos in-place or to a folder while keeping them directly playable/viewable">Re-encode Media</button>
-                <button class="btn-secondary btn-sm" id="btn-opt-compress" disabled title="Pack each selected item into its own .prism archive, verify SHA-256, and optionally free the original">Compress</button>
-                <button class="btn-secondary btn-sm" id="btn-opt-compress-together" disabled title="Pack all selected items into one solid .prism bundle for maximum savings">Compress Together</button>
-                <button class="btn-secondary btn-sm" id="btn-opt-vault" disabled title="Move selected items into the Direct-Use Vault (compressed, 1-click open)">Vault</button>
+              <div class="opt-footer-secondary">
+                <div class="opt-media-opts">
+                  <select id="opt-img-mode" class="input" title="Image Re-encode Mode">
+                    <option value="hybrid" selected>Img: Hybrid (JXL+WebP)</option>
+                    <option value="jxl">Img: JXL Lossless</option>
+                    <option value="webp">Img: WebP Lossless</option>
+                    <option value="native">Img: Native (.jpg/.png)</option>
+                    <option value="off">Img: Off</option>
+                  </select>
+                  <select id="opt-vid-mode" class="input" title="Video Re-encode Mode">
+                    <option value="visual_lossless" selected>Vid: AV1 / HEVC</option>
+                    <option value="off">Vid: Off</option>
+                  </select>
+                  <select id="opt-comp-level" class="input" title="Archive Compression Level">
+                    <option value="1">Archive: L1</option>
+                    <option value="5" selected>Archive: L5</option>
+                    <option value="9">Archive: L9</option>
+                  </select>
+                </div>
+                <div class="input-row opt-secondary-actions">
+                  <button class="btn-secondary btn-sm hidden" id="btn-opt-run-recommended" disabled aria-hidden="true" title="Legacy alias for Act on Optimize">Run Recommended</button>
+                  <button class="btn-secondary btn-sm" id="btn-opt-reencode" disabled title="Shrink images/videos in-place or to a folder while keeping them directly playable/viewable">Re-encode Media</button>
+                  <button class="btn-secondary btn-sm" id="btn-opt-compress" disabled title="Pack each Optimize-marked item into its own .prism archive and verify SHA-256">Compress</button>
+                  <button class="btn-secondary btn-sm" id="btn-opt-compress-together" disabled title="Pack all Optimize-marked items into one solid .prism bundle for maximum savings">Compress Together</button>
+                  <button class="btn-secondary btn-sm" id="btn-opt-vault" disabled title="Move Optimize-marked items into the Direct-Use Vault (compressed, 1-click open)">Vault</button>
+                  <button class="btn-ghost btn-sm" id="btn-opt-exclude-selected" disabled title="Hide marked items from this scan session">Exclude</button>
+                </div>
               </div>
             </div>
           </div>
 
-          <aside class="card card-fill opt-preview-panel" id="opt-preview-panel">
+          <div id="opt-preview-backdrop" class="opt-preview-backdrop hidden" aria-hidden="true"></div>
+          <aside class="card card-fill opt-preview-panel hidden" id="opt-preview-panel">
             <div class="preview-head">
-              <h3>Preview</h3>
-              <button class="btn-secondary btn-sm hidden" id="btn-opt-preview-full">Fullscreen</button>
+              <h3>Inspector</h3>
+              <div class="input-row" style="gap:4px">
+                <button class="btn-secondary btn-sm hidden" id="btn-opt-preview-full">Full</button>
+                <button class="btn-ghost btn-sm" id="btn-opt-close-preview" title="Close preview panel">&times;</button>
+              </div>
             </div>
             <div id="opt-preview-body" class="preview-body">
               <p class="subtitle">Click any row or <strong>Preview</strong> button to inspect images, play videos, or browse folder thumbnails.</p>
@@ -539,6 +629,7 @@
                 <option value="dec">Decode Speed</option>
                 <option value="ram">Peak RAM</option>
               </select>
+              <span id="bench-direction-note" class="subtitle" style="margin-left:auto">Lower is better</span>
             </div>
             <div id="bench-chart" class="bench-chart"></div>
           </div>
@@ -645,7 +736,7 @@
 
               <label class="field-label">Custom Everything Path (Optional)</label>
               <div class="input-row">
-                <input type="text" id="set-everything-path" class="input" placeholder="Optional: custom Everything path (leave blank for automatic native IPC)" />
+                <input type="text" id="set-everything-path" class="input" placeholder="Auto (native IPC) or Everything path" />
                 <button class="btn-secondary" id="btn-set-browse-es">Browse</button>
               </div>
               <div class="subtitle status-note" id="everything-status">Checking Everything...</div>
@@ -681,7 +772,7 @@
             </div>
 
             <div class="toggles">
-              <label><input type="checkbox" id="set-meta" checked /> Embed metadata (--meta) by default</label>
+              <label><input type="checkbox" id="set-meta" checked /> Embed metadata by default</label>
               <label><input type="checkbox" id="set-verify" checked /> Verify SHA-256 after packing by default</label>
               <label><input type="checkbox" id="set-ptns" checked /> Enable Tensor / Float Bit-Plane codec (PTNS) by default</label>
             </div>
@@ -848,6 +939,7 @@
         <label><input type="checkbox" id="ext-create-sub" checked /> Create subfolder with archive name</label>
       </div>
       <p class="subtitle" id="ext-preview" style="margin-top:4px"></p>
+      <p class="subtitle hidden" id="ext-space-note" style="margin-top:2px"></p>
       <label class="field-label">Overwrite Policy</label>
       <select id="ext-overwrite" class="input">
         <option value="ask">Ask before overwriting</option>
@@ -1030,6 +1122,26 @@
     </div>
   </div>
 
+  <!-- Storage Optimizer Delete Confirmation Modal -->
+  <div id="modal-opt-delete" class="modal hidden">
+    <div class="modal-card" style="width:min(540px,92vw)">
+      <h3 id="opt-del-title">Delete Items?</h3>
+      <p class="subtitle" id="opt-del-summary"></p>
+      <div id="opt-del-warning" class="opt-del-warning hidden"></div>
+      <div id="opt-del-list" class="scan-notes opt-del-list"></div>
+      <div class="toggles" style="margin-top:4px">
+        <label><input type="checkbox" id="opt-del-permanent" /> Permanently delete (skip Recycle Bin &mdash; cannot be undone)</label>
+      </div>
+      <div id="opt-del-perm-note" class="opt-del-perm-note hidden">
+        Permanent deletion bypasses the Windows Recycle Bin and cannot be undone. Double-check every path above before continuing.
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="opt-del-cancel">Cancel</button>
+        <button class="btn-danger" id="opt-del-go">Move to Recycle Bin</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Global Media Preview Lightbox Modal -->
   <div id="modal-preview" class="modal hidden">
     <div class="modal-card modal-preview-card">
@@ -1068,7 +1180,9 @@
       <tr><td><kbd>F5</kbd></td><td>Refresh folder</td></tr>
       <tr><td><kbd>Alt</kbd>+<kbd>&larr;</kbd>/<kbd>&rarr;</kbd></td><td>History back / forward</td></tr>
       <tr><td><kbd>Backspace</kbd></td><td>Up one folder</td></tr>
-      <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select all rows</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select all optimizable rows</td></tr>
+      <tr><td><kbd>Space</kbd></td><td>Optimizer: cycle active row mark</td></tr>
+      <tr><td><kbd>O</kbd> / <kbd>D</kbd></td><td>Optimizer: toggle Optimize / Delete mark</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>..<kbd>7</kbd></td><td>Switch view</td></tr>
       <tr><td><kbd>Esc</kbd></td><td>Close dialogs / menus / clear selection</td></tr>
       <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>
