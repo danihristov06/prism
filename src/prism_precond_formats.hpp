@@ -1418,7 +1418,7 @@ inline SfpResult encode_gzip_preflate(const uint8_t* data, size_t len) {
 
     size_t deflate_len = len - pos - 8;
     std::vector<unsigned char> unpacked, recon_meta, re_comp;
-    if (!preflate_decode(unpacked, recon_meta, data + pos, deflate_len)) return res;
+    if (!preflate_decode(unpacked, recon_meta, data + pos, deflate_len, precond::choose_preflate_metablock_size(deflate_len))) return res;
     if (unpacked.empty()) return res;
     if (!preflate_reencode(re_comp, recon_meta, unpacked)) return res;
     if (re_comp.size() != deflate_len || std::memcmp(re_comp.data(), data + pos, deflate_len) != 0) return res;
@@ -1646,6 +1646,44 @@ inline void png_refilter_rows(const uint8_t* __restrict filters, const uint8_t* 
     }
 }
 
+inline bool zlib_raw_inflate_bounded(const uint8_t* src, size_t len, size_t max_out, std::vector<unsigned char>& out) {
+    out.clear();
+    if (!src || len == 0 || max_out == 0) return false;
+    z_stream zs;
+    std::memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, -15) != Z_OK) return false;
+    zs.next_in = const_cast<Bytef*>(src);
+    zs.avail_in = static_cast<uInt>(len);
+    uint8_t tmp[65536];
+    int ret = Z_OK;
+    do {
+        zs.next_out = tmp;
+        zs.avail_out = static_cast<uInt>(sizeof(tmp));
+        ret = inflate(&zs, Z_NO_FLUSH);
+        if (ret != Z_OK && ret != Z_STREAM_END) {
+            inflateEnd(&zs);
+            out.clear();
+            return false;
+        }
+        size_t got = sizeof(tmp) - zs.avail_out;
+        if (got > 0) {
+            if (out.size() + got > max_out) {
+                inflateEnd(&zs);
+                out.clear();
+                return false;
+            }
+            out.insert(out.end(), tmp, tmp + got);
+        }
+        if (zs.avail_in == 0 && ret == Z_OK && got == 0) {
+            inflateEnd(&zs);
+            out.clear();
+            return false;
+        }
+    } while (ret != Z_STREAM_END);
+    inflateEnd(&zs);
+    return !out.empty() && out.size() <= max_out;
+}
+
 inline SfpResult encode_png_preflate(const uint8_t* data, size_t len) {
     SfpResult res;
     if (!data || codecs::g_comp_level < 5) return res;
@@ -1716,13 +1754,33 @@ inline SfpResult encode_png_preflate(const uint8_t* data, size_t len) {
     uint8_t adler[4];
     std::memcpy(adler, zlib_bytes.data() + zlib_bytes.size() - 4, 4);
     const size_t deflate_len = zlib_bytes.size() - 6;
-    std::vector<unsigned char> unpacked, recon_meta;
-    if (!preflate_decode(unpacked, recon_meta, zlib_bytes.data() + 2, deflate_len)) return res;
-    if (unpacked.empty()) return res;
     const uint64_t max_ratio = (codecs::g_comp_level >= 9) ? 32ULL : 20ULL;
-    if (unpacked.size() > (32ULL << 20) || unpacked.size() > orig_idat_total * max_ratio) return res;
-    const uint64_t max_recon_pct = (codecs::g_comp_level >= 9) ? 68ULL : 90ULL;
-    if (recon_meta.size() >= (orig_idat_total * max_recon_pct) / 100ULL) return res;
+    const size_t max_unpacked = static_cast<size_t>(std::min<uint64_t>(32ULL << 20, orig_idat_total * max_ratio));
+
+    // Exact pre-inflate dimension/ratio gate (0.00%-loss: identical limits as post-preflate check)
+    if (interlace == 0) {
+        uint64_t bits_per_pixel = 0;
+        if (color_type == 0 || color_type == 3) bits_per_pixel = bit_depth;
+        else if (color_type == 2) bits_per_pixel = static_cast<uint64_t>(bit_depth) * 3ULL;
+        else if (color_type == 4) bits_per_pixel = static_cast<uint64_t>(bit_depth) * 2ULL;
+        else if (color_type == 6) bits_per_pixel = static_cast<uint64_t>(bit_depth) * 4ULL;
+        if (bits_per_pixel > 0) {
+            uint64_t row_bytes = (static_cast<uint64_t>(width) * bits_per_pixel + 7ULL) / 8ULL;
+            uint64_t expected_raw = static_cast<uint64_t>(height) * (1ULL + row_bytes);
+            if (expected_raw > (32ULL << 20) || expected_raw > orig_idat_total * max_ratio) {
+                return res;
+            }
+        }
+    }
+
+    // Mathematically 0.00%-loss lower-bound pre-screen before expensive preflate_decode:
+    // Fast bounded raw-deflate inflate + exact same unfilter & probe check.
+    // Since recon_meta.size() >= 0, if best_est_c >= orig_idat_total * win_mult it is
+    // guaranteed to fail the win gate even after preflate_decode runs.
+    std::vector<unsigned char> unpacked_probe;
+    if (!zlib_raw_inflate_bounded(zlib_bytes.data() + 2, deflate_len, max_unpacked, unpacked_probe)) {
+        return res;
+    }
 
     // Optional fast CPU row-unfiltering for 8-bit non-interlaced RGB/RGBA/Gray/GA
     uint8_t bpp = 0;
@@ -1737,16 +1795,16 @@ inline SfpResult encode_png_preflate(const uint8_t* data, size_t len) {
     bool can_unfilter = false;
     if (bpp > 0) {
         const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(bpp);
-        if (height > 0 && stride > 0 && unpacked.size() == static_cast<size_t>(height) * (1 + stride)) {
-            if (png_unfilter_rows(unpacked.data(), height, stride, bpp, filters, raw_pixels)) {
+        if (height > 0 && stride > 0 && unpacked_probe.size() == static_cast<size_t>(height) * (1 + stride)) {
+            if (png_unfilter_rows(unpacked_probe.data(), height, stride, bpp, filters, raw_pixels)) {
                 can_unfilter = true;
             }
         }
     }
 
-    const size_t orig_sample_c = fast_probe_comp_size(unpacked.data(), unpacked.size(), false, 0, 2);
-    const double orig_est_c = static_cast<double>(orig_sample_c) * static_cast<double>(unpacked.size())
-                            / static_cast<double>(std::min<size_t>(unpacked.size(), 196608ULL));
+    const size_t orig_sample_c = fast_probe_comp_size(unpacked_probe.data(), unpacked_probe.size(), false, 0, 2);
+    const double orig_est_c = static_cast<double>(orig_sample_c) * static_cast<double>(unpacked_probe.size())
+                            / static_cast<double>(std::min<size_t>(unpacked_probe.size(), 196608ULL));
     double best_est_c = orig_est_c;
 
     if (can_unfilter) {
@@ -1766,10 +1824,30 @@ inline SfpResult encode_png_preflate(const uint8_t* data, size_t len) {
         }
     }
 
-    // Fast win gate BEFORE expensive preflate_reencode self-check:
+    // Fast win gate BEFORE preflate_decode (exact lower bound: assumes recon_meta.size() == 0)
     // At L7-L8 use 0.98; at L9 use 1.12 to keep cross-file sprite-sheet wins while
     // rejecting noisy/low-gain PNGs that bloat decode time.
     const double win_mult = (codecs::g_comp_level >= 9) ? 1.12 : 0.98;
+    if (best_est_c >= static_cast<double>(orig_idat_total) * win_mult) {
+        return res;
+    }
+
+    const size_t probe_sz = unpacked_probe.size();
+    std::vector<unsigned char>().swap(unpacked_probe);
+
+    const uint64_t max_recon_pct = (codecs::g_comp_level >= 9) ? 68ULL : 90ULL;
+    const size_t lim_pct = static_cast<size_t>((orig_idat_total * max_recon_pct) / 100ULL);
+    const double rem_win = static_cast<double>(orig_idat_total) * win_mult - best_est_c;
+    const size_t lim_win = (rem_win > 1.0) ? static_cast<size_t>(rem_win) : 1u;
+    const size_t max_recon = std::min(lim_pct, lim_win);
+
+    std::vector<unsigned char> unpacked, recon_meta;
+    if (!preflate_decode(unpacked, recon_meta, zlib_bytes.data() + 2, deflate_len,
+                         precond::choose_preflate_metablock_size(deflate_len), max_recon)) return res;
+    if (unpacked.empty() || unpacked.size() != probe_sz) return res;
+    if (unpacked.size() > (32ULL << 20) || unpacked.size() > orig_idat_total * max_ratio) return res;
+    if (recon_meta.size() >= (orig_idat_total * max_recon_pct) / 100ULL) return res;
+
     if (static_cast<double>(recon_meta.size()) + best_est_c >= static_cast<double>(orig_idat_total) * win_mult) {
         return res;
     }

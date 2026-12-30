@@ -1811,6 +1811,12 @@ inline bool stride_decode(const uint8_t* in, size_t in_len, uint64_t orig_size,
     return true;
 }
 
+inline size_t choose_preflate_metablock_size(size_t deflate_len) {
+    // Streams >= 256 KiB split into 256 KiB metaBlocks (MBThreshold = 384 KiB)
+    // so preflate's globalTaskPool parallelizes encode and decode across cores (5x-8x on large PNGs).
+    return (deflate_len >= (256u << 10)) ? (1u << 18) : static_cast<size_t>(0x7FFFFFFFu);
+}
+
 // Zip precomp implementation with OpenMP parallelization & level 6 focus
 struct ZipPatch {
     uint64_t orig_comp_off;
@@ -1838,10 +1844,71 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
     };
 
     std::vector<Candidate> candidates;
-    size_t pos = 0;
     constexpr size_t MAX_TOTAL_INFLATED_NORM = 256ULL * 1024 * 1024;
     const size_t MAX_TOTAL_INFLATED = all_levels ? (768ULL * 1024 * 1024) : MAX_TOTAL_INFLATED_NORM;
+    const size_t MAX_ENTRY_USIZE = all_levels ? (64ULL * 1024 * 1024) : (16ULL * 1024 * 1024);
     size_t total_inflated_bytes = 0;
+
+    // Parse ZIP Central Directory (PK\x05\x06 -> PK\x01\x02) to recover deflate entries
+    // whose local file headers use streaming data descriptors (GP flag bit 3: csize=0).
+    std::unordered_map<size_t, size_t> cd_lfh_end;
+    if (len >= 22 && data[0] == 'P' && data[1] == 'K' && data[2] == 3 && data[3] == 4) {
+        size_t min_eocd = (len > 65557ULL) ? (len - 65557ULL) : 0;
+        size_t eocd_off = len;
+        for (size_t i = len - 22 + 1; i-- > min_eocd; ) {
+            if (data[i] == 'P' && data[i + 1] == 'K' && data[i + 2] == 5 && data[i + 3] == 6) {
+                uint16_t cmt_len = read_le16(data + i + 20);
+                if (i + 22 + cmt_len == len) {
+                    eocd_off = i;
+                    break;
+                }
+            }
+        }
+        if (eocd_off < len) {
+            uint16_t disk_no = read_le16(data + eocd_off + 4);
+            uint16_t cd_disk = read_le16(data + eocd_off + 6);
+            uint16_t cd_entries = read_le16(data + eocd_off + 10);
+            uint32_t cd_size = read_le32(data + eocd_off + 12);
+            uint32_t cd_off = read_le32(data + eocd_off + 16);
+            if (disk_no == 0 && cd_disk == 0 && cd_entries != 0xFFFFu &&
+                cd_size != 0xFFFFFFFFu && cd_off != 0xFFFFFFFFu &&
+                static_cast<uint64_t>(cd_off) + static_cast<uint64_t>(cd_size) <= eocd_off) {
+                size_t cp = cd_off;
+                size_t cd_end = static_cast<size_t>(cd_off) + static_cast<size_t>(cd_size);
+                for (uint16_t ei = 0; ei < cd_entries && cp + 46 <= cd_end; ++ei) {
+                    if (data[cp] != 'P' || data[cp + 1] != 'K' || data[cp + 2] != 1 || data[cp + 3] != 2) break;
+                    uint16_t gflags = read_le16(data + cp + 8);
+                    uint16_t method = read_le16(data + cp + 10);
+                    uint32_t crc = read_le32(data + cp + 16);
+                    uint32_t csize = read_le32(data + cp + 20);
+                    uint32_t usize = read_le32(data + cp + 24);
+                    uint16_t fnlen = read_le16(data + cp + 28);
+                    uint16_t exlen = read_le16(data + cp + 30);
+                    uint16_t cmtlen = read_le16(data + cp + 32);
+                    uint32_t lfh_off = read_le32(data + cp + 42);
+                    cp += 46ULL + fnlen + exlen + cmtlen;
+                    if (method == 8 && (gflags & 1u) == 0 && (gflags & 8u) != 0 &&
+                        csize >= 16 && usize > csize && usize <= MAX_ENTRY_USIZE &&
+                        csize != 0xFFFFFFFFu && usize != 0xFFFFFFFFu && lfh_off != 0xFFFFFFFFu &&
+                        static_cast<uint64_t>(lfh_off) + 30ULL <= len &&
+                        data[lfh_off] == 'P' && data[lfh_off + 1] == 'K' &&
+                        data[lfh_off + 2] == 3 && data[lfh_off + 3] == 4) {
+                        uint16_t lfn = read_le16(data + lfh_off + 26);
+                        uint16_t lex = read_le16(data + lfh_off + 28);
+                        size_t data_off = static_cast<size_t>(lfh_off) + 30ULL + lfn + lex;
+                        if (data_off + csize <= cd_off) {
+                            if (total_inflated_bytes + usize > MAX_TOTAL_INFLATED) break;
+                            total_inflated_bytes += usize;
+                            candidates.push_back(Candidate{data_off, csize, usize, crc, {}, false, {}});
+                            cd_lfh_end[static_cast<size_t>(lfh_off)] = data_off + csize;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    size_t pos = 0;
 #ifdef __AVX2__
     const __m256i vP = _mm256_set1_epi8('P');
     const __m256i vGz = _mm256_set1_epi8(0x1F);
@@ -1861,6 +1928,13 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
         if (pos + 18 > len) break;
 #endif
         if (pos + 30 <= len && data[pos] == 'P' && data[pos + 1] == 'K' && data[pos + 2] == 3 && data[pos + 3] == 4) {
+            if (!cd_lfh_end.empty()) {
+                auto it = cd_lfh_end.find(pos);
+                if (it != cd_lfh_end.end()) {
+                    pos = it->second;
+                    continue;
+                }
+            }
             uint16_t flags = read_le16(data + pos + 6);
             uint16_t method = read_le16(data + pos + 8);
             uint32_t crc = read_le32(data + pos + 14);
@@ -2158,7 +2232,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
             }
             if (!verified[i].valid && !cand.is_zlib && cand.idat_chunk_lens.empty() && cand.usize <= (all_levels ? (128ULL * 1024 * 1024) : (8ULL * 1024 * 1024))) {
                 std::vector<unsigned char> unpacked, recon_meta;
-                if (preflate_decode(unpacked, recon_meta, data + cand.data_off, cand.csize) &&
+                if (preflate_decode(unpacked, recon_meta, data + cand.data_off, cand.csize, choose_preflate_metablock_size(cand.csize)) &&
                     unpacked.size() == cand.usize &&
                     recon_meta.size() < cand.csize / 2 &&
                     crc32(0L, unpacked.data(), static_cast<uInt>(unpacked.size())) == cand.crc) {
@@ -2174,7 +2248,7 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                 }
             } else if (!verified[i].valid && cand.is_zlib && cand.idat_chunk_lens.empty() && cand.csize > 6 && cand.usize <= (all_levels ? (64ULL * 1024 * 1024) : (8ULL * 1024 * 1024))) {
                 std::vector<unsigned char> unpacked, recon_meta;
-                if (preflate_decode(unpacked, recon_meta, data + cand.data_off + 2, cand.csize - 6) &&
+                if (preflate_decode(unpacked, recon_meta, data + cand.data_off + 2, cand.csize - 6, choose_preflate_metablock_size(cand.csize - 6)) &&
                     unpacked.size() == cand.usize &&
                     recon_meta.size() + 2 < cand.csize / 2) {
                     uLong adl = adler32(1L, unpacked.data(), static_cast<uInt>(unpacked.size()));
@@ -3744,12 +3818,8 @@ inline bool b64_decode_canonical_span(const uint8_t* src, size_t n, ByteVec& out
     return di == out_len;
 }
 
-inline void b64_encode_canonical_span(const uint8_t* src, size_t n, ByteVec& out) {
+inline void b64_encode_canonical_to_ptr(const uint8_t* src, size_t n, uint8_t* dst) {
     static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const size_t enc_len = ((n + 2) / 3) * 4;
-    const size_t old_sz = out.size();
-    out.resize(old_sz + enc_len);
-    uint8_t* dst = out.data() + old_sz;
     size_t i = 0;
     auto pack4 = [&](uint32_t v, uint8_t* p) {
         uint32_t out4 = static_cast<uint32_t>(static_cast<uint8_t>(tbl[(v >> 18) & 63])) |
@@ -3788,6 +3858,13 @@ inline void b64_encode_canonical_span(const uint8_t* src, size_t n, ByteVec& out
         dst[2] = static_cast<uint8_t>(tbl[(v >> 6) & 63]);
         dst[3] = '=';
     }
+}
+
+inline void b64_encode_canonical_span(const uint8_t* src, size_t n, ByteVec& out) {
+    const size_t enc_len = ((n + 2) / 3) * 4;
+    const size_t old_sz = out.size();
+    out.resize(old_sz + enc_len);
+    b64_encode_canonical_to_ptr(src, n, out.data() + old_sz);
 }
 
 inline B64PrecondResult b64_precond_encode(const uint8_t* data, size_t len) {
@@ -3882,8 +3959,9 @@ inline bool b64_precond_decode(const uint8_t* tr, size_t tr_len,
     if (!patch_meta || pm_len < 4) return false;
     uint32_t np = read_le32(patch_meta);
     size_t pm_pos = 4;
-    out.clear();
-    out.reserve(static_cast<size_t>(orig_size));
+    out.resize(static_cast<size_t>(orig_size));
+    uint8_t* dst = out.data();
+    const uint8_t* const dst_end = dst + static_cast<size_t>(orig_size);
     size_t cur = 0;
     for (uint32_t i = 0; i < np; ++i) {
         uint64_t delta = 0, dlen = 0;
@@ -3891,13 +3969,26 @@ inline bool b64_precond_decode(const uint8_t* tr, size_t tr_len,
         if (!read_leb128(patch_meta, pm_len, pm_pos, dlen)) return false;
         size_t off = cur + static_cast<size_t>(delta);
         if (off > tr_len || dlen > tr_len - off) return false;
-        if (off > cur) out.insert(out.end(), tr + cur, tr + off);
-        b64_encode_canonical_span(tr + off, static_cast<size_t>(dlen), out);
+        if (off > cur) {
+            size_t gap = off - cur;
+            if (static_cast<size_t>(dst_end - dst) < gap) return false;
+            std::memcpy(dst, tr + cur, gap);
+            dst += gap;
+        }
+        size_t enc_len = ((static_cast<size_t>(dlen) + 2) / 3) * 4;
+        if (static_cast<size_t>(dst_end - dst) < enc_len) return false;
+        b64_encode_canonical_to_ptr(tr + off, static_cast<size_t>(dlen), dst);
+        dst += enc_len;
         cur = off + static_cast<size_t>(dlen);
     }
     if (pm_pos != pm_len) return false;
-    if (cur < tr_len) out.insert(out.end(), tr + cur, tr + tr_len);
-    return out.size() == orig_size;
+    if (cur < tr_len) {
+        size_t rem = tr_len - cur;
+        if (static_cast<size_t>(dst_end - dst) != rem) return false;
+        std::memcpy(dst, tr + cur, rem);
+        dst += rem;
+    }
+    return dst == dst_end;
 }
 
 // ============================================================================

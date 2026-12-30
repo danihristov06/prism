@@ -288,7 +288,7 @@ inline void ensure_can_overwrite_list(const std::vector<fs::path>& targets) {
 
 const char* PRISM_MAGIC = "PRISM";
 const uint32_t PRISM_VERSION = 2;
-const char* PRISM_VERSION_STR = "2.2.1";
+const char* PRISM_VERSION_STR = "2.3.0";
 constexpr size_t PRISM_HEADER_LEN = 36;
 
 struct ArchiveHeader {
@@ -1864,38 +1864,44 @@ inline ByteVec decode_sub_codec_payload(uint8_t sub_codec_id, const uint8_t* pda
         std::memcpy(&t_sz2, pdata + 17, 4);
         size_t pos = 21;
         if (pos + t_sz2 > plen) throw std::runtime_error("Invalid PTXT bucket truncated");
-        ByteVec cur = codecs::lzma_auto_decompress(pdata + pos, t_sz2);
+        const uint8_t* cur_ptr = pdata + pos;
         pos += t_sz2;
+        const uint8_t* b_ptr = nullptr; uint32_t bsz = 0;
+        const uint8_t* j_ptr = nullptr; uint32_t jsz = 0;
         if (pflags & 1) {
             if (pos + 4 > plen) throw std::runtime_error("Invalid PTXT b64 meta");
-            uint32_t bsz = 0; std::memcpy(&bsz, pdata + pos, 4); pos += 4;
+            std::memcpy(&bsz, pdata + pos, 4); pos += 4;
             if (pos + bsz > plen) throw std::runtime_error("Invalid PTXT b64 meta truncated");
-            ByteVec b64_meta = codecs::bsc_parallel_decompress(pdata + pos, bsz);
-            pos += bsz;
-            if (pflags & 2) {
-                if (pos + 4 > plen) throw std::runtime_error("Invalid PTXT jsn meta");
-                uint32_t jsz = 0; std::memcpy(&jsz, pdata + pos, 4); pos += 4;
-                if (pos + jsz > plen) throw std::runtime_error("Invalid PTXT jsn meta truncated");
-                ByteVec jsn_meta = codecs::bsc_parallel_decompress(pdata + pos, jsz);
-                ByteVec tmp;
-                if (!precond::jsn_stream_decode(cur.data(), cur.size(), jsn_meta.data(), jsn_meta.size(), j_orig, tmp)) {
-                    throw std::runtime_error("jsn_stream_decode failed");
-                }
-                cur = std::move(tmp);
+            b_ptr = pdata + pos; pos += bsz;
+        }
+        if (pflags & 2) {
+            if (pos + 4 > plen) throw std::runtime_error("Invalid PTXT jsn meta");
+            std::memcpy(&jsz, pdata + pos, 4); pos += 4;
+            if (pos + jsz > plen) throw std::runtime_error("Invalid PTXT jsn meta truncated");
+            j_ptr = pdata + pos; pos += jsz;
+        }
+        std::future<ByteVec> b_fut, j_fut;
+        const bool ovl_meta = (t_sz2 >= 262144 && (static_cast<uint64_t>(bsz) + jsz) >= 16384 && codecs::global_thread_limit() >= 2);
+        if (ovl_meta && b_ptr) {
+            b_fut = std::async(std::launch::async, [b_ptr, bsz]() { return codecs::bsc_parallel_decompress(b_ptr, bsz); });
+        }
+        if (ovl_meta && j_ptr) {
+            j_fut = std::async(std::launch::async, [j_ptr, jsz]() { return codecs::bsc_parallel_decompress(j_ptr, jsz); });
+        }
+        ByteVec cur = codecs::lzma_auto_decompress(cur_ptr, t_sz2);
+        if (pflags & 2) {
+            ByteVec jsn_meta = j_fut.valid() ? j_fut.get() : codecs::bsc_parallel_decompress(j_ptr, jsz);
+            ByteVec tmp;
+            if (!precond::jsn_stream_decode(cur.data(), cur.size(), jsn_meta.data(), jsn_meta.size(), j_orig, tmp)) {
+                throw std::runtime_error("jsn_stream_decode failed");
             }
+            cur = std::move(tmp);
+        }
+        if (pflags & 1) {
+            ByteVec b64_meta = b_fut.valid() ? b_fut.get() : codecs::bsc_parallel_decompress(b_ptr, bsz);
             ByteVec out;
             if (!precond::b64_precond_decode(cur.data(), cur.size(), b64_meta.data(), b64_meta.size(), b_orig, out)) {
                 throw std::runtime_error("b64_precond_decode failed");
-            }
-            return out;
-        } else if (pflags & 2) {
-            if (pos + 4 > plen) throw std::runtime_error("Invalid PTXT jsn meta");
-            uint32_t jsz = 0; std::memcpy(&jsz, pdata + pos, 4); pos += 4;
-            if (pos + jsz > plen) throw std::runtime_error("Invalid PTXT jsn meta truncated");
-            ByteVec jsn_meta = codecs::bsc_parallel_decompress(pdata + pos, jsz);
-            ByteVec out;
-            if (!precond::jsn_stream_decode(cur.data(), cur.size(), jsn_meta.data(), jsn_meta.size(), j_orig, out)) {
-                throw std::runtime_error("jsn_stream_decode failed");
             }
             return out;
         }
@@ -3649,7 +3655,6 @@ inline ByteVec compress_stream(const uint8_t* data, size_t len, uint32_t& flags)
         if (!g_fast_mode && (len >= 65536 || has_zip_magic)) {
             auto zip_res = precond::zip_precomp_encode(data, len, codecs::g_comp_level >= 9);
             if (zip_res.applied) {
-                flags |= (1 << 5);
                 codecs::reset_payload_progress(static_cast<uint64_t>(zip_res.transformed.size()));
                 ByteVec t_comp = is_predominantly_text(zip_res.transformed.data(), zip_res.transformed.size())
                     ? codecs::lrm_bsc_compress(zip_res.transformed.data(), zip_res.transformed.size(), 3, 15, 72, 0)
@@ -3665,7 +3670,10 @@ inline ByteVec compress_stream(const uint8_t* data, size_t len, uint32_t& flags)
                 container.insert(container.end(), pt, pt + 4);
                 container.insert(container.end(), t_comp.begin(), t_comp.end());
                 container.insert(container.end(), p_comp.begin(), p_comp.end());
-                return container;
+                if (container.size() < len) {
+                    flags |= (1 << 5);
+                    return container;
+                }
             }
         }
 
@@ -6767,7 +6775,13 @@ void cmd_verify(const fs::path& input_prism) {
                     });
                 }
                 char sz_buf[32];
-                for (const auto& e : entries) {
+                for (size_t ei = 0; ei < entries.size(); ++ei) {
+#if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
+                    if (ei + 4 < entries.size() && entries[ei + 4].fsize > 0 && entries[ei + 4].data) {
+                        _mm_prefetch(reinterpret_cast<const char*>(entries[ei + 4].data), _MM_HINT_T0);
+                    }
+#endif
+                    const auto& e = entries[ei];
                     content_bytes += e.fsize;
                     sha.update(reinterpret_cast<const uint8_t*>(e.p), e.len);
                     uint64_t v = e.fsize;

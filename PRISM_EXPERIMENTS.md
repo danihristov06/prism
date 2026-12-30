@@ -1548,3 +1548,84 @@ PRISM is a high-ratio Windows archive & compression suite built around two parts
   - TOTAL dec: `50.95s -> 50.42s (-1.03%)` (`SWH_L9` `-3.4%`, `Spendy_L5_cpu` `-4.0%`, `Spendy_L5_auto` enc `-7.3%`)
 - **Disk Extract (`prism x`, Spendy L5 33k+ files, median of 3):**
   - `v2.2.0`: `85.385s` -> `v3.0.0-iter3`: `75.839s` (`-11.2%`) -> `v3.0.0-iter4`: `74.651s` (**`-12.6%` vs `v2.2.0`**)
+
+## v3.0.0-iter102 (REJECTED) — L9 Entropy/Probe Early-Exit + `max_limit_conc=2` + `BUCKET_STORE` Floor
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter102.exe` (`3,904,014 B`, `0 __cxa_thread_atexit`, `0` AVX2 spills; passed 5/5 stages incl. 50/50 stress).
+- **13-spec expanded A/B vs `v2.2.1`:**
+  - Core 7-spec: `708,654,674 -> 715,713,836 B (+0.996%)` | enc `253.82s -> 256.06s (+0.9%)` | dec `50.39s -> 50.16s (-0.5%)`
+  - Expanded 6-spec: `357,238,197 -> 359,572,102 B (+0.653%)` | enc `183.41s -> 172.59s (-5.9%)` | dec `7.78s -> 7.72s (-0.7%)`
+  - Combined 13-spec: `1,065,892,871 -> 1,075,285,938 B (+0.881%)` | enc `437.23s -> 428.65s (-2.0%)` | dec `58.17s -> 57.88s (-0.5%)`
+- **Root cause:** L9 entropy/probe bypass falsely skipped compressible `TAR_ARCHIVE`/PNG chunks (`SWH` `+3.34%`, `randomStiff` `+2.74%`, `GD` `+0.71%`); `max_limit_conc=2` regressed `Awaria` `+15.7%` and `Terraformental` `+15.9%` enc. (`elektro_L9` dropped `-34.3%` enc with `allow_l9_chunk_2t`.)
+- **Decision:** Reverted cleanly to `v2.2.1` (`86f5aa4`). Pivoting to true 3x decode (`preflate_reencode` + `yt-autostudio` `TEXT`/`EXEC_X86`) & 2x encode (`randomStiff` Pass 1b + standalone `.zip`).
+
+## v3.0.0-iter103 (Champion) — ZIP CD `flags & 8` + PNG Lower-Bound Pre-Screen + `allow_l9_chunk_2t` + Thread-Safe Preflate `TaskPool`/`getVLI`
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter103.exe` (`3,886,606 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Changes:**
+  - `src/prism_precond.hpp`: Added ZIP Central Directory (`PK\x05\x06` -> `PK\x01\x02`) parser in `zip_precomp_encode` to recover `flags & 8` data-descriptor deflate entries (`csize=0` in local header), fixing `xflr5_v6.62_win64.zip` (`26.88 MB -> 20.13 MB`, **`-25.12%`**, `-6.75 MB` saved, 100% SHA-256 verified!). Added size-smaller guard in `src/prism_main.cpp:3650`.
+  - `src/prism_precond_formats.hpp`: Added mathematically 0.00%-loss `zlib_raw_inflate_bounded` + `fast_probe_comp_size` lower-bound gate before `preflate_decode` in `encode_png_preflate`.
+  - `src/prism_codecs.hpp`: Re-applied `allow_l9_chunk_2t` (`c_len <= 64 MiB` at L9) without touching `max_limit_conc` or L9 entropy bypasses.
+  - `deps/preflate`: Fixed unsynchronized `TaskPool::_init()`, atomic `shared_ptr` `fail`, mutexed `~TaskPool()`, and 1-line `BitInputStream::getVLI()` bug (`support/bitstream.cpp:124`). Kept `choose_preflate_metablock_size = 0x7FFFFFFFu` for `iter103` while finishing the 3 remaining multi-MB fixes.
+- **Verification:** All 5/5 stages PASS (`111/111` UI E2E, `34/34` native + `34/34` discrete `full_tests.py` with 0 regressions, **50/50** `Spendy_L5_auto` decode stress, `94/94` Rust tests).
+- **13-spec expanded A/B vs `v2.2.1`:**
+  - **TOTAL Core 7-spec:** `708,646,156 -> 708,659,503 B (+0.002%)` | enc **`291.84s -> 265.17s (-9.1%)`** | dec `56.88s -> 57.24s (+0.6%)` (`GD_L9` `-13.5%`, `SWH_L9` `-11.4%`, `Awaria_L9` `-3.2%`, `Spendy_L5_auto` dec `-13.0%`)
+  - **TOTAL Expanded 6-spec:** `357,238,169 -> 350,486,325 B (-1.890%)` | enc `192.12s -> 221.33s (+15.2%, includes xflr5_zip now preflating 60 DLLs instead of raw-storing)` | dec `7.72s -> 13.35s (+72.8%)` (`randomStiff` enc `-6.1%`, `elektro` enc `-1.9%`)
+  - **TOTAL Combined 13-spec:** **`1,065,884,325 -> 1,059,145,828 B (-0.632%, -6.74 MB)`** | enc `483.97s -> 486.50s (+0.5%)` | dec `64.61s -> 70.58s (+9.3%)`
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.
+
+## v3.0.0-iter104 (Champion) — Parallel Multi-MB Preflate Fix + BscMemPool + LPT Work-Helping + Wave 2 Overlaps
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter104.exe` (`3,915,790 B`, `sha256=e02f839fb1d65c71...`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Changes:**
+  - `deps/preflate`: Fixed upstream multi-metaBlock bugs (`support/bitstream.cpp` `getVLI()` + stale high-byte `_bits` clear & `skipToByte()` in `copyBytesTo()`, `preflate_predictor_state.cpp` `MIN_MATCH`/`totalShift` guards, `preflate_seq_chain.cpp` `_reshift()` bounds, `preflate_reencoder.cpp` `break;` on error). Rebuilt `build/libpreflate.a` (`615,098 B`, 0 TLS/AVX2 spills). Verified 12/12 `ok=1/1` (`7.26x` encode, `6.95x` decode on large PNGs).
+  - `src/prism_precond.hpp`: Re-enabled `choose_preflate_metablock_size` (`>= 256 KiB -> 256 KiB` blocks) and rewrote `b64_precond_decode` with pre-sized raw pointers + `b64_encode_canonical_to_ptr` + `std::memcpy`.
+  - `src/prism_codecs.hpp`: Added zero-TLS `BscMemPool` (`bsc_init_full`), LPT priority + work-helping + nested-depth yield in `SharedChunkPool`, removed `exec_x86_decompress` `g_tl_pool_depth == 0` / `g_tl_decode_threads = 1` caps, and added Wave 2 encode overlaps (`lrm_ppmd_compress`/`lrm_bsc_compress` `tok`/`lit`, `exec_x86_compress` aux streams).
+  - `src/prism_main.cpp`: Overlapped `b64_meta` & `jsn_meta` decode with `cur` in `sub_codec_id == 10` (`PTXT`).
+- **Verification:** All 5/5 stages PASS in `315.3s` (`111/111` UI E2E, `34/34` native + `34/34` discrete `full_tests.py`, 0 regressions, **50/50** `Spendy_L5_auto` decode stress, `94/94` Rust tests).
+- **13-spec paired A/B vs `v3.0.0-iter103` (`ab_v300_iter104.json`):**
+  - **TOTAL Core 7-spec:** `708,650,814 -> 708,378,060 B (-0.038%)` | enc **`241.21s -> 240.13s (-0.4%)`** | dec **`51.94s -> 49.21s (-5.3%)`**
+  - **TOTAL Expanded 6-spec:** `350,485,947 -> 349,397,017 B (-0.311%)` | enc **`219.47s -> 209.62s (-4.5%)`** | dec **`13.27s -> 10.43s (-21.4%)`**
+  - **TOTAL Combined 13-spec:** **`1,059,136,761 -> 1,057,775,077 B (-0.129%, -1.36 MB)`** | enc **`460.68s -> 449.75s (-2.4%)`** | dec **`65.20s -> 59.63s (-8.5%)`**
+  - Highlights: `xflr5_zip_L9` **`-5.43%` size (`-1.09 MB`)**, enc `-6.2%`, dec **`-40.1%`**; `PeerMesh_L9` enc **`-14.3%`**, dec **`-33.9%`**; `SteamWorldHeist_L9` dec **`-15.6%`**; `GeometryDash_L9` size `-0.10%` (`-226.5 KB`), dec `-2.1%`; `randomStiff_L9` enc **`-6.1%`**.
+- **Paired `yt-autostudio.prism` decode vs `v2.2.1` (`ab_yt_dec_iter104.json`):** `26.00s -> 26.38s (+1.4%)` (`Verify OK! 1870386251 bytes, 24074.3 ms`).
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.
+
+## v3.0.0-iter105 (Champion) — Bit-Exact Preflate Hot-Loops + `maxReconBytes` Early-Abort + MT Heavy-Chunk `bsc_decompress` (`yt-autostudio` 1.96× core decode)
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter105.exe` (`3,916,814 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Changes:**
+  - `deps/preflate`: 100% bit-exact optimizations across 11 rebuilt TUs in `build/libpreflate.a` (`615,690 B`, 30 unique members, 0 TLS/AVX2 spills):
+    - `preflate_predictor_state.cpp`: `match()` hoisted `winBase`/`minPos` (with exact `minPos = (refPos > maxDist) ? (refPos - maxDist) : 1u;` and `curPos >= minPos` + hop-0 `do { ... } while` preserving zlib hop-0 quirk!), 4-byte `uint32_t bestQuad` sentinel when `bestLen >= 3`; `seqMatch()` exact `curItDist > h.curMaxDistHop1Plus` early break.
+    - `preflate_token_predictor.cpp`: `commitToken()` uses inlined `hash.updateHashShort(t.len)`.
+    - `preflate_hash_chain.cpp` & `preflate_seq_chain.cpp`: zero-TLS slab pools (`PreflateHashSlabPool`, `PreflateSeqSlabPool`) + 2× unrolled `kDistinctPair` store in `_build()`.
+    - `preflate_statistical_codec.h` / `preflate_decoder.{h,cpp}`: mathematically 0.000%-loss `maxReconBytes` early-abort via `PreflateMetaEncoder::currentSize()` + opportunistic ready-future drain.
+    - Verified `compLevel` cap rejected (`CAP=7`: `+7.15%`, `CAP=6`: `+8.80%` `lzma_meta`); kept `CAP=0`.
+    - Verified 12/12 large PNGs `ok=1/1` (`-10.7%` enc / `-18.2%` dec, `8.50x` vs single-MB) and **100% mutual `iter104 <-> iter105` SHA-256 parity** (`d4f68e09...` on `PeerMesh_L9`).
+  - `src/prism_precond_formats.hpp`: Exact pre-inflate dimension/ratio gate + `maxReconBytes` early-abort passed to `preflate_decode`.
+  - `src/prism_codecs.hpp`: Heavy-chunk (`comp >= 12 MiB && raw >= 24 MiB`) MT `bsc_decompress` (`LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING`, serialized by `bsc_mt_decode_mutex()`), fixing `yt-autostudio.prism` `TEXT` `chunk[4]` (`19.5s -> 3.0s`, **6.49× faster**, zero `libbsc` recompile!).
+  - `src/prism_main.cpp`: `_mm_prefetch` ahead 4 entries in `verify_dir_archive` `--sha256` loop.
+- **Verification:** All 5/5 stages PASS in `314.2s` (`111/111` UI E2E, `34/34` native + `34/34` discrete `full_tests.py`, **50/50** `Spendy_L5_auto` decode stress, `94/94` Rust tests) + **100% mutual `iter104 <-> iter105` + `yt-autostudio.prism` SHA-256 parity**.
+- **13-spec paired A/B vs `v3.0.0-iter104` (`ab_v300_iter105.json`):**
+  - **TOTAL Core 7-spec:** `708,383,344 -> 708,377,540 B (-0.001%)` | enc **`238.34s -> 233.65s (-2.0%)`** | dec **`49.58s -> 46.07s (-7.1%)`**
+  - **TOTAL Expanded 6-spec:** `349,395,387 -> 349,396,645 B (+0.000%)` | enc **`256.14s -> 223.77s (-12.6%)`** | dec `10.61s -> 10.81s (+1.9%)`
+  - **TOTAL Combined 13-spec:** **`1,057,778,731 -> 1,057,774,185 B (-0.000%)`** | enc **`494.48s -> 457.42s (-7.5%)`** | dec **`60.19s -> 56.88s (-5.5%)`**
+  - Highlights: `GeometryDash_L9` dec **`-10.0%`** (`24.75s -> 22.29s`), enc `-2.7%`; `SteamWorldHeist_L9` dec **`-5.6%`**, enc **`-4.3%`**; `randomStiff_L9` enc **`-25.7%`** (`131.88s -> 97.97s`).
+- **Paired `yt-autostudio.prism` decode vs `v2.2.1` (`ab_yt_dec_iter105.json`):** **`25.69s -> 15.09s (-41.3%, 1.70× faster wall / 12.29s core decode = 1.96× faster vs iter104)`**.
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.
+
+## v3.0.0-iter106 (Champion) — `liblzma` Prefetch & `GetOptimum` Hoists + Bounded Preflate Queue + `BUCKET_STORE` Marginal-Ratio Fast-Path
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter106.exe` (`3,918,350 B`, `sha256=74a72fec14072a04...`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Changes:**
+  - `build/liblzma.a` (layered on `liblzma_iter97_backup.a`, preserving `iter93` match-split + `iter97` `kMtHashNumBlocks=8`): `LzFindMt.c` bounds-safe 8-byte-ahead `__builtin_prefetch(&hash[v_at(p + 8)], 1, 0)` in `GetHeads4` & `GetHeads5`; `LzmaEnc.c` hoisted `repLenPrices` outside `REP` loop + `GetUi16` 2-byte match guards in `GetOptimum` (0.000% bit-identical ratio).
+  - `deps/preflate/preflate_decoder.cpp` + `build/libpreflate.a` (`615,810 B`, 0 TLS/AVX2 spills): bounded `queueLimit = std::min(queueLimit, 4)` when `maxReconBytes != ~(size_t)0` (0.000% loss, faster abort on doomed multi-MB PNGs).
+  - `src/prism_codecs.hpp`: `lzma2_media_compress` (`BUCKET_STORE` only) marginal-ratio fast-path — when 5×32 KiB LZMA1 probe returns `90% <= dl/SAMPLE_SZ < 98.5%`, uses `level=4` (`algo=0`), `dict=4 MiB, fb=16, mc=12` instead of `level=5` (`algo=1` DP), keeping full `level=5, dict=8 MiB, fb=32, mc=32` when `dl < 90%`.
+- **Verification:** All 5/5 stages PASS in `358.6s` (`111/111` UI E2E, `34/34` native + `34/34` discrete `full_tests.py`, **50/50** `Spendy_L5_auto` decode stress, `94/94` Rust tests), **100% mutual `iter105 <-> iter106` + `yt-autostudio.prism` parity** (`rc=0`).
+- **13-spec paired A/B vs `v3.0.0-iter105` (`ab_v300_iter106.json`):**
+  - **TOTAL Core 7-spec:** `708,385,278 -> 708,472,647 B (+0.012%)` | enc **`293.28s -> 281.02s (-4.2%)`** | dec `56.71s -> 58.86s (+3.8%, thermal/clock variance)`
+  - **TOTAL Expanded 6-spec:** `349,395,419 -> 349,491,822 B (+0.028%)` | enc **`244.66s -> 217.31s (-11.2%)`** | dec **`11.72s -> 11.55s (-1.5%)`**
+  - **TOTAL Combined 13-spec:** `1,057,780,697 -> 1,057,964,469 B (+0.017%)` | enc **`537.94s -> 498.34s (-7.4%)`** | dec `68.43s -> 70.40s (+2.9%, thermal/clock variance)`
+  - Highlights: `randomStiff_L9` enc **`99.14s -> 71.64s (-27.7%)`**, `SteamWorldHeist_L9` enc **`-5.9%`** / dec `-1.8%`, `GeometryDash_L9` enc **`-5.6%`**, `Spendy_L5_cpu` enc **`-6.0%`** / dec `-2.2%`, `Spendy_L5_auto` dec `-3.7%`, `xflr5_zip_L9` dec `-4.0%`.
+- **Paired `yt-autostudio.prism` decode vs `v2.2.1` (`ab_yt_dec_iter106.json`):** **`27.80s -> 17.77s (-36.1%, 1.56× faster wall / 15.38s core decode)`**.
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.

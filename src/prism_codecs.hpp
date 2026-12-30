@@ -73,10 +73,115 @@ struct ChunkBuf {
     size_t size = 0;
 };
 
+struct BscMemPool {
+    struct Entry {
+        size_t cap;
+        uint8_t* base;
+    };
+    static constexpr size_t kHdrSize = 64;
+    static constexpr size_t kMinCache = 65536;
+    static constexpr size_t kMaxEntries = 24;
+    static constexpr size_t kMaxBytes = 512ULL << 20;
+
+    std::mutex mtx;
+    std::vector<Entry> free_list;
+    size_t cached_bytes = 0;
+
+    static BscMemPool& instance() {
+        static BscMemPool pool;
+        return pool;
+    }
+
+    static void* raw_alloc(size_t total) {
+#ifdef _WIN32
+        return _aligned_malloc(total, 64);
+#else
+        void* p = nullptr;
+        return (posix_memalign(&p, 64, total) == 0) ? p : nullptr;
+#endif
+    }
+
+    static void raw_free(void* base) {
+#ifdef _WIN32
+        _aligned_free(base);
+#else
+        std::free(base);
+#endif
+    }
+
+    void* alloc(size_t n, bool zero) {
+        if (n == 0) n = 1;
+        if (n >= kMinCache) {
+            uint8_t* reused = nullptr;
+            size_t cap = 0;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                size_t best_idx = free_list.size();
+                size_t best_cap = SIZE_MAX;
+                const size_t max_ok = n + (n >> 2);
+                for (size_t i = 0; i < free_list.size(); ++i) {
+                    size_t c = free_list[i].cap;
+                    if (c >= n && c <= max_ok && c < best_cap) {
+                        best_cap = c;
+                        best_idx = i;
+                    }
+                }
+                if (best_idx < free_list.size()) {
+                    reused = free_list[best_idx].base;
+                    cap = best_cap;
+                    free_list[best_idx] = free_list.back();
+                    free_list.pop_back();
+                    cached_bytes -= cap;
+                }
+            }
+            if (reused) {
+                std::memcpy(reused, &cap, sizeof(cap));
+                void* p = reused + kHdrSize;
+                if (zero) std::memset(p, 0, n);
+                return p;
+            }
+        }
+        if (n > SIZE_MAX - kHdrSize) return nullptr;
+        uint8_t* base = static_cast<uint8_t*>(raw_alloc(n + kHdrSize));
+        if (!base) return nullptr;
+        std::memcpy(base, &n, sizeof(n));
+        void* p = base + kHdrSize;
+        if (zero) std::memset(p, 0, n);
+        return p;
+    }
+
+    void dealloc(void* p) {
+        if (!p) return;
+        uint8_t* base = static_cast<uint8_t*>(p) - kHdrSize;
+        size_t cap = 0;
+        std::memcpy(&cap, base, sizeof(cap));
+        if (cap >= kMinCache && cap <= (256ULL << 20)) {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (free_list.size() < kMaxEntries && cached_bytes + cap <= kMaxBytes) {
+                free_list.push_back(Entry{cap, base});
+                cached_bytes += cap;
+                return;
+            }
+        }
+        raw_free(base);
+    }
+
+    ~BscMemPool() {
+        for (const auto& e : free_list) raw_free(e.base);
+        free_list.clear();
+        cached_bytes = 0;
+    }
+};
+
+inline void* bsc_pool_malloc(size_t n) { return BscMemPool::instance().alloc(n, false); }
+inline void* bsc_pool_zero_malloc(size_t n) { return BscMemPool::instance().alloc(n, true); }
+inline void bsc_pool_free(void* p) { BscMemPool::instance().dealloc(p); }
+
 inline void bsc_init_once() {
     static std::once_flag flag;
     std::call_once(flag, []() {
-        bsc_init(LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING);
+        bsc_init_full(LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING,
+                      &bsc_pool_malloc, &bsc_pool_zero_malloc, &bsc_pool_free);
     });
 }
 
@@ -224,16 +329,17 @@ public:
 
     template <typename Fn>
     void parallel_for(int n, int max_workers, int slots_per_worker, Fn&& fn) {
-        parallel_for(n, max_workers, slots_per_worker, 0ULL, std::forward<Fn>(fn));
+        parallel_for(n, max_workers, slots_per_worker, 0ULL, std::forward<Fn>(fn), 0ULL);
     }
 
     template <typename Fn>
-    void parallel_for(int n, int max_workers, int slots_per_worker, uint64_t est_ram_per_worker, Fn&& fn) {
+    void parallel_for(int n, int max_workers, int slots_per_worker, uint64_t est_ram_per_worker, Fn&& fn, uint64_t priority = 0ULL) {
         if (n <= 0) return;
         const int limit = global_thread_limit();
         const int slots = std::max(1, std::min(slots_per_worker, limit));
         const int max_w = std::max(1, std::min(n, max_workers));
         const bool sup = (t_prog_suppress_depth > 0);
+        const bool is_nested = (g_tl_pool_depth > 0);
 
         struct DepthGuard {
             bool sup_prog;
@@ -247,7 +353,7 @@ public:
             }
         };
 
-        if (n == 1 || max_w <= 1 || limit <= 1 || g_tl_pool_depth > 0) {
+        if (n == 1 || max_w <= 1 || limit <= 1) {
             const bool bypass_wait = (n == 1 && est_ram_per_worker <= (8ULL << 20));
             {
                 std::unique_lock<std::mutex> lk(mtx_);
@@ -286,16 +392,16 @@ public:
         job.slots_per_worker = slots;
         job.est_ram_per_worker = est_ram_per_worker;
         job.suppress_prog = sup;
+        job.priority = priority;
         job.fn = [&](int idx) { fn(idx); };
 
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            ensure_workers_locked(limit);
-            jobs_.push_back(&job);
-            cv_.notify_all();
-        }
-
         std::unique_lock<std::mutex> lk(mtx_);
+        ensure_workers_locked(limit);
+        jobs_.push_back(&job);
+        // If nested inside an active worker holding 1 slot, temporarily yield it to prevent deadlock.
+        if (is_nested && running_slots_ > 0) --running_slots_;
+        cv_.notify_all();
+
         auto caller_can_take = [&]() {
             if (job.next_idx >= job.n) return true;
             if (job.active_workers >= job.max_workers) return false;
@@ -306,6 +412,7 @@ public:
         };
         while (job.next_idx < job.n) {
             if (!caller_can_take()) {
+                if (try_run_other_job_locked(lk, &job, limit)) continue;
                 cv_.wait(lk, caller_can_take);
                 if (job.next_idx >= job.n) break;
             }
@@ -333,7 +440,13 @@ public:
             cv_.notify_all();
         }
 
-        job.done_cv.wait(lk, [&]() { return job.completed == job.n; });
+        // Deadlock-free work-helping while waiting for remaining chunks of our job
+        while (job.completed < job.n) {
+            if (!try_run_other_job_locked(lk, &job, limit)) {
+                job.done_cv.wait(lk, [&]() { return job.completed == job.n || has_runnable_other_locked(&job, limit); });
+            }
+        }
+        if (is_nested) ++running_slots_;
         jobs_.erase(std::remove(jobs_.begin(), jobs_.end(), &job), jobs_.end());
         std::exception_ptr err = job.err;
         lk.unlock();
@@ -374,6 +487,7 @@ private:
         int max_workers = 1;
         int slots_per_worker = 1;
         uint64_t est_ram_per_worker = 0;
+        uint64_t priority = 0;
         bool suppress_prog = false;
         int next_idx = 0;
         int active_workers = 0;
@@ -391,35 +505,82 @@ private:
         }
     }
 
-    void worker_loop() {
-        std::unique_lock<std::mutex> lk(mtx_);
-        for (;;) {
-            int limit = global_thread_limit();
-            uint64_t budget = 0;
-            bool budget_ready = false;
-            Job* chosen = nullptr;
-            int jslots = 1;
-            for (Job* j : jobs_) {
-                int s = std::min(j->slots_per_worker, limit);
-                if (j->next_idx < j->n &&
-                    j->active_workers < j->max_workers &&
-                    running_slots_ + s <= limit) {
-                    if (active_codec_ram_ == 0 || j->est_ram_per_worker == 0) {
-                        chosen = j;
-                        jslots = s;
-                        break;
-                    }
+    Job* pick_best_job_locked(int limit, Job* exclude, int& out_slots) {
+        uint64_t budget = 0;
+        bool budget_ready = false;
+        Job* chosen = nullptr;
+        int jslots = 1;
+        for (Job* j : jobs_) {
+            if (j == exclude) continue;
+            int s = std::min(j->slots_per_worker, limit);
+            if (j->next_idx < j->n &&
+                j->active_workers < j->max_workers &&
+                running_slots_ + s <= limit) {
+                bool ram_ok = (active_codec_ram_ == 0 || j->est_ram_per_worker == 0);
+                if (!ram_ok) {
                     if (!budget_ready) {
                         budget = compute_ram_budget();
                         budget_ready = true;
                     }
-                    if (active_codec_ram_ + j->est_ram_per_worker <= budget) {
-                        chosen = j;
-                        jslots = s;
-                        break;
-                    }
+                    ram_ok = (active_codec_ram_ + j->est_ram_per_worker <= budget);
+                }
+                if (ram_ok && (!chosen || j->priority > chosen->priority)) {
+                    chosen = j;
+                    jslots = s;
                 }
             }
+        }
+        out_slots = jslots;
+        return chosen;
+    }
+
+    bool has_runnable_other_locked(Job* exclude, int limit) {
+        int dummy = 1;
+        return pick_best_job_locked(limit, exclude, dummy) != nullptr;
+    }
+
+    bool try_run_other_job_locked(std::unique_lock<std::mutex>& lk, Job* exclude, int limit) {
+        int jslots = 1;
+        Job* chosen = pick_best_job_locked(limit, exclude, jslots);
+        if (!chosen) return false;
+        int idx = chosen->next_idx++;
+        ++chosen->active_workers;
+        running_slots_ += jslots;
+        uint64_t est_ram = chosen->est_ram_per_worker;
+        bool sup = chosen->suppress_prog;
+        active_codec_ram_ += est_ram;
+        lk.unlock();
+
+        std::exception_ptr local_err;
+        try {
+            ++g_tl_pool_depth;
+            if (sup) ++t_prog_suppress_depth;
+            chosen->fn(idx);
+            if (sup) --t_prog_suppress_depth;
+            --g_tl_pool_depth;
+        } catch (...) {
+            if (sup) --t_prog_suppress_depth;
+            --g_tl_pool_depth;
+            local_err = std::current_exception();
+        }
+
+        lk.lock();
+        if (local_err && !chosen->err) chosen->err = local_err;
+        --chosen->active_workers;
+        running_slots_ -= jslots;
+        active_codec_ram_ = (active_codec_ram_ >= est_ram) ? (active_codec_ram_ - est_ram) : 0;
+        ++chosen->completed;
+        if (chosen->completed == chosen->n) chosen->done_cv.notify_one();
+        cv_.notify_all();
+        return true;
+    }
+
+    void worker_loop() {
+        std::unique_lock<std::mutex> lk(mtx_);
+        for (;;) {
+            int limit = global_thread_limit();
+            int jslots = 1;
+            Job* chosen = pick_best_job_locked(limit, nullptr, jslots);
             if (!chosen) {
                 if (stop_) break;
                 cv_.wait(lk);
@@ -666,6 +827,11 @@ inline ByteVec bsc_parallel_compress(const uint8_t* src, size_t len, int coder =
     return container;
 }
 
+inline std::mutex& bsc_mt_decode_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 inline ByteVec bsc_parallel_decompress(const uint8_t* src, size_t len) {
     bsc_init_once();
     if (len < 16) throw std::runtime_error("Invalid BSC container: too short");
@@ -697,10 +863,17 @@ inline ByteVec bsc_parallel_decompress(const uint8_t* src, size_t len) {
             return out;
         }
         int d_threads = decode_thread_limit();
-        int features = (orig_size < 262144 || omp_in_parallel() || g_tl_pool_depth > 0 || d_threads <= 1)
-            ? LIBBSC_FEATURE_FASTMODE
-            : (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING);
-        int res = bsc_decompress(payload_ptr, (int)c_len, out.data(), (int)r_len, features);
+        const bool force_heavy_mt = (c_len >= (12ULL << 20) && r_len >= (24ULL << 20) && !omp_in_parallel() && global_thread_limit() > 1);
+        int features = (force_heavy_mt || (orig_size >= 262144 && !omp_in_parallel() && g_tl_pool_depth == 0 && d_threads > 1))
+            ? (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING)
+            : LIBBSC_FEATURE_FASTMODE;
+        int res = 0;
+        if (force_heavy_mt) {
+            std::lock_guard<std::mutex> lk(bsc_mt_decode_mutex());
+            res = bsc_decompress(payload_ptr, (int)c_len, out.data(), (int)r_len, features);
+        } else {
+            res = bsc_decompress(payload_ptr, (int)c_len, out.data(), (int)r_len, features);
+        }
         if (res != LIBBSC_NO_ERROR) throw std::runtime_error("BSC single-chunk decompression failed");
         return out;
     }
@@ -734,33 +907,57 @@ inline ByteVec bsc_parallel_decompress(const uint8_t* src, size_t len) {
 
     ByteVec out(orig_size);
     int d_threads = decode_thread_limit();
-    int features = (num_chunks > 1 || orig_size < 262144 || omp_in_parallel() || g_tl_pool_depth > 0 || d_threads <= 1) ? LIBBSC_FEATURE_FASTMODE : (LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING);
-
-    std::vector<int> order(num_chunks);
-    for (int i = 0; i < (int)num_chunks; ++i) order[i] = i;
-    if (num_chunks > 1) {
-        std::sort(order.begin(), order.end(), [&](int a, int b) { return comp_lens[a] > comp_lens[b]; });
+    const bool can_heavy_mt = (!omp_in_parallel() && global_thread_limit() > 1);
+    std::vector<int> normal_chunks, heavy_chunks;
+    normal_chunks.reserve(num_chunks);
+    for (int i = 0; i < (int)num_chunks; ++i) {
+        if (can_heavy_mt && comp_lens[i] < raw_lens[i] &&
+            comp_lens[i] >= (12ULL << 20) && raw_lens[i] >= (24ULL << 20)) {
+            heavy_chunks.push_back(i);
+        } else {
+            normal_chunks.push_back(i);
+        }
+    }
+    if (normal_chunks.size() > 1) {
+        std::sort(normal_chunks.begin(), normal_chunks.end(), [&](int a, int b) { return comp_lens[a] > comp_lens[b]; });
+    }
+    if (heavy_chunks.size() > 1) {
+        std::sort(heavy_chunks.begin(), heavy_chunks.end(), [&](int a, int b) { return comp_lens[a] > comp_lens[b]; });
     }
 
     std::atomic<bool> failed{false};
-    SharedChunkPool::instance().parallel_for(static_cast<int>(num_chunks), d_threads, 1, 0ULL, [&](int oi) {
-        int i = order[oi];
-        if (failed.load(std::memory_order_relaxed)) return;
-        size_t out_off = raw_offsets[i];
+    if (!normal_chunks.empty()) {
+        SharedChunkPool::instance().parallel_for(static_cast<int>(normal_chunks.size()), d_threads, 1, 0ULL, [&](int oi) {
+            int i = normal_chunks[oi];
+            if (failed.load(std::memory_order_relaxed)) return;
+            size_t out_off = raw_offsets[i];
 
+            const uint8_t* c_src = payload_ptr + payload_offsets[i];
+            size_t c_len = comp_lens[i];
+            size_t r_len = raw_lens[i];
+
+            if (c_len == r_len) {
+                std::memcpy(out.data() + out_off, c_src, r_len);
+            } else {
+                int res = bsc_decompress(c_src, (int)c_len, out.data() + out_off, (int)r_len, LIBBSC_FEATURE_FASTMODE);
+                if (res != LIBBSC_NO_ERROR) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+        }, static_cast<uint64_t>(orig_size));
+    }
+    for (int i : heavy_chunks) {
+        if (failed.load(std::memory_order_relaxed)) break;
+        size_t out_off = raw_offsets[i];
         const uint8_t* c_src = payload_ptr + payload_offsets[i];
         size_t c_len = comp_lens[i];
         size_t r_len = raw_lens[i];
-
-        if (c_len == r_len) {
-            std::memcpy(out.data() + out_off, c_src, r_len);
-        } else {
-            int res = bsc_decompress(c_src, (int)c_len, out.data() + out_off, (int)r_len, features);
-            if (res != LIBBSC_NO_ERROR) {
-                failed.store(true, std::memory_order_relaxed);
-            }
+        std::lock_guard<std::mutex> lk(bsc_mt_decode_mutex());
+        int res = bsc_decompress(c_src, (int)c_len, out.data() + out_off, (int)r_len, LIBBSC_FEATURE_FASTMODE | LIBBSC_FEATURE_MULTITHREADING);
+        if (res != LIBBSC_NO_ERROR) {
+            failed.store(true, std::memory_order_relaxed);
         }
-    });
+    }
 
     if (failed.load(std::memory_order_relaxed)) throw std::runtime_error("BSC parallel decompression failed");
     return out;
@@ -1322,7 +1519,10 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                     if (held) SharedChunkPool::instance().release_extra_slot();
                 }
             } extra_slot_guard;
-            const bool allow_chunk_2t = !(g_comp_level >= 9 && c_len > (16ULL << 20)) && (dict_mb <= 32 || c_len <= (16ULL << 20));
+            const bool allow_l9_chunk_2t = (g_comp_level >= 9 && c_len <= (64ULL << 20));
+            const bool allow_chunk_2t = (!g_fast_mode && g_comp_level >= 9)
+                ? allow_l9_chunk_2t
+                : (dict_mb <= 32 || c_len <= (16ULL << 20));
             if (!g_fast_mode && g_comp_level >= 5 && c_len >= (1ULL << 20) && chunk_threads == 1 && allow_chunk_2t) {
                 if (SharedChunkPool::instance().try_acquire_extra_slot()) {
                     extra_slot_guard.held = true;
@@ -1551,6 +1751,7 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
         Lzma2MediaProgCb lz_prog{{&Lzma2MediaProgCb::OnProgress}, 0, 0, 0, mprog_step, prog_scale};
 
         bool incomp_media = (pre_incomp[i] != 0);
+        bool marginal_media = false;
         if (!incomp_media && c_len >= 2ULL * 1024 * 1024) {
             constexpr size_t SL = 32768;
             constexpr size_t SAMPLE_SZ = SL * 5;
@@ -1577,6 +1778,8 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
             if (LzmaEncode(probe_out, &dl, sample_buf, SAMPLE_SZ, &mp, pe, &ps, 0, NULL, &g_Alloc, &g_Alloc) == SZ_OK) {
                 if (static_cast<size_t>(dl) >= SAMPLE_SZ * 985ULL / 1000ULL) {
                     incomp_media = true;
+                } else if (static_cast<size_t>(dl) >= SAMPLE_SZ * 900ULL / 1000ULL) {
+                    marginal_media = true;
                 }
             }
         }
@@ -1609,15 +1812,16 @@ inline ByteVec lzma2_media_compress(const uint8_t* src, size_t len, bool ultra, 
         if (enc) {
             CLzma2EncProps props;
             Lzma2EncProps_Init(&props);
-            props.lzmaProps.level = ultra ? 5 : 1;
+            const bool use_fast_media = (!ultra || marginal_media);
+            props.lzmaProps.level = use_fast_media ? (ultra ? 4 : 1) : 5;
             props.lzmaProps.lc = 3;
             props.lzmaProps.lp = 0;
             props.lzmaProps.pb = 2;
-            props.lzmaProps.dictSize = std::min<uint32_t>(ultra ? (8U * 1024U * 1024U) : (4U * 1024U * 1024U), std::max<uint32_t>(4096U, static_cast<uint32_t>(c_len)));
-            props.lzmaProps.fb = ultra ? 32 : 16;
+            props.lzmaProps.dictSize = std::min<uint32_t>(use_fast_media ? (4U * 1024U * 1024U) : (8U * 1024U * 1024U), std::max<uint32_t>(4096U, static_cast<uint32_t>(c_len)));
+            props.lzmaProps.fb = use_fast_media ? 16 : 32;
             props.lzmaProps.btMode = 0;
             props.lzmaProps.numHashBytes = 4;
-            props.lzmaProps.mc = ultra ? 32 : 8;
+            props.lzmaProps.mc = use_fast_media ? (ultra ? 12 : 8) : 32;
             props.lzmaProps.writeEndMark = 0;
             props.lzmaProps.numThreads = 1;
             props.blockSize = LZMA2_ENC_PROPS_BLOCK_SIZE_SOLID;
@@ -1897,7 +2101,7 @@ inline ByteVec lzma2_parallel_decompress(const uint8_t* src, size_t len) {
                 failed = true;
             }
         }
-    });
+    }, static_cast<uint64_t>(orig_size));
     if (failed) throw std::runtime_error("LZMA2 parallel decompression failed");
     return out;
 }
@@ -2132,15 +2336,19 @@ inline ByteVec lrm_ppmd_compress(const uint8_t* src, size_t len, double prog_sca
         int mode = g_comp_level >= 9 ? 3 : (g_comp_level >= 7 ? 1 : 0);
         auto lrm_res = precond::lrm_encode(src, len, mode);
         if (lrm_res.applied) {
-            ByteVec tok_comp;
-            {
-                SuppressProgress sp;
-                tok_comp = bsc_parallel_compress(lrm_res.tokens.data(), lrm_res.tokens.size(), 3, 15, 72, 0);
+            std::future<ByteVec> tok_fut;
+            if (lrm_res.tokens.size() >= 65536 && global_thread_limit() >= 3) {
+                tok_fut = std::async(std::launch::async, [&]() {
+                    return bsc_parallel_compress(lrm_res.tokens.data(), lrm_res.tokens.size(), 3, 15, 72, 0, 0.0);
+                });
             }
             double lit_scale = lrm_res.literals.empty()
                 ? prog_scale
                 : (prog_scale * static_cast<double>(len) / static_cast<double>(lrm_res.literals.size()));
             ByteVec lit_comp = ppmd_parallel_compress(lrm_res.literals.data(), lrm_res.literals.size(), 8, 16, 0, lit_scale);
+            ByteVec tok_comp = tok_fut.valid()
+                ? tok_fut.get()
+                : bsc_parallel_compress(lrm_res.tokens.data(), lrm_res.tokens.size(), 3, 15, 72, 0, 0.0);
 
             ByteVec container(24 + tok_comp.size() + lit_comp.size());
             uint8_t* wp = container.data();
@@ -2169,12 +2377,12 @@ inline ByteVec lrm_bsc_compress(const uint8_t* src, size_t len, int coder = 3, i
         auto lrm_res = precond::lrm_encode(src, len, mode, far_d, min_loc);
         if (lrm_res.applied) {
             if (release_src) ByteVec().swap(*release_src);
-            ByteVec tok_comp;
-            {
-                SuppressProgress sp;
-                tok_comp = bsc_parallel_compress(lrm_res.tokens.data(), lrm_res.tokens.size(), 3, 15, 72, 0);
+            std::future<ByteVec> tok_fut;
+            if (lrm_res.tokens.size() >= 65536 && global_thread_limit() >= 3) {
+                tok_fut = std::async(std::launch::async, [&]() {
+                    return bsc_parallel_compress(lrm_res.tokens.data(), lrm_res.tokens.size(), 3, 15, 72, 0, 0.0);
+                });
             }
-            ByteVec().swap(lrm_res.tokens);
             uint64_t lit_sz = static_cast<uint64_t>(lrm_res.literals.size());
             double lit_scale = lrm_res.literals.empty()
                 ? prog_scale
@@ -2183,6 +2391,10 @@ inline ByteVec lrm_bsc_compress(const uint8_t* src, size_t len, int coder = 3, i
                 lrm_res.literals.data(), lrm_res.literals.size(),
                 coder, lzp_hash, lzp_min, num_chunks_arg, lit_scale);
             ByteVec().swap(lrm_res.literals);
+            ByteVec tok_comp = tok_fut.valid()
+                ? tok_fut.get()
+                : bsc_parallel_compress(lrm_res.tokens.data(), lrm_res.tokens.size(), 3, 15, 72, 0, 0.0);
+            ByteVec().swap(lrm_res.tokens);
 
             ByteVec container(24 + tok_comp.size() + lit_comp.size());
             uint8_t* wp = container.data();
@@ -2773,26 +2985,61 @@ inline ByteVec exec_x86_compress(const uint8_t* src, size_t len, int dict_mb = 4
     ByteVec c_main, c_call, c_jump, c_rc;
     ThreadBorrow aux_tb(len >= 512ULL * 1024 ? 2 : 1);
     if (aux_tb.total() >= 2 && len >= 512ULL * 1024) {
+        const bool par_aux = (global_thread_limit() >= 4);
+        std::future<ByteVec> f_call, f_jump, f_rc;
         std::exception_ptr aux_err;
-        std::thread aux_thr([&]() {
-            try {
-                SuppressProgress sp;
-                c_call = bsc_parallel_compress(buf_call.data(), out_call_len, 3, 0, 0, 1);
-                ByteVec().swap(buf_call);
-                c_jump = bsc_parallel_compress(buf_jump.data(), out_jump_len, 3, 0, 0, 1);
-                ByteVec().swap(buf_jump);
-                c_rc   = bsc_parallel_compress(buf_rc.data(), out_rc_len, 3, 0, 0, 1);
-                ByteVec().swap(buf_rc);
-            } catch (...) {
-                aux_err = std::current_exception();
+        std::thread aux_thr;
+        if (par_aux && (out_call_len >= 262144 || out_jump_len >= 262144 || out_rc_len >= 262144)) {
+            if (out_call_len >= 262144) {
+                f_call = std::async(std::launch::async, [&]() {
+                    ByteVec r = bsc_parallel_compress(buf_call.data(), out_call_len, 3, 0, 0, 1, 0.0);
+                    ByteVec().swap(buf_call);
+                    return r;
+                });
             }
-        });
+            if (out_jump_len >= 262144) {
+                f_jump = std::async(std::launch::async, [&]() {
+                    ByteVec r = bsc_parallel_compress(buf_jump.data(), out_jump_len, 3, 0, 0, 1, 0.0);
+                    ByteVec().swap(buf_jump);
+                    return r;
+                });
+            }
+            if (out_rc_len >= 262144) {
+                f_rc = std::async(std::launch::async, [&]() {
+                    ByteVec r = bsc_parallel_compress(buf_rc.data(), out_rc_len, 3, 0, 0, 1, 0.0);
+                    ByteVec().swap(buf_rc);
+                    return r;
+                });
+            }
+        } else {
+            aux_thr = std::thread([&]() {
+                try {
+                    c_call = bsc_parallel_compress(buf_call.data(), out_call_len, 3, 0, 0, 1, 0.0);
+                    ByteVec().swap(buf_call);
+                    c_jump = bsc_parallel_compress(buf_jump.data(), out_jump_len, 3, 0, 0, 1, 0.0);
+                    ByteVec().swap(buf_jump);
+                    c_rc   = bsc_parallel_compress(buf_rc.data(), out_rc_len, 3, 0, 0, 1, 0.0);
+                    ByteVec().swap(buf_rc);
+                } catch (...) {
+                    aux_err = std::current_exception();
+                }
+            });
+        }
         c_main = g_fast_mode
             ? lzma_parallel_compress(buf_main.data(), out_main_len, 8, 64, 16, (out_main_len > 2 * 1024 * 1024 ? 4 : 2), 3, 0, 2, 5, main_scale)
             : lrm_lzma2_compress(buf_main.data(), out_main_len, 48, 64, 24, 3, 0, 2, 6, main_scale, &buf_main, false);
         ByteVec().swap(buf_main);
-        aux_thr.join();
-        if (aux_err) std::rethrow_exception(aux_err);
+        if (aux_thr.joinable()) {
+            aux_thr.join();
+            if (aux_err) std::rethrow_exception(aux_err);
+        } else {
+            c_call = f_call.valid() ? f_call.get() : bsc_parallel_compress(buf_call.data(), out_call_len, 3, 0, 0, 1, 0.0);
+            ByteVec().swap(buf_call);
+            c_jump = f_jump.valid() ? f_jump.get() : bsc_parallel_compress(buf_jump.data(), out_jump_len, 3, 0, 0, 1, 0.0);
+            ByteVec().swap(buf_jump);
+            c_rc   = f_rc.valid() ? f_rc.get() : bsc_parallel_compress(buf_rc.data(), out_rc_len, 3, 0, 0, 1, 0.0);
+            ByteVec().swap(buf_rc);
+        }
     } else {
         {
             SuppressProgress sp;
@@ -2856,34 +3103,28 @@ inline ByteVec exec_x86_decompress(const uint8_t* src, size_t len) {
     ByteVec main_buf, call_buf, jump_buf, rc_buf;
     if (orig_size >= 512ULL * 1024 && omp_get_max_threads() > 1) {
         const uint8_t* aux_ptr = ptr + szs[0];
-        const bool par_call = (g_tl_pool_depth == 0) && (omp_get_max_threads() >= 4) && (szs[1] >= 262144);
-        const bool par_jump = (g_tl_pool_depth == 0) && (omp_get_max_threads() >= 4) && (szs[2] >= 262144);
-        const bool par_rc   = (g_tl_pool_depth == 0) && (omp_get_max_threads() >= 4) && (szs[3] >= 262144);
+        const bool par_call = (omp_get_max_threads() >= 4) && (szs[1] >= 262144);
+        const bool par_jump = (omp_get_max_threads() >= 4) && (szs[2] >= 262144);
+        const bool par_rc   = (omp_get_max_threads() >= 4) && (szs[3] >= 262144);
         if (par_call || par_jump || par_rc) {
             std::exception_ptr err_call, err_jump, err_rc, err_rem;
             std::thread t_call, t_jump, t_rc, t_rem;
             if (par_call) {
                 t_call = std::thread([&]() {
-                    g_tl_decode_threads = 1;
                     try { call_buf = bsc_parallel_decompress(aux_ptr, szs[1]); }
                     catch (...) { err_call = std::current_exception(); }
-                    g_tl_decode_threads = 0;
                 });
             }
             if (par_jump) {
                 t_jump = std::thread([&]() {
-                    g_tl_decode_threads = 1;
                     try { jump_buf = bsc_parallel_decompress(aux_ptr + szs[1], szs[2]); }
                     catch (...) { err_jump = std::current_exception(); }
-                    g_tl_decode_threads = 0;
                 });
             }
             if (par_rc) {
                 t_rc = std::thread([&]() {
-                    g_tl_decode_threads = 1;
                     try { rc_buf = bsc_parallel_decompress(aux_ptr + szs[1] + szs[2], szs[3]); }
                     catch (...) { err_rc = std::current_exception(); }
-                    g_tl_decode_threads = 0;
                 });
             }
             if (!par_call || !par_jump || !par_rc) {
