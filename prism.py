@@ -96,14 +96,16 @@ def _describe_algorithm(flags: int) -> str:
 def _read_metadata_python_fallback(archive: str) -> dict:
     """Fast O(1) pure-Python PRISM header + PMET trailer reader."""
     file_sz = os.path.getsize(archive)
-    if file_sz < 28:
+    if file_sz < 36:
         raise ValueError("Invalid PRISM archive: too short")
     with open(archive, "rb") as f:
-        hdr = f.read(28)
-        if len(hdr) < 28 or hdr[:4] != b"PRISM"[:4]:
+        hdr = f.read(36)
+        if len(hdr) < 36 or hdr[:4] != b"PRISM"[:4]:
             raise ValueError("Invalid PRISM archive magic")
         version, flags, orig_size, comp_size = struct.unpack("<IIQQ", hdr[4:28])
-        payload_end = 28 + comp_size
+        if version != 2:
+            raise ValueError(f"Unsupported PRISM archive version: {version}")
+        payload_end = 36 + comp_size
         pmet_data = None
         cursor = file_sz
         while cursor >= payload_end + 16:

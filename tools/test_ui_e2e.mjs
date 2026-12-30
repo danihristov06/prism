@@ -286,7 +286,7 @@ const apiMock = new Proxy({}, {
   get(_, prop) {
     return async (...args) => {
       apiCalls.push({ method: String(prop), args });
-      if (prop === "get_settings") return { ok: true, app_version: "2.2.0", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", compute_device: "cpu", gpu_info: { available: true, name: "AMD Radeon(TM) Graphics (gfx90c)", vram_mb: 512, compute_units: 6, unified: true }, settings: { app_version: "2.2.0", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", compute_device: "cpu" } };
+      if (prop === "get_settings") return { ok: true, app_version: "2.2.1", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", compute_device: "cpu", gpu_info: { available: true, name: "AMD Radeon(TM) Graphics (gfx90c)", vram_mb: 512, compute_units: 6, unified: true }, settings: { app_version: "2.2.1", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", compute_device: "cpu" } };
       if (prop === "get_fs_roots") return { ok: true, roots: [{ name: "C:\\", path: "C:\\" }] };
       if (prop === "list_dir") return { ok: true, path: "C:\\", parent: "", items: [] };
       if (prop === "get_quick_folders" || prop === "get_drives") return [];
@@ -1415,7 +1415,7 @@ sandbox.pywebview.api = new Proxy({}, {
     if (prop === "get_settings") {
       return async () => ({
         ok: true,
-        app_version: "2.2.0",
+        app_version: "2.2.1",
         compute_device: "auto",
         gpu_info: {
           available: true,
@@ -1450,7 +1450,7 @@ sandbox.pywebview.api = new Proxy({}, {
     if (prop === "get_settings") {
       return async () => ({
         ok: true,
-        app_version: "2.2.0",
+        app_version: "2.2.1",
         compute_device: "gpu",
         gpu_info: {
           available: true,
@@ -1481,7 +1481,7 @@ assert.ok(
 sandbox.pywebview.api = new Proxy({}, {
   get(_, prop) {
     if (prop === "get_settings") {
-      return async () => ({ ok: true, app_version: "2.2.0", compute_device: "cpu", gpu_info: { available: false } });
+      return async () => ({ ok: true, app_version: "2.2.1", compute_device: "cpu", gpu_info: { available: false } });
     }
     return realApiGpu[prop];
   },
@@ -1498,7 +1498,7 @@ console.log("[PASS] 12.5 Compute Device selector hydration, two-way sync, multi-
 // Suite 13: Archives Library & Instant Search + PRISM Shelf (v2.1.0)
 // ============================================================================
 const brandVerEl = mockDocument.getElementById("brand-version");
-assert.ok(brandVerEl && brandVerEl.textContent.includes("2.2.0"), `Expected Studio v2.2.0 brand label, got: ${brandVerEl && brandVerEl.textContent}`);
+assert.ok(brandVerEl && brandVerEl.textContent.includes("2.2.1"), `Expected Studio v2.2.1 brand label, got: ${brandVerEl && brandVerEl.textContent}`);
 
 // 13.1 Archives Library tab, scan_prism_archives, engine badge, stats, and search_prism_archives
 const archCalls = [];

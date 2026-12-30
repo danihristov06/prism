@@ -1495,3 +1495,56 @@ PRISM is a high-ratio Windows archive & compression suite built around two parts
 - **Verification:** `prism_v210_iter102.exe` built cleanly (`3,858,432 B`, 0 aligned AVX2 ymm rsp spills). Failed native iGPU `full_tests.py` in `_suite_h_iter6_formats`: `AssertionError: FMT_PNG_PREFLATE (17) did not activate at L5`.
 - **Action:** Reverted `build\libpreflate.a` to `libpreflate_iter90_backup.a` (`630,922 B`) and restored **`v2.1.0-iter101`** (`3,835,904 B`) to both `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`. Campaign stopped at **`9%` Gemini Weekly remaining** (`<= 10%` threshold).
 - **Final Live Champion:** **`v2.1.0-iter101`** (`libbsc_iter78_backup.a` + `liblzma_iter97_backup.a` + `libpreflate_iter90_backup.a` + `libz_iter81_backup.a`).
+
+## v3.0.0-iter1 (Champion 1) — Format v2 Container + FIPS SHA-NI Fix
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter1.exe` (`3,871,758 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Changes:**
+  - Format v2 (`PRISM_VERSION = 2`, 36-byte header + `header_crc32` + `payload_crc32`), `BucketEntryV2` with per-bucket CRC32 covering `BUCKET_STORE`, columnar front-coded `PDR2`, seekable single-bucket `x1`/`xm`, Format v1 cleanly rejected.
+  - Fixed non-FIPS SHA-NI bug in `Sha256::compress_block` (`msg2` clobbered before `_mm_alignr_epi8` + wrong initial `state0`/`state1` packing). Verified `"abc"` and `1 MiB` multi-block against `hashlib.sha256`.
+  - Synced `studio-rs/src/archive_index.rs`, `gui/repacker.py`, and `prism.py` to Format v2.
+- **Verification:** `test_ui_e2e.mjs` 111/111 PASS, `full_tests.py` 34/34 PASS (v1-reject, FIPS SHA-256 parity, `BUCKET_STORE` bit-flip rejection, `test_gui_backend`, `test_prism_mcp`).
+- **7-spec A/B vs `v2.2.0`:**
+  - TOTAL bytes: `708,770,603 -> 708,656,598 (-0.016%)`
+  - TOTAL enc: `267.57s -> 277.87s (+3.85%)` (SWH recheck flipped `69.64->80.68s` to `81.01->68.85s`, confirming thermal jitter)
+  - TOTAL dec: `50.83s -> 50.90s (+0.13%)`
+  - `prism l` (Spendy L5, 33k+ entries, median of 5): `136.9 ms -> 129.3 ms (-5.6%)`
+
+## v3.0.0-iter2 (REJECTED) — Safe Zero-TLS `libbsc` Recompile (6 modules)
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter2.exe` (`3,845,646 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Verification:** Passed all 5 stages including **50/50** `Spendy_L5_auto` decode stress (0 crashes), 34/34 native + discrete `full_tests.py`, 111/111 UI E2E, 94/94 Rust tests.
+- **7-spec A/B vs `v3.0.0-iter1`:**
+  - TOTAL bytes: `708,654,078 -> 708,656,050 (+0.000%)`
+  - TOTAL enc: `279.71s -> 297.45s (+6.34%)` (**REJECTED** — `Spendy_L5_cpu` +33.2%, `GD_L9` +10.5%)
+  - TOTAL dec: `54.14s -> 52.34s (-3.32%)` (`GD_L9` -6.8%)
+- **Decision:** Reverted `build/libbsc.a` to `libbsc_v220_clean_backup.a` (`783,272 B`) and restored Champion 1 (`prism_v300_iter1.exe`).
+
+## v3.0.0-iter3 (Champion 2) — Cost-Weighted Global LPT + Unblocked Concurrency + CRC32/CDC Overlap
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter3.exe` (`3,892,238 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Changes:**
+  - Cost-weighted global LPT scheduling across all non-empty buckets (`decode_tar_demux_parts` + `extract_dir_buckets`).
+  - Fixed pessimistic `128 MiB` RAM admission overhead (`16 MiB` for `< 4 MiB` / `BUCKET_STORE` / meta) and unblocked concurrency cap (`4 -> global_thread_limit()`, `work_b.size() >= 2`).
+  - Overlapped `fast_crc32_parallel` with `decompress_bucket_payload` (`>= 1 MiB`) and overlapped CDC `chunk_table` + `unique_payload` decode (`>= 64 KiB`).
+  - Shrunk `psfp_decoded` to `psfp_indices.size()` in `extract_dir_buckets` and sorted PSFP by `max(stored_size, fsize)` descending in both `extract_dir_buckets` and `verify_dir_archive`.
+- **Verification:** All 5 stages PASS incl. **50/50** `Spendy_L5_auto` decode stress, 34/34 native + discrete `full_tests.py`, 111/111 UI E2E, 94/94 Rust tests.
+- **7-spec A/B vs `v3.0.0-iter1`:**
+  - TOTAL bytes: `708,649,222 -> 708,653,532 (+0.001%)`
+  - TOTAL enc: `266.85s -> 269.30s (+0.92%)`
+  - TOTAL dec: `52.32s -> 51.83s (-0.94%)` (`GD_L9` `-3.0%`, `Spendy_L5_cpu` `-2.1%`)
+
+## v3.0.0-iter4 (Champion 3) — `UnifiedDecodePool` + Overlapped Dir Creation + All-Small Concurrent Encode
+- **Date:** 2026-12-30
+- **Binary:** `prism_v300_iter4.exe` (`3,899,406 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 ymm rsp spills)
+- **Changes:**
+  - Zero-TLS `UnifiedDecodePool` (single mutex + CV + max-heap, anti-head-of-line-blocking RAM admission) replacing nested OpenMP + `std::async` CRC spawn in `extract_dir_buckets` and replacing the hard `decode_tar_demux_parts` -> OpenMP PSFP barrier in `verify_dir_archive` (legacy fallback retained).
+  - Overlapped `create_unique_parent_dirs_parallel` with bucket CRC32 + decompression + PSFP decode (`std::once_flag` + RAII join guard).
+  - Enabled concurrent LPT-sorted encoding for all-small (`< 2 MiB`) bucket sets in `compress_tar_demux_core`.
+- **Verification:** All 5 stages PASS incl. **50/50** `Spendy_L5_auto` decode stress (0 crashes/deadlocks), 34/34 native + discrete `full_tests.py`, 111/111 UI E2E, 94/94 Rust tests.
+- **7-spec A/B vs `v3.0.0-iter3`:**
+  - TOTAL bytes: `708,655,896 -> 708,668,134 (+0.002%)`
+  - TOTAL enc: `266.90s -> 264.98s (-0.72%)`
+  - TOTAL dec: `50.95s -> 50.42s (-1.03%)` (`SWH_L9` `-3.4%`, `Spendy_L5_cpu` `-4.0%`, `Spendy_L5_auto` enc `-7.3%`)
+- **Disk Extract (`prism x`, Spendy L5 33k+ files, median of 3):**
+  - `v2.2.0`: `85.385s` -> `v3.0.0-iter3`: `75.839s` (`-11.2%`) -> `v3.0.0-iter4`: `74.651s` (**`-12.6%` vs `v2.2.0`**)

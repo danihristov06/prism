@@ -1,35 +1,71 @@
 # PRISM
 
-[![Release](https://img.shields.io/badge/release-v2.0.2-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v2.0.2)
+[![Release](https://img.shields.io/badge/release-v2.2.1-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v2.2.1)
 [![License](https://img.shields.io/badge/license-Apache--2.0-58a6ff?style=flat-square)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue?style=flat-square)](#building-from-source)
+[![Rust](https://img.shields.io/badge/Studio-Rust%20%2B%20WebView2-orange?style=flat-square)](#prism-studio--python-api)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey?style=flat-square)](#prebuilt-release)
 
-PRISM is a multi-threaded C++17 solid file and directory archiver. It is built to get smaller archives than `lzma2` (7-Zip `-mx=9`) while still encoding and decoding faster, with built-in SHA-256 verification.
+PRISM is a multi-threaded C++17 solid file and directory archiver with multi-vendor OpenCL GPU acceleration and a native Rust/WebView2 desktop app (**PRISM Studio**). It achieves smaller archives than `lzma2` (7-Zip `-mx=9`) while encoding and decoding significantly faster, backed by Format v2 per-bucket integrity checksums and FIPS 180-4 hardware SHA-NI verification.
+
+> **Format v2 Breaking Change (`v2.2.1+`, saving `v3.0.0` for the next major speed leap):** PRISM `v2.2.1` introduces **Format v2** and drops legacy Format v1 archive reading (v1 archives are cleanly rejected). Extract any older v1 `.prism` archives with `v2.2.0` before re-archiving them with `v2.2.1`.
 
 ---
 
 ## How It Works
 
-- **Bucketed solid archiving**: Files are sorted into separate solid streams (`TEXT`, `EXEC_X86`, `BINARY`, `TAR_ARCHIVE`, `META`) so similar data shares a dictionary and buckets can be processed in parallel.
-- **CDC deduplication**: Rolling-hash chunking removes repeated blocks across files and versions before compression.
-- **Long-range matching (LRM)**: A 4-way associative matcher with a `512 MB` window catches long-distance repeats ahead of the entropy coders.
-- **Backends**:
-  - **BSC (`BWT + QLFC`)** for text, JSON, JS/TS, source code, and logs.
-  - **LZMA2 + BCJ2 + `PMCH`** with context probing, x86 `BCJ2`, Mach-O (`ARM64` & `x86_64`) and ELF64 (`ARM64` & `x86_64`) branch filters, and a PE `SizeOfCode` check so data-only DLLs (like `icudt64.dll`) are left alone.
-- **Stride preconditioner**: Detects 8/32/64-bit record strides, applies column delta coding + byte transposition, and reverses it on decode.
-- **TarDemux & preflate**: Unpacks `.tar`, `.tar.gz`, and `.zip` streams into solid buckets and reconstructs DEFLATE streams losslessly.
-- **Win32 & GUI**: Uses Win32 `CreateFileW`/`ReadFile` I/O, parallel `BCJ2` decoding, and ships with **PRISM Studio** (`PRISM-Studio.exe` via `pywebview`, no Python install needed).
+- **PRISM Format v2 (`v2.2.1+`)**:
+  - **36-byte container header** with independent `header_crc32` and `payload_crc32`.
+  - **24-byte seekable `BucketEntryV2` table** with per-bucket CRC32 covering both compressed and uncompressed (`BUCKET_STORE`) payloads — closing raw bit-flip gaps.
+  - **Columnar front-coded `PDR2` directory index** (`-5.6%` faster `prism l` listing latency vs `v2.2.0`).
+  - **Seekable selective extraction (`x1` / `xm`)** that reads and decompresses only the bucket(s) holding requested entries.
+  - **FIPS 180-4 SHA-NI hardware verification** (verified single-block `"abc"` and multi-block parity vs `hashlib.sha256`, with scalar fallback for `--portable` builds).
+- **Zero-TLS `UnifiedDecodePool` & Overlapped Pipeline**:
+  - Single-mutex max-heap work-stealing decode scheduler with anti-head-of-line-blocking RAM admission, eliminating nested OpenMP contention and the bucket-to-PSFP barrier.
+  - Overlaps bucket CRC32 verification, bucket decompression, per-file PSFP decode, CDC `chunk_table` decode, and parallel parent directory creation (`-12.6%` faster 33,000+-file `prism x` extraction vs `v2.2.0`).
+  - Strict build invariants: **`0 __cxa_thread_atexit`** symbols (immune to MinGW-w64 TLS destructor heap-corruption races) and **`0`** aligned AVX2 `ymm` `rsp` stack spills.
+- **Multi-Vendor OpenCL GPU Acceleration (`--device cpu|gpu|auto`)**:
+  - Supports discrete NVIDIA/AMD/Intel GPUs and integrated GPUs with adaptive slot scheduling (`1` slot on unified iGPUs, `2` async slots on discrete GPUs), software-adapter filtering, and binary caching.
+- **Bucketed solid archiving & codecs**:
+  - Files are sorted into solid streams (`TEXT`, `STRIDE`, `EXEC_X86`, `EXEC_SPARC`, `BINARY`, `BINARY_BWT`, `TAR_ARCHIVE`, `STORE`, `META`) so similar data shares a dictionary and encodes/decodes concurrently (including LPT-sorted concurrent encoding for all-small `< 2 MiB` bucket sets).
+  - **CDC deduplication**, **512 MB 4-way Long-Range Matcher (LRM)**, **BSC (`BWT + QLFC`)**, **LZMA2 + BCJ2 + `PMCH`** (PE/ELF64/Mach-O filters + PE `SizeOfCode` guard), **Stride preconditioner**, and **TarDemux + `preflate`** lossless DEFLATE reconstruction.
+- **PRISM Studio (`prism-studio.exe` — Native Rust + WebView2)**:
+  - Replaces the legacy Python/`pywebview` GUI (zero Python runtime required).
+  - Includes **Storage Optimizer** (calibrated multi-signal confidence, strict tri-state act/delete separation, protected AI/vault paths, streaming `.zip`/`.tar.gz` repacking), **PRISM Shelf** (pin/evict/sync direct-use vault with media modes), **Archives Library** (instant `.prism` search), **Benchmarks**, and **Smart Media Optimization**.
 
 ---
 
-## Benchmarks (PRISM vs `lzma2`)
+## Benchmarks
 
-> File sizes are in binary **MB** (`bytes / 1,048,576`, matching Windows Explorer and PRISM Studio).
+> File sizes in the `v2.2.1` table use decimal **MB** (`bytes / 1,000,000`). Historical `lzma2` charts below use binary **MiB** (`bytes / 1,048,576`).
 
-### 1. Real-World Polyglot Project (`467.73 MB`, 35,576 files)
+### 1. `v2.2.1` Real-World 7-Spec Suite (`--threads 10`, SHA-256 Verified)
 
-Mixed app folder with `153 MB` Mach-O + DWARF binaries, `103 MB` `.js`, `42.58 MB` `.tar.gz`, `39.4 MB` `.map`, `32.8 MB` `.dll`, and `22.7 MB` `.ts`.
+Paired benchmark of promoted **`v2.2.1`** (`prism.exe`, `3,899,406 B`) across CPU, GPU, and Auto hybrid modes on real developer repos and Steam games:
+
+| Case | Preset | Device | Compressed Size | Encode Time | Decode + SHA-256 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `codePack` | Normal (`L5`) | `auto` | `1.53 MB` (`1,528,788 B`) | `1.52s` | `0.40s` |
+| `Spendy` | Normal (`L5`) | `cpu` | `63.85 MB` (`63,854,279 B`) | `11.91s` | `2.59s` |
+| `Spendy` | Normal (`L5`) | `gpu` | `63.85 MB` (`63,853,409 B`) | `11.92s` | `2.69s` |
+| `Spendy` | Normal (`L5`) | `auto` | `63.86 MB` (`63,855,317 B`) | `11.87s` | `2.68s` |
+| `Awaria` | Ultra (`L9`) | `auto` | `128.85 MB` (`128,853,725 B`) | `46.61s` | `2.48s` |
+| `SteamWorldHeist` | Ultra (`L9`) | `auto` | `163.91 MB` (`163,910,366 B`) | `68.83s` | `15.71s` |
+| `GeometryDash` | Ultra (`L9`) | `auto` | `222.81 MB` (`222,812,250 B`) | `112.32s` | `23.88s` |
+| **TOTAL (7-spec)** | **L5–L9** | **all** | **`708.67 MB`** (`708,668,134 B`) | **`264.98s`** | **`50.42s`** |
+
+#### `v2.2.1` vs `v2.2.0` Real-World Operations (`Spendy L5`, 33,000+ entries)
+
+| Operation | `v2.2.0` (Format v1) | `v2.2.1` (Format v2) | Delta |
+| :--- | :---: | :---: | :---: |
+| `prism l` (median of 5, columnar `PDR2`) | `136.9 ms` | `129.3 ms` | **`-5.6%` faster** |
+| `prism x` (median of 3, `UnifiedDecodePool` + overlapped mkdir) | `85.39s` | `74.65s` | **`-12.6%` faster** (`-10.73s`) |
+
+---
+
+### 2. Historical `lzma2` Comparisons (Polyglot & Silesia)
+
+> Recorded with PRISM v1.0.2 vs 7-Zip `lzma2` (`-mx=9`) for reference.
 
 ![Real-World Polyglot Project: PRISM v1.0.2 vs 7-Zip LZMA2](docs/charts/realworld_vs_lzma2.png)
 
@@ -38,10 +74,6 @@ Mixed app folder with `153 MB` Mach-O + DWARF binaries, `103 MB` `.js`, `42.58 M
 | **7-Zip `lzma2` (`-mx=9`)** | `104.00 MB` | Baseline | `80.00s` | `1.00x` | — |
 | **PRISM Normal (`--level 5`)** | `81.25 MB` | `-21.9%` smaller | `34.09s` | `2.35x` faster | `4.23s` / `4.66s` (`100.4 MiB/s`) |
 | **PRISM Ultra (`--level 9`)** | `79.58 MB` | `-23.5%` smaller | `57.38s` | `1.39x` faster | `5.77s` / `5.87s` (`79.7 MiB/s`) |
-
----
-
-### 2. Silesia Corpus & Deduplication Suite (`10/10` Wins vs `lzma2`)
 
 ![Silesia Corpus Compression Ratio: PRISM vs 7-Zip LZMA2](docs/charts/silesia_vs_lzma2_ratio.png)
 
@@ -67,24 +99,12 @@ Mixed app folder with `153 MB` Mach-O + DWARF binaries, `103 MB` `.js`, `42.58 M
 
 ---
 
-### 3. PRISM v1.0.2 vs v1.0.1
-
-![PRISM v1.0.2 vs v1.0.1 Improvements](docs/charts/prism_v102_vs_v101.png)
-
----
-
-### 4. PRISM v1.0.2 (PGO) 9-Workload Suite
-
-![PRISM v1.0.2 PGO 9-Workload Suite](docs/charts/prism_v102_suite.png)
-
----
-
 ## Compression Presets
 
 | Preset | CLI Flag | Notes |
 | :--- | :--- | :--- |
-| **Fast** | `--fast` / `--level 1` | Fastest archiving |
-| **Normal** | `--level 5` | Balanced speed & ratio (`32–48 MB` LZMA2, 2-way LRM) |
+| **Fast** | `--fast` / `--level 1`–`2` | PRISM's unified algorithm with a fast preset (no external Zstd) |
+| **Normal** | `--level 5` | Balanced speed & ratio (`32–48 MB` LZMA2, 2-way LRM). CLI default |
 | **Ultra** | `--ultra` / `--level 9` | Smallest size (adaptive codec/context probe, 4-way LRM, `64 MB` solid LZMA2). Default in PRISM Studio |
 
 ---
@@ -93,14 +113,14 @@ Mixed app folder with `153 MB` Mach-O + DWARF binaries, `103 MB` `.js`, `42.58 M
 
 ### CLI (`prism.exe`)
 
-By default, `--threads` uses `logical_cores - 2` on 4+ thread CPUs so the rest of the system stays responsive. Pass `--threads N` to override.
+By default, `--threads` uses `logical_cores - 2` on 4+ thread CPUs so the rest of the system stays responsive. Pass `--threads N` to override, and `--device cpu|gpu|auto` to select compute mode.
 
 ```bash
 # Compress a file or directory (CLI default: --level 5)
-prism c <input_path> <output.prism> [-y|-n] [--meta] [--threads N]
+prism c <input_path> <output.prism> [-y|-n] [--meta] [--threads N] [--device auto|cpu|gpu]
 
-# Compress with Ultra preset (--level 9)
-prism c <input_path> <output.prism> --ultra -y
+# Compress with Ultra preset (--level 9) on CPU+GPU hybrid
+prism c <input_path> <output.prism> --ultra --device auto -y
 
 # Compress with a specific level (1..9)
 prism c <input_path> <output.prism> --level 7 -y
@@ -112,31 +132,27 @@ prism d data.prism - > restored.bin
 # Append or update files/directories in an existing directory archive
 prism u <archive.prism> <path1> [path2 ...] [--level 5] [--meta]
 
-# Decompress
+# Decompress (extract)
 prism d <input.prism> <output_path> [-y|-n]
+prism x <input.prism> <output_dir> [-y|-n] [--threads N]
 
-# Verify archive integrity (lossless + SHA-256 check)
-prism t <input.prism> --sha256
+# Verify archive integrity (Format v2 CRC32 + lossless + FIPS SHA-256)
+prism t <input.prism> --sha256 [--device auto|cpu|gpu]
 
-# Inspect archive metadata / list contents
+# Inspect archive metadata / list contents (columnar PDR2)
 prism i <input.prism>
 prism l <input.prism>
 
-# Extract single or multiple entries
+# Seekable single or multiple entry extraction (Format v2 BucketEntryV2)
 prism x1 <input.prism> <entry_path> <output_file> [-y|-n]
 prism xm <input.prism> <out_dir> <entry1> [entry2 ...] [-y|-n]
 ```
 
 ### PRISM Studio & Python API
 
-PRISM Studio is a `pywebview` desktop app with Dark/Light themes, Step/Total ETA progress, archive browsing, direct-open, PC Storage Optimizer, Direct-Use Vault, Smart Media Optimization, and `.prism` file association. It defaults to Ultra (`--level 9`), lossless same-format (`native`) media optimization, and `logical_cores - 2` threads.
+**PRISM Studio** (`prism-studio.exe`) is a native **Rust + WebView2** desktop application with Dark/Light themes, Step/Total ETA progress, Archives Library search (`Ctrl+K`), PRISM Shelf (direct-use vault with pin/evict/sync & media modes), Storage Optimizer (calibrated confidence, tri-state act/delete marks, streaming archive repacking), Benchmarks, Smart Media Optimization, Compute Device selector (`CPU` / `GPU` / `Auto`), and `.prism` file association.
 
-- **Standalone Windows x64**: Download `prism-studio-v2.0.2-windows-x64.zip` from Releases and run `PRISM-Studio.exe` (no Python required).
-- **From Source**:
-
-```bash
-python prism_gui.py
-```
+- **Standalone Windows x64**: Download `prism-studio-v2.2.1-windows-x64.zip` from Releases and run `prism-studio.exe` (includes `prism.exe` and `WebView2Loader.dll`; no Python required).
 
 ```python
 import prism
@@ -151,8 +167,10 @@ prism.decompress("archive.prism", "restored_folder")
 
 ### Prerequisites
 
-- **C++17 compiler** with OpenMP (`gcc` / `g++` / `ar` — e.g. [w64devkit](https://github.com/skeeto/w64devkit) or MinGW-w64 on Windows)
-- **Python 3.9+**
+- **C++17 compiler** with OpenMP (`gcc` / `g++` / `ar` — e.g. MinGW-w64 / WinLibs GCC on Windows)
+- **Rust / Cargo** (for native `studio-rs` PRISM Studio)
+- **Node.js** (for `gui/ui/app.js` check and `tools/test_ui_e2e.mjs`)
+- **Python 3.9+** (for `tools/release.py` and `tools/full_tests.py`)
 
 ### Build CLI (`prism.exe`)
 
@@ -160,78 +178,68 @@ prism.decompress("archive.prism", "restored_folder")
 git clone https://github.com/danihristov06/prism.git
 cd prism
 
-# Fetch libbsc, LZMA SDK, zlib, and preflate, then build static libs + prism.exe
+# Fresh build from deps/ (fetches libbsc, LZMA SDK, zlib, preflate)
 python build.py
 ```
 
-Optional flags:
-- `--portable`: compile with `-msse4.2` instead of `-march=native -mavx2 -mbmi2`.
-- `--toolchain <dir>`: path to `gcc`, `g++`, and `ar`.
-- `--skip-fetch`: reuse archives already in `deps/`.
+> **Note:** On MinGW-w64 GCC, keep `-Wa,-muse-unaligned-vector-move` enabled (avoids unaligned AVX2 `ymm` stack spills) and avoid non-trivial `thread_local` destructors (`0 __cxa_thread_atexit`).
 
-### Build Standalone PRISM Studio
+### Build Native PRISM Studio & Package Release
 
 ```bash
-pip install pywebview pillow pyinstaller
-python build_studio.py
-```
+# Build prism-studio.exe
+cargo build --release --manifest-path studio-rs/Cargo.toml
 
-Outputs `dist/PRISM-Studio/PRISM-Studio.exe` along with `dist/prism-studio-v2.0.2-windows-x64.zip` and `dist/prism-cli-v2.0.2-windows-x64.zip`.
+# Run tests
+node --check gui/ui/app.js
+node tools/test_ui_e2e.mjs
+python -B tools/full_tests.py
+cargo test --release --manifest-path studio-rs/Cargo.toml -- --test-threads=1
+
+# Package/publish release using prebuilt binaries
+python -B tools/release.py --version 2.2.1 --skip-build --skip-tests --message "v2.2.1: Format v2 & UnifiedDecodePool"
+```
 
 ---
 
 ## Prebuilt Release
 
-Windows x64 builds (`prism-studio-v2.0.2-windows-x64.zip`, `prism-cli-v2.0.2-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
+Windows x64 builds (`prism-studio-v2.2.1-windows-x64.zip`, `prism-cli-v2.2.1-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are published on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
 
 ---
 
 ## Changelog
 
+### v2.2.1 (Format v2)
+
+- **Breaking — Format v2 Container & Legacy v1 Drop**: 36-byte header with `header_crc32` + `payload_crc32`, 24-byte seekable `BucketEntryV2` table with per-bucket CRC32 covering uncompressed `BUCKET_STORE` payloads, columnar front-coded `PDR2` directory index (`prism l` **-5.6%** faster), and seekable `x1`/`xm`. Legacy Format v1 archives are cleanly rejected.
+- **FIPS 180-4 SHA-NI Bug Fix**: Fixed `Sha256::compress_block` message schedule ordering and initial `state0`/`state1` lane packing; verified `"abc"` and `1 MiB` multi-block parity against `hashlib.sha256`.
+- **`UnifiedDecodePool` & Overlapped Pipeline**: Zero-TLS single-mutex max-heap work-stealing decode scheduler removing nested OpenMP and the bucket-to-PSFP barrier in `verify_dir_archive` / `extract_dir_buckets`, overlapping CRC32, CDC `chunk_table` decode, and `create_unique_parent_dirs_parallel` (`prism x` on 33k+ files **-12.6%** faster vs `v2.2.0`), plus concurrent LPT-sorted all-small bucket encoding.
+- **Verification**: `0 __cxa_thread_atexit` symbols, `0` aligned AVX2 `ymm` `rsp` spills, **50/50** `Spendy_L5_auto` decode stress pass, dual-path `full_tests.py` (native iGPU + `PRISM_GPU_FORCE_DISCRETE=1`), 111/111 UI E2E buttons, and 94/94 Rust tests.
+
+### v2.2.0 (Final Format v1 Release)
+
+- Eliminated Windows MinGW-w64 `0xC0000374 STATUS_HEAP_CORRUPTION` by removing all non-trivial `thread_local` destructors (`0 __cxa_thread_atexit`, 50/50 stress pass).
+- Consolidated multi-vendor OpenCL GPU support (`--device cpu|gpu|auto`), native Rust + WebView2 PRISM Studio, Archives Library, PRISM Shelf, and calibrated Storage Optimizer.
+
+<details>
+<summary>Older Changelogs (v2.0.2 – v1.0.1)</summary>
+
 ### v2.0.2
+- **Lower RAM & fewer copies**: Deferred preconditioner allocations, zero-copy segmented bucket writes, BSC single-chunk fast path, and stricter `SharedChunkPool` RAM/slot gating.
+- **Single-pass disk reads & slow-disk / low-RAM tuning**: Adaptive multi-part splitting, NTFS file preallocation, directory-sorted parallel extraction, and live 5-field `[PROGRESS]` output.
 
-- **Lower RAM & fewer copies**: Deferred preconditioner allocations, zero-copy segmented bucket writes, BSC single-chunk fast path, and stricter `SharedChunkPool` RAM/slot gating (`-11%` to `-45%` lower peak RAM across real-world test folders, up to `-15%` faster Normal encode).
-- **Single-pass disk reads & slow-disk / low-RAM tuning**: Eliminated redundant small-file reads (`1.00x` read bytes across all 10 test cases), added adaptive multi-part splitting for `<= 16 GB` RAM machines, NTFS file preallocation, directory-sorted parallel extraction, and RAM-gated async prefetch/write-out overlap.
-- **Fixed live speed, processed bytes, ETA, and ratio**: Restored 5-field `[PROGRESS]` output across single-part, multi-part, GUI Compress/Extract, Benchmark, and Storage Optimizer, plus skipped unnecessary media staging when no media files need conversion.
+### v2.0.1
+- Strict `--threads` cap & `SharedChunkPool`, live RAM-budget clamping, 64-bit bucket lengths, automatic multi-part streaming for large directories.
 
-<details>
-<summary>v2.0.1 Changelog</summary>
+### v2.0.0
+- Standalone PRISM Studio bundle, `stdin`/`stdout` streaming mode, archive append/update (`prism u`), and `preflate` DEFLATE reconstruction.
 
-- **Strict `--threads` cap & `SharedChunkPool`**: Enforced `--threads` across all codecs and added a shared work-stealing chunk pool so idle threads pick up work across concurrent buckets. Default thread count is now `logical_cores - 2` on 4+ thread CPUs.
-- **Lower RAM & commit usage**: Added live RAM-budget clamping, streaming LZMA2 output buffers, and early buffer frees (`-15%` to `-48%` peak commit on real-world folders).
-- **Large directory & 64-bit bucket support**: Added 64-bit bucket lengths and automatic multi-part streaming for large directories (e.g. 14+ GB games on 16 GB RAM machines).
-- **PRISM Studio fixes & defaults**: Fixed UI stalls when the window was unselected/minimized by moving `evaluate_js` updates to a background queue, and set defaults to Ultra (`--level 9`), `native` lossless media modes, and `logical_cores - 2` threads.
+### v1.0.2
+- Hardware SHA-NI acceleration, zero-alloc `PDIR` SHA-256 verify, OpenMP thread-limit control, LPT chunk scheduling, parallel decode pipelines, and upgraded Ultra 96 KB LZMA probe.
 
-</details>
-
-<details>
-<summary>v2.0.0 Changelog</summary>
-
-- **Standalone PRISM Studio Bundle (`PRISM-Studio.exe`)**: Self-contained Windows x64 `pywebview` desktop application (`build_studio.py`) — zero Python installation required.
-- **Streaming `stdin`/`stdout` Mode**: `prism c - -` and `prism d - -` support binary `stdin`/`stdout` piping.
-- **Archive Append / Update (`prism u`)**: `prism u <archive.prism> <path1> [path2 ...]` appends or updates files and directories in existing directory `.prism` archives.
-- **Preflate DEFLATE Precompression & v2 Engine**: Integrated `preflate` (`build.py`) for lossless DEFLATE stream reconstruction, alongside `prism_cm.hpp` / `prism_tensor.hpp`, dual Step/Total ETA, and `90–95%` CPU stability.
-
-</details>
-
-<details>
-<summary>v1.0.2 Changelog</summary>
-
-- **Hardware SHA-NI Acceleration**: Added x86 SHA-NI (`_mm_sha256rnds2_epu32`, `_mm_sha256msg1_epu32`, `_mm_sha256msg2_epu32`) for `Sha256::compress_block` with automatic scalar fallback for `--portable` builds.
-- **Zero-Alloc `PDIR` SHA-256 Verification**: Eliminated 35,576+ heap allocations in `cmd_verify` using zero-copy `const char*` views, stack formatting, and an `O(N)` already-sorted fast path.
-- **OpenMP Thread-Limit Control & LPT Chunk Scheduling**: Added `decode_thread_limit()` and Longest-Processing-Time chunk scheduling.
-- **Parallel Decode Pipelines**: Parallelized `PMCH` section branch filtering, `lrm_lzma2_decompress`, `exec_x86`, `tar_demux_decode`, `cdc_decode`, and `decode_tar_demux_parts`.
-- **Improved Ultra 96 KB LZMA Probe**: Upgraded the Ultra chunk probe and tightened BSC hijack thresholds (`<= 95%` Ultra / `<= 96%` Normal).
-
-</details>
-
-<details>
-<summary>v1.0.1 Changelog</summary>
-
-- **Adaptive Per-Chunk Codec & LZMA2 Context Selector**: Probes each >= 2 MB chunk using a 96 KB sample across 4 LZMA `(lc, lp, pb)` configurations and `libbsc`.
-- **4-Way Associative Long-Range Matcher (LRM)**: Expanded LRM window to `512 MB` with 4-way slot associativity (`mode >= 3`).
-- **Universal Binary Branch Filter (ELF64 + Mach-O + PE)**: Extended `PMCH` to detect 64-bit little-endian ELF binaries alongside Mach-O and PE `BCJ2`.
-- **Full Multi-Bucket Parallel Pipeline & Solid Normal Blocks**: Runs `TEXT`, `BINARY`, `EXEC_X86`, and `TAR_ARCHIVE` buckets concurrently.
+### v1.0.1
+- Adaptive per-chunk codec/context selector, 512 MB 4-way associative LRM, universal binary branch filter (ELF64 + Mach-O + PE `BCJ2`), and multi-bucket parallel pipeline.
 
 </details>
 
@@ -243,4 +251,5 @@ PRISM is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
 
 - [libbsc](https://github.com/IlyaGrebnov/libbsc) — Apache License 2.0
 - [LZMA SDK](https://github.com/ip7z/7zip) — Public Domain
+- [preflate](https://github.com/deus-libri/preflate) — Apache License 2.0
 - [zlib](https://github.com/madler/zlib) — zlib License

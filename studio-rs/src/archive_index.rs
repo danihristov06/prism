@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DRIVE_FIXED: u32 = 3;
 const CACHE_VERSION: u32 = 1;
-const PRISM_HEADER_LEN: u64 = 28;
+const PRISM_HEADER_LEN: u64 = 36;
 const PRISM_MAGIC: &[u8; 4] = b"PRIS";
 const FLAG_ZSTD: u32 = 1u32 << 15;
 const FOOTER_TAIL_READ_BYTES: u64 = 64 * 1024;
@@ -262,6 +262,9 @@ fn parse_prism_header(hdr: &[u8]) -> Option<PrismHeader> {
         return None;
     }
     let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != 2 {
+        return None;
+    }
     let flags = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     let orig_bytes = u64::from_le_bytes([
         hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
@@ -1329,16 +1332,16 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         let mut f = File::create(path).unwrap();
-        let mut hdr = [0u8; 28];
+        let mut hdr = [0u8; 36];
         hdr[0..4].copy_from_slice(PRISM_MAGIC);
-        hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&2u32.to_le_bytes());
         hdr[8..12].copy_from_slice(&flags.to_le_bytes());
         hdr[12..20].copy_from_slice(&orig_bytes.to_le_bytes());
         hdr[20..28].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         f.write_all(&hdr).unwrap();
         f.write_all(payload).unwrap();
 
-        let mut offset = 28u64 + payload.len() as u64;
+        let mut offset = 36u64 + payload.len() as u64;
         if let Some(pidx) = pidx_bytes {
             f.write_all(pidx).unwrap();
             let mut tr = [0u8; 16];
@@ -1364,7 +1367,7 @@ mod tests {
         let dir = make_temp_dir("pmet");
         let arc_path = dir.join("games_pack.prism");
         let pmet = json!({
-            "prism_version": 1,
+            "prism_version": 2,
             "algorithm": "Parallel LZMA2",
             "flags": 1u32 << 8,
             "orig_bytes": 10000u64,

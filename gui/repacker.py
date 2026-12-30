@@ -411,7 +411,7 @@ def repack_archive_streaming(
         free_init = shutil.disk_usage(drive + os.sep).free
 
         state = {
-            "archive": ap, "mode": mode, "done": [], "written_offset": 32,
+            "archive": ap, "mode": mode, "done": [], "written_offset": 40,
             "part_count": 0, "orig_size": 0, "seen_sha256": {}, "dedup_links": [],
         }
         if os.path.isfile(state_path) and os.path.isfile(building_path):
@@ -424,7 +424,7 @@ def repack_archive_streaming(
                 pass
         else:
             with open(building_path, "wb") as bf:
-                bf.write(b"\x00" * 32)
+                bf.write(b"\x00" * 40)
 
         done_set = set(state.get("done", []))
         done_folders: set[str] = set()
@@ -436,7 +436,7 @@ def repack_archive_streaming(
         all_for_prescan = [[it] for it in items if it["name"] in done_folders] + batches
         cross_sigs, _ = _prescan_cross_sigs(all_for_prescan)
 
-        written_offset = int(state.get("written_offset", 32))
+        written_offset = int(state.get("written_offset", 40))
         part_count = int(state.get("part_count", 0))
         sum_orig_size = int(state.get("orig_size", 0))
         seen_sha256: dict[str, str] = dict(state.get("seen_sha256", {}))
@@ -570,11 +570,25 @@ def repack_archive_streaming(
                     except OSError:
                         pass
 
-        comp_size = written_offset - 28
+        comp_size = written_offset - 36
         with open(building_path, "r+b") as bf:
-            bf.seek(0)
-            bf.write(struct.pack("<4sIIQQ", b"PRIS", 1, FLAG_DIR | FLAG_MULTI_PART, sum_orig_size, comp_size))
+            import zlib
+            # Write part_count at offset 36 BEFORE computing payload CRC32!
+            bf.seek(36)
             bf.write(struct.pack("<I", part_count))
+            bf.seek(36)
+            payload_crc = 0
+            rem = comp_size
+            while rem > 0:
+                chunk = bf.read(min(rem, 4 * 1024 * 1024))
+                if not chunk:
+                    break
+                payload_crc = zlib.crc32(chunk, payload_crc) & 0xFFFFFFFF
+                rem -= len(chunk)
+            hdr32 = struct.pack("<4sIIQQI", b"PRIS", 2, FLAG_DIR | FLAG_MULTI_PART, sum_orig_size, comp_size, payload_crc)
+            hdr_crc = zlib.crc32(hdr32) & 0xFFFFFFFF
+            bf.seek(0)
+            bf.write(hdr32 + struct.pack("<I", hdr_crc))
         os.replace(building_path, final_single)
         v_all = prism.verify_bench(final_single, compute_sha256=True)
         if not v_all.get("ok"):

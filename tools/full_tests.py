@@ -867,14 +867,44 @@ def _suite_g_fast_unified(td):
         rc, out, _ = _run_prism_affined(["x1", r_arc, "a/doc.json", r_x1, "-y"])
         assert rc == 0 and open(r_x1, "rb").read() == small_json, f"prism x1 repack L{lvl} failed: {out}"
 
-    # Backward compatibility: decode a v2.0.8 L1 archive with the current binary if available
-    v208_bin = r"C:\Users\dani\.gemini\antigravity-cli\brain\21d263a4-4cde-4911-a07e-237f1e1494ad\scratch\prism_v208_baseline.exe"
-    if os.path.exists(v208_bin):
-        v208_arc = os.path.join(td, "v208_l1_compat.prism")
-        r_v = subprocess.run([v208_bin, "c", "--level", "1", "--threads", "4", "-y", fdir, v208_arc], capture_output=True, text=True)
-        assert r_v.returncode == 0, f"v208 compress failed: {r_v.stdout} {r_v.stderr}"
-        rc, out, _ = _run_prism_affined(["t", v208_arc, "--sha256"])
-        assert rc == 0, f"v208 archive verify failed on iter5 binary: {out}"
+    # Format v2 checks: (1) reject legacy v1 archives cleanly, (2) FIPS 180-4 SHA-256 parity, (3) BUCKET_STORE raw bit-flip rejection
+    import struct as _struct, hashlib as _hashlib, json as _json
+    v1_arc = os.path.join(td, "legacy_v1_reject.prism")
+    with open(v1_arc, "wb") as vf:
+        vf.write(b"PRIS" + _struct.pack("<IIQQ", 1, 0, 10, 10) + (b"\x00" * 10))
+    rc_v1, out_v1, _ = _run_prism_affined(["t", v1_arc, "--sha256"])
+    assert rc_v1 != 0, "Legacy v1 archive MUST be rejected by Format v2!"
+    assert "v1" in out_v1.lower() or "format v2" in out_v1.lower(), f"Expected v1 rejection msg, got: {out_v1}"
+
+    # FIPS 180-4 SHA-256 parity (tests SHA-NI fix!)
+    for label, payload in [("abc", b"abc"), ("rand1m", os.urandom(1024 * 1024))]:
+        sf = os.path.join(td, f"fips_{label}.bin")
+        sa = os.path.join(td, f"fips_{label}.prism")
+        with open(sf, "wb") as f:
+            f.write(payload)
+        rc_c, out_c, _ = _run_prism_affined(["c", "--level", "1", "-y", sf, sa])
+        assert rc_c == 0, f"FIPS compress failed ({label}): {out_c}"
+        rc_t, out_t, _ = _run_prism_affined(["t", sa, "--sha256"])
+        assert rc_t == 0, f"FIPS verify failed ({label}): {out_t}"
+        vj = next((_json.loads(ln.split("\t", 1)[1]) for ln in out_t.splitlines() if ln.startswith("VERIFY_JSON\t")), {})
+        want = _hashlib.sha256(payload).hexdigest()
+        assert vj.get("sha256") == want, f"SHA-256 FIPS mismatch ({label}): got={vj.get('sha256')} want={want}"
+
+    # BUCKET_STORE raw bit-flip MUST fail with rc != 0 (0 crash!)
+    bs_dir = os.path.join(td, "bs_flip_dir")
+    os.makedirs(bs_dir, exist_ok=True)
+    with open(os.path.join(bs_dir, "incomp.bin"), "wb") as f:
+        f.write(os.urandom(2 * 1024 * 1024))
+    bs_arc = os.path.join(td, "bs_flip.prism")
+    bs_bad = os.path.join(td, "bs_flip_bad.prism")
+    rc_bsc, _, _ = _run_prism_affined(["c", "--level", "5", "-y", bs_dir, bs_arc])
+    assert rc_bsc == 0, "BUCKET_STORE compress failed"
+    raw_bs = bytearray(open(bs_arc, "rb").read())
+    raw_bs[len(raw_bs) - 64] ^= 0x80
+    open(bs_bad, "wb").write(raw_bs)
+    rc_bt, _, _ = _run_prism_affined(["t", bs_bad, "--sha256"])
+    rc_bd, _, _ = _run_prism_affined(["d", bs_bad, os.path.join(td, "bs_bad_ext"), "-y"])
+    assert rc_bt != 0 and rc_bd != 0, f"BUCKET_STORE bit-flip was NOT rejected! t={rc_bt} d={rc_bd}"
 
     results["fast_unified_l2_single_repack"] = {
         "ok": True,

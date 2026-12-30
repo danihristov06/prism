@@ -18,7 +18,7 @@
     "edge_unicode_dir": {
       "ok": true,
       "orig_bytes": 4200,
-      "comp_bytes": 763,
+      "comp_bytes": 850,
       "enc_ms": 75.7,
       "dec_ms": 73.7
     },
@@ -147,7 +147,7 @@
     "edge_deep_path": {
       "ok": true,
       "orig_bytes": 8400,
-      "comp_bytes": 382,
+      "comp_bytes": 469,
       "enc_ms": 184.8
     },
     "repack_zip_stream": {
@@ -189,7 +189,7 @@
     "cli_qa_unicode_device_help": {
       "ok": true,
       "orig_bytes": 20584,
-      "comp_bytes": 714,
+      "comp_bytes": 786,
       "enc_ms": 687.2
     },
     "fmt_sourcemap_roundtrip": {
@@ -202,7 +202,7 @@
     "fmt_pe_split_roundtrip": {
       "ok": true,
       "orig_bytes": 3836430,
-      "comp_bytes": 1284739,
+      "comp_bytes": 1302721,
       "ratio_pct": 33.49,
       "enc_ms": 2098.6
     },
