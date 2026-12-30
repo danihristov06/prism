@@ -16,6 +16,7 @@
 #include "zlib.h"
 #include "preflate.h"
 #include "prism_buf.hpp"
+#include "prism_gpu.hpp"
 
 namespace prism::precond {
 
@@ -65,6 +66,7 @@ enum TarBucketId : uint8_t {
 
 struct TarDemuxResult {
     bool applied = false;
+    bool png_psfp_dominant = false;
     uint64_t orig_size = 0;
     ByteVec meta_stream;
     ByteVec buckets[BUCKET_COUNT];
@@ -252,10 +254,25 @@ inline void generate_gear_table(uint64_t gear[256]) {
     }
 }
 
-// Fast 64-bit hash for CDC chunk deduplication (8 bytes at a time)
+// Fast 64-bit ILP hash for CDC chunk deduplication (32 bytes at a time)
 inline uint64_t hash_bytes(const uint8_t* p, size_t len) {
-    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(len) * 0xbf58476d1ce4e5b9ULL);
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(len) * 0xbf58476d1ce4e5b9ULL);
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL + len;
+    uint64_t h2 = 0x94d049bb133111ebULL ^ len;
+    uint64_t h3 = 0x517cc1b727220a95ULL - len;
     size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, p + i + 0, 8);
+        std::memcpy(&w1, p + i + 8, 8);
+        std::memcpy(&w2, p + i + 16, 8);
+        std::memcpy(&w3, p + i + 24, 8);
+        h0 = (h0 ^ w0) * 0xbf58476d1ce4e5b9ULL;
+        h1 = (h1 ^ w1) * 0x94d049bb133111ebULL;
+        h2 = (h2 ^ w2) * 0x9e3779b97f4a7c15ULL;
+        h3 = (h3 ^ w3) * 0x517cc1b727220a95ULL;
+    }
+    uint64_t h = (h0 ^ (h0 >> 30)) ^ (h1 ^ (h1 >> 27)) ^ (h2 ^ (h2 >> 31)) ^ (h3 ^ (h3 >> 29));
     for (; i + 8 <= len; i += 8) {
         uint64_t w;
         std::memcpy(&w, p + i, 8);
@@ -453,21 +470,102 @@ inline CdcResult cdc_encode(const uint8_t* data, size_t len) {
     chunk_lengths.reserve(est_chunks);
     chunk_ptrs.reserve(est_chunks);
 
-    size_t start = 0;
-    while (start < len) {
-        size_t end = std::min(start + MIN_CHUNK, len);
-        uint64_t h = 0;
-        while (end < len && (end - start < MAX_CHUNK)) {
-            h = (h << 1) + gear[data[end]];
-            end++;
-            if ((h & TARGET_MASK) == 0) {
-                break;
+    // Parallel / GPU Gear mask scan for >= 8 MiB buffers (100% bit-exact with serial loop).
+    std::vector<uint32_t> hit_words;
+    bool use_hit_words = false;
+    if (len >= (8ULL << 20)) {
+        const size_t num_words = (len + 31ULL) / 32ULL;
+        hit_words.assign(num_words, 0u);
+        use_hit_words = prism::gpu::PrismGpu::instance().gear_mask_scan(
+            data, len, gear.data(), TARGET_MASK, hit_words.data());
+#ifdef _OPENMP
+        if (!use_hit_words && !omp_in_parallel() && len >= (16ULL << 20)) {
+            const uint64_t* gtbl = gear.data();
+            const int64_t nw_i64 = static_cast<int64_t>(num_words);
+            #pragma omp parallel for schedule(static)
+            for (int64_t gid = 0; gid < nw_i64; ++gid) {
+                const size_t s = static_cast<size_t>(gid) << 5;
+                const size_t w0 = (s >= 64) ? (s - 64) : 0;
+                uint64_t hw = 0;
+                for (size_t p = w0; p < s; ++p) {
+                    hw = (hw << 1) + gtbl[data[p]];
+                }
+                const size_t e = std::min(s + 32, len);
+                uint32_t word = 0u;
+                const uint32_t n = static_cast<uint32_t>(e - s);
+                for (uint32_t k = 0; k < n; ++k) {
+                    hw = (hw << 1) + gtbl[data[s + k]];
+                    if ((hw & TARGET_MASK) == 0) {
+                        word |= (1u << k);
+                    }
+                }
+                hit_words[static_cast<size_t>(gid)] = word;
             }
+            use_hit_words = true;
         }
-        size_t chunk_len = end - start;
-        chunk_lengths.push_back(static_cast<uint32_t>(chunk_len));
-        chunk_ptrs.push_back(data + start);
-        start = end;
+#endif
+    }
+
+    size_t start = 0;
+    if (use_hit_words) {
+        while (start < len) {
+            size_t scan_start = std::min(start + MIN_CHUNK, len);
+            size_t max_end = std::min(start + MAX_CHUNK, len);
+            size_t end = scan_start;
+            uint64_t h = 0;
+            bool found = false;
+            // First 11 bytes after MIN_CHUNK use h reset to 0 (TARGET_MASK = 0x7FF is 11 bits).
+            const size_t warm_end = std::min(scan_start + 11, max_end);
+            while (end < warm_end) {
+                h = (h << 1) + gear[data[end]];
+                end++;
+                if ((h & TARGET_MASK) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && end < max_end) {
+                // For pos >= scan_start + 11, (h & 0x7FF) matches global Gear hash bit-for-bit.
+                size_t p = end;
+                while (p < max_end) {
+                    const size_t wi = p >> 5;
+                    const uint32_t bit = static_cast<uint32_t>(p & 31);
+                    uint32_t w = hit_words[wi] & (~0u << bit);
+                    if (w != 0) {
+                        const size_t hit = (wi << 5) + static_cast<size_t>(__builtin_ctz(w));
+                        if (hit < max_end) {
+                            end = hit + 1;
+                            found = true;
+                        } else {
+                            end = max_end;
+                        }
+                        break;
+                    }
+                    p = (wi + 1) << 5;
+                }
+                if (!found) end = max_end;
+            }
+            size_t chunk_len = end - start;
+            chunk_lengths.push_back(static_cast<uint32_t>(chunk_len));
+            chunk_ptrs.push_back(data + start);
+            start = end;
+        }
+    } else {
+        while (start < len) {
+            size_t end = std::min(start + MIN_CHUNK, len);
+            uint64_t h = 0;
+            while (end < len && (end - start < MAX_CHUNK)) {
+                h = (h << 1) + gear[data[end]];
+                end++;
+                if ((h & TARGET_MASK) == 0) {
+                    break;
+                }
+            }
+            size_t chunk_len = end - start;
+            chunk_lengths.push_back(static_cast<uint32_t>(chunk_len));
+            chunk_ptrs.push_back(data + start);
+            start = end;
+        }
     }
 
     struct UniqueChunkInfo {
@@ -821,6 +919,7 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
 
         struct LrmSlot64 {
             uint64_t p[2] = {~0ULL, ~0ULL};
+            uint32_t fp[2] = {0u, 0u};
         };
         std::vector<LrmSlot64> ht(HT_SIZE);
         std::vector<LitSpan> lit_spans;
@@ -836,82 +935,183 @@ inline LrmResult lrm_encode(const uint8_t* data, size_t len, int mode = 0, size_
         }
         pos = 32;
 
-        while (pos + MIN_MATCH_FAR <= len) {
-            h = (h << 1) + gear[data[pos]];
-            if ((h & SAMPLE_MASK) == 0) {
-                size_t slot_idx = static_cast<size_t>((h >> 7) & HT_MASK);
-                LrmSlot64& sl = ht[slot_idx];
-                uint64_t cands[2] = { sl.p[0], sl.p[1] };
-                sl.p[1] = sl.p[0];
-                sl.p[0] = static_cast<uint64_t>(pos);
-
-                size_t best_mlen = 0;
-                size_t best_m_start = 0, best_p_start = 0, best_m_end = 0;
-                for (int ci = 0; ci < 2; ++ci) {
-                    uint64_t prev_u64 = cands[ci];
-                    if (prev_u64 == ~0ULL) continue;
-                    size_t prev = static_cast<size_t>(prev_u64);
-                    size_t dist0 = pos - prev;
-                    if (prev >= pos || dist0 < MIN_DIST || dist0 > MAX_DIST ||
-                        prev + 8 > len || pos + 8 > len ||
-                        std::memcmp(data + prev, data + pos, 8) != 0) {
-                        continue;
+        const size_t scan_limit = (len >= MIN_MATCH_FAR) ? (len - MIN_MATCH_FAR + 1) : 0;
+        std::vector<uint32_t> hit_words;
+        bool use_hit_words = false;
+        if (len >= (8ULL << 20)) {
+            const size_t num_words = (len + 31ULL) / 32ULL;
+            hit_words.assign(num_words, 0u);
+            use_hit_words = prism::gpu::PrismGpu::instance().gear_mask_scan(
+                data, len, gear.data(), SAMPLE_MASK, hit_words.data());
+#ifdef _OPENMP
+            if (!use_hit_words && !omp_in_parallel() && len >= (16ULL << 20)) {
+                const uint64_t* gtbl = gear.data();
+                const int64_t nw_i64 = static_cast<int64_t>(num_words);
+                #pragma omp parallel for schedule(static)
+                for (int64_t gid = 0; gid < nw_i64; ++gid) {
+                    const size_t s = static_cast<size_t>(gid) << 5;
+                    const size_t w0 = (s >= 64) ? (s - 64) : 0;
+                    uint64_t hw = 0;
+                    for (size_t p = w0; p < s; ++p) {
+                        hw = (hw << 1) + gtbl[data[p]];
                     }
-                    size_t m_start = pos;
-                    size_t p_start = prev;
-                    while (m_start > anchor && p_start > 0 && data[m_start - 1] == data[p_start - 1]) {
-                        --m_start;
-                        --p_start;
-                    }
-                    size_t m_end = pos + 8;
-                    size_t p_end = prev + 8;
-                    while (m_end + 8 <= len) {
-                        uint64_t a, b;
-                        std::memcpy(&a, data + p_end, 8);
-                        std::memcpy(&b, data + m_end, 8);
-                        if (a != b) {
-                            size_t adv = static_cast<size_t>(__builtin_ctzll(a ^ b) >> 3);
-                            m_end += adv;
-                            p_end += adv;
-                            break;
+                    const size_t e = std::min(s + 32, len);
+                    uint32_t word = 0u;
+                    const uint32_t n = static_cast<uint32_t>(e - s);
+                    for (uint32_t k = 0; k < n; ++k) {
+                        hw = (hw << 1) + gtbl[data[s + k]];
+                        if ((hw & SAMPLE_MASK) == 0) {
+                            word |= (1u << k);
                         }
-                        m_end += 8;
-                        p_end += 8;
                     }
-                    while (m_end < len && data[p_end] == data[m_end]) {
-                        ++m_end;
-                        ++p_end;
-                    }
-                    size_t mlen = m_end - m_start;
-                    size_t req = (dist0 >= FAR_DIST) ? MIN_MATCH_FAR : MIN_MATCH_LOCAL;
-                    if (mlen >= req && mlen > best_mlen) {
-                        best_mlen = mlen;
-                        best_m_start = m_start;
-                        best_p_start = p_start;
-                        best_m_end = m_end;
-                    }
+                    hit_words[static_cast<size_t>(gid)] = word;
                 }
-                if (best_mlen > 0) {
-                    size_t lit_len = best_m_start - anchor;
-                    size_t dist = best_m_start - best_p_start;
-                    write_leb128(res.tokens, static_cast<uint64_t>(lit_len));
-                    write_leb128(res.tokens, static_cast<uint64_t>(dist));
-                    write_leb128(res.tokens, static_cast<uint64_t>(best_mlen));
-                    if (lit_len > 0) {
-                        lit_spans.push_back(LitSpan{anchor, lit_len});
-                        total_lit_bytes += lit_len;
-                    }
-                    anchor = best_m_end;
-                    pos = best_m_end;
-                    h = 0;
-                    size_t warm_start = (pos >= 32) ? (pos - 32) : 0;
-                    for (size_t wi = warm_start; wi < pos; ++wi) {
-                        h = (h << 1) + gear[data[wi]];
-                    }
+                use_hit_words = true;
+            }
+#endif
+        }
+
+        auto process_lrm4_hit = [&](size_t hit_pos, uint64_t hit_h) -> size_t {
+            if (hit_pos + 8 > len) return 0;
+            uint64_t w8;
+            std::memcpy(&w8, data + hit_pos, 8);
+            uint32_t cur_fp = static_cast<uint32_t>((w8 * 0x9e3779b97f4a7c15ULL) >> 32);
+
+            size_t slot_idx = static_cast<size_t>((hit_h >> 7) & HT_MASK);
+            LrmSlot64& sl = ht[slot_idx];
+            uint64_t cands[2] = { sl.p[0], sl.p[1] };
+            uint32_t cfp[2]   = { sl.fp[0], sl.fp[1] };
+            sl.p[1] = sl.p[0];   sl.p[0] = static_cast<uint64_t>(hit_pos);
+            sl.fp[1] = sl.fp[0]; sl.fp[0] = cur_fp;
+
+            size_t best_mlen = 0;
+            size_t best_m_start = 0, best_p_start = 0, best_m_end = 0;
+            for (int ci = 0; ci < 2; ++ci) {
+                uint64_t prev_u64 = cands[ci];
+                if (prev_u64 == ~0ULL || cfp[ci] != cur_fp) continue;
+                size_t prev = static_cast<size_t>(prev_u64);
+                size_t dist0 = hit_pos - prev;
+                if (prev >= hit_pos || dist0 < MIN_DIST || dist0 > MAX_DIST || prev + 8 > len) {
                     continue;
                 }
+                uint64_t pw8;
+                std::memcpy(&pw8, data + prev, 8);
+                if (pw8 != w8) {
+                    continue;
+                }
+                size_t m_start = hit_pos;
+                size_t p_start = prev;
+                while (m_start > anchor && p_start > 0 && data[m_start - 1] == data[p_start - 1]) {
+                    --m_start;
+                    --p_start;
+                }
+                size_t m_end = hit_pos + 8;
+                size_t p_end = prev + 8;
+#ifdef __AVX2__
+                while (m_end + 32 <= len) {
+                    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + p_end));
+                    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + m_end));
+                    uint32_t eq = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)));
+                    if (eq != 0xFFFFFFFFu) {
+                        size_t adv = static_cast<size_t>(__builtin_ctz(~eq));
+                        m_end += adv;
+                        p_end += adv;
+                        goto lrm4_match_done;
+                    }
+                    m_end += 32;
+                    p_end += 32;
+                }
+#endif
+                while (m_end + 8 <= len) {
+                    uint64_t a, b;
+                    std::memcpy(&a, data + p_end, 8);
+                    std::memcpy(&b, data + m_end, 8);
+                    if (a != b) {
+                        size_t adv = static_cast<size_t>(__builtin_ctzll(a ^ b) >> 3);
+                        m_end += adv;
+                        p_end += adv;
+                        break;
+                    }
+                    m_end += 8;
+                    p_end += 8;
+                }
+                while (m_end < len && data[p_end] == data[m_end]) {
+                    ++m_end;
+                    ++p_end;
+                }
+#ifdef __AVX2__
+lrm4_match_done:
+#endif
+                size_t mlen = m_end - m_start;
+                size_t req = (dist0 >= FAR_DIST) ? MIN_MATCH_FAR : MIN_MATCH_LOCAL;
+                if (mlen >= req && mlen > best_mlen) {
+                    best_mlen = mlen;
+                    best_m_start = m_start;
+                    best_p_start = p_start;
+                    best_m_end = m_end;
+                }
             }
-            ++pos;
+            if (best_mlen > 0) {
+                size_t lit_len = best_m_start - anchor;
+                size_t dist = best_m_start - best_p_start;
+                write_leb128(res.tokens, static_cast<uint64_t>(lit_len));
+                write_leb128(res.tokens, static_cast<uint64_t>(dist));
+                write_leb128(res.tokens, static_cast<uint64_t>(best_mlen));
+                if (lit_len > 0) {
+                    lit_spans.push_back(LitSpan{anchor, lit_len});
+                    total_lit_bytes += lit_len;
+                }
+                anchor = best_m_end;
+                return best_m_end;
+            }
+            return 0;
+        };
+
+        if (use_hit_words) {
+            const size_t num_words = hit_words.size();
+            size_t wi = pos >> 5;
+            uint32_t w = (wi < num_words) ? (hit_words[wi] & (~0u << static_cast<uint32_t>(pos & 31))) : 0u;
+            while (pos < scan_limit && wi < num_words) {
+                if (w == 0u) {
+                    ++wi;
+                    if (wi >= num_words || (wi << 5) >= scan_limit) break;
+                    w = hit_words[wi];
+                    continue;
+                }
+                uint32_t bit = static_cast<uint32_t>(__builtin_ctz(w));
+                w &= (w - 1u);
+                size_t hit_pos = (wi << 5) + bit;
+                if (hit_pos >= scan_limit) break;
+                // Recompute low 27 bits of h (bits 0..26 cover SAMPLE_MASK (7) + HT_BITS (20)).
+                uint64_t hh = 0;
+                const size_t w0 = (hit_pos >= 26) ? (hit_pos - 26) : 0;
+                for (size_t p = w0; p <= hit_pos; ++p) {
+                    hh = (hh << 1) + gear[data[p]];
+                }
+                size_t jump_to = process_lrm4_hit(hit_pos, hh);
+                if (jump_to > 0) {
+                    pos = jump_to;
+                    wi = pos >> 5;
+                    w = (wi < num_words) ? (hit_words[wi] & (~0u << static_cast<uint32_t>(pos & 31))) : 0u;
+                }
+            }
+        } else {
+            while (pos + MIN_MATCH_FAR <= len) {
+                h = (h << 1) + gear[data[pos]];
+                if ((h & SAMPLE_MASK) == 0) {
+                    size_t jump_to = process_lrm4_hit(pos, h);
+                    if (jump_to > 0) {
+                        pos = jump_to;
+                        h = 0;
+                        size_t warm_start = (pos >= 32) ? (pos - 32) : 0;
+                        for (size_t wi = warm_start; wi < pos; ++wi) {
+                            h = (h << 1) + gear[data[wi]];
+                        }
+                        continue;
+                    }
+                }
+                ++pos;
+            }
         }
         if (anchor < len) {
             size_t tail_len = len - anchor;
@@ -1358,45 +1558,47 @@ inline StrideResult stride_encode(const uint8_t* data, size_t len) {
     std::memcpy(out_base, data, head_copy);
 
     constexpr size_t BLOCK_RECS = 4096;
-    std::vector<uint8_t> block_tmp(BLOCK_RECS * S);
-    size_t r_start = 1;
-    while (r_start < records) {
-        size_t r_count = std::min(BLOCK_RECS, records - r_start);
-        for (size_t r = 0; r < r_count; ++r) {
-            size_t rec_off = S + (r_start + r) * S;
-            const uint8_t* src = data + rec_off;
-            const uint8_t* prev_src = data + rec_off - S;
-            uint8_t* dst = block_tmp.data() + r * S;
-            std::memcpy(dst, src, S);
-            for (size_t q = 0; q < n_qwords && q < 8; ++q) {
-                if ((qword_mask >> q) & 1u) {
-                    write_le64(dst + q * 8, read_le64(src + q * 8) - read_le64(prev_src + q * 8));
-                }
-            }
-            for (size_t d = 2; d < n_dwords && d < 16; ++d) {
-                if ((dword_mask >> d) & 1u) {
-                    uint32_t diff32 = read_le32(src + d * 4) - read_le32(prev_src + d * 4);
-                    std::memcpy(dst + d * 4, &diff32, 4);
-                }
-            }
-            if (byte_mask) {
-                uint64_t m = byte_mask;
-                while (m) {
-                    int b = __builtin_ctzll(m);
-                    m &= m - 1;
-                    dst[b] = static_cast<uint8_t>(src[b] - prev_src[b]);
-                }
-            }
-        }
-        uint8_t* block_out = out_base + S + r_start * S;
-        for (size_t col = 0; col < S; ++col) {
-            uint8_t* col_dst = block_out + col * r_count;
-            const uint8_t* col_src = block_tmp.data() + col;
+    if (!prism::gpu::PrismGpu::instance().stride_enc(data, len, out_base, records, static_cast<uint32_t>(S), qword_mask, dword_mask, byte_mask)) {
+        std::vector<uint8_t> block_tmp(BLOCK_RECS * S);
+        size_t r_start = 1;
+        while (r_start < records) {
+            size_t r_count = std::min(BLOCK_RECS, records - r_start);
             for (size_t r = 0; r < r_count; ++r) {
-                col_dst[r] = col_src[r * S];
+                size_t rec_off = S + (r_start + r) * S;
+                const uint8_t* src = data + rec_off;
+                const uint8_t* prev_src = data + rec_off - S;
+                uint8_t* dst = block_tmp.data() + r * S;
+                std::memcpy(dst, src, S);
+                for (size_t q = 0; q < n_qwords && q < 8; ++q) {
+                    if ((qword_mask >> q) & 1u) {
+                        write_le64(dst + q * 8, read_le64(src + q * 8) - read_le64(prev_src + q * 8));
+                    }
+                }
+                for (size_t d = 2; d < n_dwords && d < 16; ++d) {
+                    if ((dword_mask >> d) & 1u) {
+                        uint32_t diff32 = read_le32(src + d * 4) - read_le32(prev_src + d * 4);
+                        std::memcpy(dst + d * 4, &diff32, 4);
+                    }
+                }
+                if (byte_mask) {
+                    uint64_t m = byte_mask;
+                    while (m) {
+                        int b = __builtin_ctzll(m);
+                        m &= m - 1;
+                        dst[b] = static_cast<uint8_t>(src[b] - prev_src[b]);
+                    }
+                }
             }
+            uint8_t* block_out = out_base + S + r_start * S;
+            for (size_t col = 0; col < S; ++col) {
+                uint8_t* col_dst = block_out + col * r_count;
+                const uint8_t* col_src = block_tmp.data() + col;
+                for (size_t r = 0; r < r_count; ++r) {
+                    col_dst[r] = col_src[r * S];
+                }
+            }
+            r_start += r_count;
         }
-        r_start += r_count;
     }
 
     size_t encoded_end = S + records * S;
@@ -1433,43 +1635,63 @@ inline bool stride_decode(const uint8_t* in, size_t in_len, uint64_t orig_size,
         size_t n_dwords = S / 4;
 
         constexpr size_t BLOCK_RECS = 4096;
-        size_t num_blocks = (records - 1 + BLOCK_RECS - 1) / BLOCK_RECS;
-        #pragma omp parallel for schedule(static) if(num_blocks >= 4)
-        for (int bi = 0; bi < static_cast<int>(num_blocks); ++bi) {
-            size_t r_start = 1 + static_cast<size_t>(bi) * BLOCK_RECS;
-            size_t r_count = std::min(BLOCK_RECS, records - r_start);
-            const uint8_t* block_in = p_in + S + r_start * S;
-            uint8_t* block_out = out.data() + S + r_start * S;
-            for (size_t col = 0; col < S; ++col) {
-                const uint8_t* col_src = block_in + col * r_count;
-                uint8_t* col_dst = block_out + col;
-                for (size_t r = 0; r < r_count; ++r) {
-                    col_dst[r * S] = col_src[r];
+        if (!prism::gpu::PrismGpu::instance().stride_dec(p_in, static_cast<size_t>(orig_size), out.data(), records, static_cast<uint32_t>(S))) {
+            size_t num_blocks = (records - 1 + BLOCK_RECS - 1) / BLOCK_RECS;
+            #pragma omp parallel for schedule(static) if(num_blocks >= 4)
+            for (int bi = 0; bi < static_cast<int>(num_blocks); ++bi) {
+                size_t r_start = 1 + static_cast<size_t>(bi) * BLOCK_RECS;
+                size_t r_count = std::min(BLOCK_RECS, records - r_start);
+                const uint8_t* block_in = p_in + S + r_start * S;
+                uint8_t* block_out = out.data() + S + r_start * S;
+                constexpr size_t TILE_R = 32;
+                uint8_t tile[TILE_R][128];
+                for (size_t rt = 0; rt < r_count; rt += TILE_R) {
+                    size_t tr = std::min(TILE_R, r_count - rt);
+                    for (size_t col = 0; col < S; ++col) {
+                        const uint8_t* col_src = block_in + col * r_count + rt;
+                        for (size_t r = 0; r < tr; ++r) {
+                            tile[r][col] = col_src[r];
+                        }
+                    }
+                    for (size_t r = 0; r < tr; ++r) {
+                        std::memcpy(block_out + (rt + r) * S, tile[r], S);
+                    }
                 }
             }
         }
 
-        for (size_t r = 1; r < records; ++r) {
-            size_t rec_off = S + r * S;
-            uint8_t* out_rec = out.data() + rec_off;
-            const uint8_t* prev_rec = out_rec - S;
-            for (size_t q = 0; q < n_qwords && q < 8; ++q) {
-                if ((qword_mask >> q) & 1u) {
-                    write_le64(out_rec + q * 8, read_le64(prev_rec + q * 8) + read_le64(out_rec + q * 8));
+        for (size_t q = 0; q < n_qwords && q < 8; ++q) {
+            if ((qword_mask >> q) & 1u) {
+                const size_t off = q * 8;
+                uint64_t acc = read_le64(out.data() + S + off);
+                for (size_t r = 1; r < records; ++r) {
+                    uint8_t* cur = out.data() + (S + r * S) + off;
+                    acc += read_le64(cur);
+                    write_le64(cur, acc);
                 }
             }
-            for (size_t d = 2; d < n_dwords && d < 16; ++d) {
-                if ((dword_mask >> d) & 1u) {
-                    uint32_t cur32 = read_le32(prev_rec + d * 4) + read_le32(out_rec + d * 4);
-                    std::memcpy(out_rec + d * 4, &cur32, 4);
+        }
+        for (size_t d = 2; d < n_dwords && d < 16; ++d) {
+            if ((dword_mask >> d) & 1u) {
+                const size_t off = d * 4;
+                uint32_t acc = read_le32(out.data() + S + off);
+                for (size_t r = 1; r < records; ++r) {
+                    uint8_t* cur = out.data() + (S + r * S) + off;
+                    acc += read_le32(cur);
+                    std::memcpy(cur, &acc, 4);
                 }
             }
-            if (byte_mask) {
-                uint64_t m = byte_mask;
-                while (m) {
-                    int b = __builtin_ctzll(m);
-                    m &= m - 1;
-                    out_rec[b] = static_cast<uint8_t>(out_rec[b] + prev_rec[b]);
+        }
+        if (byte_mask) {
+            uint64_t m = byte_mask;
+            while (m) {
+                int b = __builtin_ctzll(m);
+                m &= m - 1;
+                uint8_t acc = out[S + static_cast<size_t>(b)];
+                for (size_t r = 1; r < records; ++r) {
+                    uint8_t& cur = out[(S + r * S) + static_cast<size_t>(b)];
+                    acc = static_cast<uint8_t>(acc + cur);
+                    cur = acc;
                 }
             }
         }
@@ -1935,9 +2157,8 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                 }
             }
             if (!verified[i].valid && !cand.is_zlib && cand.idat_chunk_lens.empty() && cand.usize <= (all_levels ? (128ULL * 1024 * 1024) : (8ULL * 1024 * 1024))) {
-                std::vector<unsigned char> comp_in(data + cand.data_off, data + cand.data_off + cand.csize);
                 std::vector<unsigned char> unpacked, recon_meta;
-                if (preflate_decode(unpacked, recon_meta, comp_in) &&
+                if (preflate_decode(unpacked, recon_meta, data + cand.data_off, cand.csize) &&
                     unpacked.size() == cand.usize &&
                     recon_meta.size() < cand.csize / 2 &&
                     crc32(0L, unpacked.data(), static_cast<uInt>(unpacked.size())) == cand.crc) {
@@ -1952,9 +2173,8 @@ inline ZipPrecompResult zip_precomp_encode(const uint8_t* data, size_t len, bool
                     }
                 }
             } else if (!verified[i].valid && cand.is_zlib && cand.idat_chunk_lens.empty() && cand.csize > 6 && cand.usize <= (all_levels ? (64ULL * 1024 * 1024) : (8ULL * 1024 * 1024))) {
-                std::vector<unsigned char> comp_in(data + cand.data_off + 2, data + cand.data_off + cand.csize - 4);
                 std::vector<unsigned char> unpacked, recon_meta;
-                if (preflate_decode(unpacked, recon_meta, comp_in) &&
+                if (preflate_decode(unpacked, recon_meta, data + cand.data_off + 2, cand.csize - 6) &&
                     unpacked.size() == cand.usize &&
                     recon_meta.size() + 2 < cand.csize / 2) {
                     uLong adl = adler32(1L, unpacked.data(), static_cast<uInt>(unpacked.size()));
@@ -2157,11 +2377,12 @@ inline bool zip_precomp_decode(const uint8_t* transformed, size_t tr_len,
         const auto& chunk_lens = patch_idat_lens[info.patch_idx];
         if (is_preflate) {
             bool is_zlib_pf = (info.level & 0x10u) != 0;
-            std::vector<unsigned char> unpacked_in(transformed + info.tr_raw_src, transformed + info.tr_raw_src + info.uncomp_len);
+            const unsigned char* unpacked_ptr = transformed + info.tr_raw_src;
+            const size_t unpacked_sz = info.uncomp_len;
             const auto& pm = patch_preflate_meta[info.patch_idx];
             if (!is_zlib_pf) {
                 std::vector<unsigned char> re_comp;
-                if (!preflate_reencode(re_comp, pm, unpacked_in) ||
+                if (!preflate_reencode(re_comp, pm, unpacked_ptr, unpacked_sz) ||
                     re_comp.size() != info.orig_comp_len) {
                     #pragma omp atomic write
                     decode_ok = false;
@@ -2171,7 +2392,7 @@ inline bool zip_precomp_decode(const uint8_t* transformed, size_t tr_len,
             } else {
                 std::vector<unsigned char> re_comp;
                 if (pm.size() < 2 || info.orig_comp_len <= 6 ||
-                    !preflate_reencode(re_comp, std::vector<unsigned char>(pm.begin() + 2, pm.end()), unpacked_in) ||
+                    !preflate_reencode(re_comp, pm.data() + 2, pm.size() - 2, unpacked_ptr, unpacked_sz) ||
                     re_comp.size() != info.orig_comp_len - 6) {
                     #pragma omp atomic write
                     decode_ok = false;
@@ -2180,7 +2401,7 @@ inline bool zip_precomp_decode(const uint8_t* transformed, size_t tr_len,
                     dst[0] = pm[0];
                     dst[1] = pm[1];
                     std::memcpy(dst + 2, re_comp.data(), re_comp.size());
-                    uLong adl = adler32(1L, unpacked_in.data(), static_cast<uInt>(unpacked_in.size()));
+                    uLong adl = adler32(1L, unpacked_ptr, static_cast<uInt>(unpacked_sz));
                     uint8_t* adl_dst = dst + info.orig_comp_len - 4;
                     adl_dst[0] = static_cast<uint8_t>((adl >> 24) & 0xFF);
                     adl_dst[1] = static_cast<uint8_t>((adl >> 16) & 0xFF);
@@ -2710,15 +2931,17 @@ inline MediaFilterResult pcm16_delta_encode(const uint8_t* data, size_t len) {
     uint8_t* hi = lo + (pcm_bytes / 2);
     const uint8_t* src = data + data_off;
 
-    int16_t prev[2] = {0, 0};
-    for (size_t f = 0; f < num_frames; ++f) {
-        for (uint16_t ch = 0; ch < num_ch; ++ch) {
-            int16_t s = static_cast<int16_t>(read_le16(src + (f * num_ch + ch) * 2));
-            uint16_t d = static_cast<uint16_t>(s - prev[ch]);
-            prev[ch] = s;
-            size_t idx = f * num_ch + ch;
-            lo[idx] = static_cast<uint8_t>(d & 0xFF);
-            hi[idx] = static_cast<uint8_t>((d >> 8) & 0xFF);
+    if (!prism::gpu::PrismGpu::instance().pcm16_delta_enc(src, lo, num_frames * num_ch, num_ch)) {
+        int16_t prev[2] = {0, 0};
+        for (size_t f = 0; f < num_frames; ++f) {
+            for (uint16_t ch = 0; ch < num_ch; ++ch) {
+                int16_t s = static_cast<int16_t>(read_le16(src + (f * num_ch + ch) * 2));
+                uint16_t d = static_cast<uint16_t>(s - prev[ch]);
+                prev[ch] = s;
+                size_t idx = f * num_ch + ch;
+                lo[idx] = static_cast<uint8_t>(d & 0xFF);
+                hi[idx] = static_cast<uint8_t>((d >> 8) & 0xFF);
+            }
         }
     }
     if (tail_len > 0) {
@@ -2747,14 +2970,54 @@ inline bool pcm16_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec)
     size_t num_frames = pcm_bytes / (static_cast<size_t>(num_ch) * 2);
     uint8_t* pcm_dst = dst + data_off;
 
-    int16_t prev[2] = {0, 0};
-    for (size_t f = 0; f < num_frames; ++f) {
-        for (uint16_t ch = 0; ch < num_ch; ++ch) {
-            size_t idx = f * num_ch + ch;
+    if (!prism::gpu::PrismGpu::instance().pcm16_delta_dec(lo, pcm_dst, num_frames * num_ch, num_ch)) {
+        const size_t n_samples = num_frames * num_ch;
+        size_t idx = 0;
+        uint16_t prev[2] = {0, 0};
+#ifdef __SSE2__
+        if (num_ch == 1) {
+            __m128i carry = _mm_setzero_si128();
+            for (; idx + 8 <= n_samples; idx += 8) {
+                __m128i vlo = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(lo + idx));
+                __m128i vhi = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(hi + idx));
+                __m128i d = _mm_unpacklo_epi8(vlo, vhi);
+                d = _mm_add_epi16(d, _mm_slli_si128(d, 2));
+                d = _mm_add_epi16(d, _mm_slli_si128(d, 4));
+                d = _mm_add_epi16(d, _mm_slli_si128(d, 8));
+                d = _mm_add_epi16(d, carry);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(pcm_dst + idx * 2), d);
+                uint16_t last = static_cast<uint16_t>(_mm_extract_epi16(d, 7));
+                carry = _mm_set1_epi16(static_cast<short>(last));
+            }
+            if (idx > 0) prev[0] = static_cast<uint16_t>(_mm_extract_epi16(carry, 0));
+        } else {
+            __m128i carry = _mm_setzero_si128();
+            for (; idx + 8 <= n_samples; idx += 8) {
+                __m128i vlo = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(lo + idx));
+                __m128i vhi = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(hi + idx));
+                __m128i d = _mm_unpacklo_epi8(vlo, vhi);
+                d = _mm_add_epi16(d, _mm_slli_si128(d, 4));
+                d = _mm_add_epi16(d, _mm_slli_si128(d, 8));
+                d = _mm_add_epi16(d, carry);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(pcm_dst + idx * 2), d);
+                uint16_t lastL = static_cast<uint16_t>(_mm_extract_epi16(d, 6));
+                uint16_t lastR = static_cast<uint16_t>(_mm_extract_epi16(d, 7));
+                carry = _mm_set_epi16(static_cast<short>(lastR), static_cast<short>(lastL),
+                                      static_cast<short>(lastR), static_cast<short>(lastL),
+                                      static_cast<short>(lastR), static_cast<short>(lastL),
+                                      static_cast<short>(lastR), static_cast<short>(lastL));
+            }
+            if (idx > 0) {
+                prev[0] = static_cast<uint16_t>(_mm_extract_epi16(carry, 0));
+                prev[1] = static_cast<uint16_t>(_mm_extract_epi16(carry, 1));
+            }
+        }
+#endif
+        for (; idx < n_samples; ++idx) {
+            uint16_t ch = (num_ch == 1) ? 0u : static_cast<uint16_t>(idx & 1u);
             uint16_t d = static_cast<uint16_t>(lo[idx]) | (static_cast<uint16_t>(hi[idx]) << 8);
-            int16_t s = static_cast<int16_t>(static_cast<uint16_t>(prev[ch]) + d);
-            prev[ch] = s;
-            uint16_t u = static_cast<uint16_t>(s);
+            uint16_t u = static_cast<uint16_t>(prev[ch] + d);
+            prev[ch] = u;
             pcm_dst[idx * 2] = static_cast<uint8_t>(u & 0xFF);
             pcm_dst[idx * 2 + 1] = static_cast<uint8_t>((u >> 8) & 0xFF);
         }
@@ -2870,20 +3133,51 @@ inline MediaFilterResult rgba_delta_encode(const uint8_t* data, size_t len) {
     out[12] = best_ch | (use_subgreen ? 0x80u : 0x00u);
     uint8_t* planes = out + 13;
 
-    for (uint8_t c = 0; c < best_ch; ++c) {
-        uint8_t* dst = planes + static_cast<size_t>(c) * pixels;
-        uint8_t prev = 0;
-        if (use_subgreen && (c == 0 || c == 2)) {
-            for (size_t i = 0; i < pixels; ++i) {
-                uint8_t v = static_cast<uint8_t>(data[i * best_ch + c] - data[i * best_ch + 1]);
-                dst[i] = static_cast<uint8_t>(v - prev);
-                prev = v;
+    if (!prism::gpu::PrismGpu::instance().rgba_delta_enc(data, planes, pixels, best_ch, use_subgreen)) {
+        uint8_t* p0 = planes;
+        uint8_t* p1 = planes + pixels;
+        uint8_t* p2 = planes + 2 * pixels;
+        uint8_t* p3 = (best_ch == 4) ? (planes + 3 * pixels) : nullptr;
+        uint8_t prev0 = 0, prev1 = 0, prev2 = 0, prev3 = 0;
+        const uint8_t* sp = data;
+        if (best_ch == 4) {
+            if (use_subgreen) {
+                for (size_t i = 0; i < pixels; ++i, sp += 4) {
+                    uint8_t g = sp[1];
+                    uint8_t r = static_cast<uint8_t>(sp[0] - g);
+                    uint8_t b = static_cast<uint8_t>(sp[2] - g);
+                    uint8_t a = sp[3];
+                    p0[i] = static_cast<uint8_t>(r - prev0); prev0 = r;
+                    p1[i] = static_cast<uint8_t>(g - prev1); prev1 = g;
+                    p2[i] = static_cast<uint8_t>(b - prev2); prev2 = b;
+                    p3[i] = static_cast<uint8_t>(a - prev3); prev3 = a;
+                }
+            } else {
+                for (size_t i = 0; i < pixels; ++i, sp += 4) {
+                    uint8_t r = sp[0], g = sp[1], b = sp[2], a = sp[3];
+                    p0[i] = static_cast<uint8_t>(r - prev0); prev0 = r;
+                    p1[i] = static_cast<uint8_t>(g - prev1); prev1 = g;
+                    p2[i] = static_cast<uint8_t>(b - prev2); prev2 = b;
+                    p3[i] = static_cast<uint8_t>(a - prev3); prev3 = a;
+                }
             }
         } else {
-            for (size_t i = 0; i < pixels; ++i) {
-                uint8_t v = data[i * best_ch + c];
-                dst[i] = static_cast<uint8_t>(v - prev);
-                prev = v;
+            if (use_subgreen) {
+                for (size_t i = 0; i < pixels; ++i, sp += 3) {
+                    uint8_t g = sp[1];
+                    uint8_t r = static_cast<uint8_t>(sp[0] - g);
+                    uint8_t b = static_cast<uint8_t>(sp[2] - g);
+                    p0[i] = static_cast<uint8_t>(r - prev0); prev0 = r;
+                    p1[i] = static_cast<uint8_t>(g - prev1); prev1 = g;
+                    p2[i] = static_cast<uint8_t>(b - prev2); prev2 = b;
+                }
+            } else {
+                for (size_t i = 0; i < pixels; ++i, sp += 3) {
+                    uint8_t r = sp[0], g = sp[1], b = sp[2];
+                    p0[i] = static_cast<uint8_t>(r - prev0); prev0 = r;
+                    p1[i] = static_cast<uint8_t>(g - prev1); prev1 = g;
+                    p2[i] = static_cast<uint8_t>(b - prev2); prev2 = b;
+                }
             }
         }
     }
@@ -2910,19 +3204,143 @@ inline bool rgba_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec) 
     uint8_t* dst = out_vec.data();
     const uint8_t* planes = src + 13;
 
-    for (uint8_t c = 0; c < ch; ++c) {
-        const uint8_t* p = planes + static_cast<size_t>(c) * pixels;
-        uint8_t prev = 0;
-        for (size_t i = 0; i < pixels; ++i) {
-            prev = static_cast<uint8_t>(prev + p[i]);
-            dst[i * ch + c] = prev;
-        }
-    }
-    if (use_subgreen) {
-        for (size_t i = 0; i < pixels; ++i) {
-            uint8_t g = dst[i * ch + 1];
-            dst[i * ch + 0] = static_cast<uint8_t>(dst[i * ch + 0] + g);
-            dst[i * ch + 2] = static_cast<uint8_t>(dst[i * ch + 2] + g);
+    if (!prism::gpu::PrismGpu::instance().rgba_delta_dec(planes, dst, pixels, ch, use_subgreen)) {
+        const uint8_t* p0 = planes;
+        const uint8_t* p1 = planes + pixels;
+        const uint8_t* p2 = planes + 2 * pixels;
+        const uint8_t* p3 = (ch == 4) ? (planes + 3 * pixels) : nullptr;
+        uint8_t prev0 = 0, prev1 = 0, prev2 = 0, prev3 = 0;
+        uint8_t* dp = dst;
+        if (ch == 4) {
+            size_t i = 0;
+#ifdef __SSE2__
+            auto prefix_sum16 = [](__m128i x, __m128i& carry) -> __m128i {
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 1));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 2));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 4));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 8));
+                x = _mm_add_epi8(x, carry);
+                carry = _mm_shuffle_epi8(x, _mm_set1_epi8(15));
+                return x;
+            };
+            // Fallback SSE2-only carry broadcast without SSSE3 dependency
+            auto prefix_sum16_sse2 = [](__m128i x, __m128i& carry) -> __m128i {
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 1));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 2));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 4));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 8));
+                x = _mm_add_epi8(x, carry);
+                uint8_t last = static_cast<uint8_t>(_mm_extract_epi16(x, 7) >> 8);
+                carry = _mm_set1_epi8(static_cast<char>(last));
+                return x;
+            };
+            (void)prefix_sum16;
+            __m128i c0 = _mm_setzero_si128(), c1 = _mm_setzero_si128(), c2 = _mm_setzero_si128(), c3 = _mm_setzero_si128();
+            for (; i + 16 <= pixels; i += 16, dp += 64) {
+                __m128i r = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i)), c0);
+                __m128i g = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i)), c1);
+                __m128i b = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i)), c2);
+                __m128i a = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i)), c3);
+                if (use_subgreen) {
+                    r = _mm_add_epi8(r, g);
+                    b = _mm_add_epi8(b, g);
+                }
+                __m128i rg_lo = _mm_unpacklo_epi8(r, g);
+                __m128i rg_hi = _mm_unpackhi_epi8(r, g);
+                __m128i ba_lo = _mm_unpacklo_epi8(b, a);
+                __m128i ba_hi = _mm_unpackhi_epi8(b, a);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  _mm_unpacklo_epi16(rg_lo, ba_lo));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_unpackhi_epi16(rg_lo, ba_lo));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_unpacklo_epi16(rg_hi, ba_hi));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
+            }
+            if (i > 0) {
+                prev0 = static_cast<uint8_t>(_mm_extract_epi16(c0, 0));
+                prev1 = static_cast<uint8_t>(_mm_extract_epi16(c1, 0));
+                prev2 = static_cast<uint8_t>(_mm_extract_epi16(c2, 0));
+                prev3 = static_cast<uint8_t>(_mm_extract_epi16(c3, 0));
+            }
+#endif
+            if (use_subgreen) {
+                for (; i < pixels; ++i, dp += 4) {
+                    prev0 = static_cast<uint8_t>(prev0 + p0[i]);
+                    prev1 = static_cast<uint8_t>(prev1 + p1[i]);
+                    prev2 = static_cast<uint8_t>(prev2 + p2[i]);
+                    prev3 = static_cast<uint8_t>(prev3 + p3[i]);
+                    dp[0] = static_cast<uint8_t>(prev0 + prev1);
+                    dp[1] = prev1;
+                    dp[2] = static_cast<uint8_t>(prev2 + prev1);
+                    dp[3] = prev3;
+                }
+            } else {
+                for (; i < pixels; ++i, dp += 4) {
+                    prev0 = static_cast<uint8_t>(prev0 + p0[i]);
+                    prev1 = static_cast<uint8_t>(prev1 + p1[i]);
+                    prev2 = static_cast<uint8_t>(prev2 + p2[i]);
+                    prev3 = static_cast<uint8_t>(prev3 + p3[i]);
+                    dp[0] = prev0;
+                    dp[1] = prev1;
+                    dp[2] = prev2;
+                    dp[3] = prev3;
+                }
+            }
+        } else {
+            size_t i = 0;
+#ifdef __SSE2__
+            auto prefix_sum16_sse2 = [](__m128i x, __m128i& carry) -> __m128i {
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 1));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 2));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 4));
+                x = _mm_add_epi8(x, _mm_slli_si128(x, 8));
+                x = _mm_add_epi8(x, carry);
+                uint8_t last = static_cast<uint8_t>(_mm_extract_epi16(x, 7) >> 8);
+                carry = _mm_set1_epi8(static_cast<char>(last));
+                return x;
+            };
+            __m128i c0 = _mm_setzero_si128(), c1 = _mm_setzero_si128(), c2 = _mm_setzero_si128();
+            alignas(16) uint8_t rb[16], gb[16], bb[16];
+            for (; i + 16 <= pixels; i += 16, dp += 48) {
+                __m128i r = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i)), c0);
+                __m128i g = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i)), c1);
+                __m128i b = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i)), c2);
+                if (use_subgreen) {
+                    r = _mm_add_epi8(r, g);
+                    b = _mm_add_epi8(b, g);
+                }
+                _mm_store_si128(reinterpret_cast<__m128i*>(rb), r);
+                _mm_store_si128(reinterpret_cast<__m128i*>(gb), g);
+                _mm_store_si128(reinterpret_cast<__m128i*>(bb), b);
+                for (int k = 0; k < 16; ++k) {
+                    dp[k * 3 + 0] = rb[k];
+                    dp[k * 3 + 1] = gb[k];
+                    dp[k * 3 + 2] = bb[k];
+                }
+            }
+            if (i > 0) {
+                prev0 = static_cast<uint8_t>(_mm_extract_epi16(c0, 0));
+                prev1 = static_cast<uint8_t>(_mm_extract_epi16(c1, 0));
+                prev2 = static_cast<uint8_t>(_mm_extract_epi16(c2, 0));
+            }
+#endif
+            if (use_subgreen) {
+                for (; i < pixels; ++i, dp += 3) {
+                    prev0 = static_cast<uint8_t>(prev0 + p0[i]);
+                    prev1 = static_cast<uint8_t>(prev1 + p1[i]);
+                    prev2 = static_cast<uint8_t>(prev2 + p2[i]);
+                    dp[0] = static_cast<uint8_t>(prev0 + prev1);
+                    dp[1] = prev1;
+                    dp[2] = static_cast<uint8_t>(prev2 + prev1);
+                }
+            } else {
+                for (; i < pixels; ++i, dp += 3) {
+                    prev0 = static_cast<uint8_t>(prev0 + p0[i]);
+                    prev1 = static_cast<uint8_t>(prev1 + p1[i]);
+                    prev2 = static_cast<uint8_t>(prev2 + p2[i]);
+                    dp[0] = prev0;
+                    dp[1] = prev1;
+                    dp[2] = prev2;
+                }
+            }
         }
     }
     if (tail > 0) {
@@ -3026,19 +3444,129 @@ inline bool bmp_delta_decode(const uint8_t* src, size_t len, ByteVec& out_vec) {
     const uint8_t* planes = src + 17 + pixel_off;
     uint8_t* pix_dst = dst + pixel_off;
 
-    for (uint8_t c = 0; c < ch; ++c) {
-        const uint8_t* p = planes + static_cast<size_t>(c) * pixels;
-        uint8_t prev = 0;
-        for (size_t i = 0; i < pixels; ++i) {
-            prev = static_cast<uint8_t>(prev + p[i]);
-            pix_dst[i * ch + c] = prev;
+    if (ch == 4) {
+        const uint8_t* p0 = planes;
+        const uint8_t* p1 = planes + pixels;
+        const uint8_t* p2 = planes + 2 * pixels;
+        const uint8_t* p3 = planes + 3 * pixels;
+        uint8_t prev0 = 0, prev1 = 0, prev2 = 0, prev3 = 0;
+        uint8_t* dp = pix_dst;
+        size_t i = 0;
+#ifdef __SSE2__
+        auto prefix_sum16_sse2 = [](__m128i x, __m128i& carry) -> __m128i {
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 1));
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 2));
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 4));
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 8));
+            x = _mm_add_epi8(x, carry);
+            uint8_t last = static_cast<uint8_t>(_mm_extract_epi16(x, 7) >> 8);
+            carry = _mm_set1_epi8(static_cast<char>(last));
+            return x;
+        };
+        __m128i c0 = _mm_setzero_si128(), c1 = _mm_setzero_si128(), c2 = _mm_setzero_si128(), c3 = _mm_setzero_si128();
+        for (; i + 16 <= pixels; i += 16, dp += 64) {
+            __m128i r = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i)), c0);
+            __m128i g = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i)), c1);
+            __m128i b = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i)), c2);
+            __m128i a = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i)), c3);
+            if (use_subgreen) {
+                r = _mm_add_epi8(r, g);
+                b = _mm_add_epi8(b, g);
+            }
+            __m128i rg_lo = _mm_unpacklo_epi8(r, g);
+            __m128i rg_hi = _mm_unpackhi_epi8(r, g);
+            __m128i ba_lo = _mm_unpacklo_epi8(b, a);
+            __m128i ba_hi = _mm_unpackhi_epi8(b, a);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  _mm_unpacklo_epi16(rg_lo, ba_lo));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_unpackhi_epi16(rg_lo, ba_lo));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_unpacklo_epi16(rg_hi, ba_hi));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
         }
-    }
-    if (use_subgreen) {
-        for (size_t i = 0; i < pixels; ++i) {
-            uint8_t g = pix_dst[i * ch + 1];
-            pix_dst[i * ch + 0] = static_cast<uint8_t>(pix_dst[i * ch + 0] + g);
-            pix_dst[i * ch + 2] = static_cast<uint8_t>(pix_dst[i * ch + 2] + g);
+        if (i > 0) {
+            prev0 = static_cast<uint8_t>(_mm_extract_epi16(c0, 0));
+            prev1 = static_cast<uint8_t>(_mm_extract_epi16(c1, 0));
+            prev2 = static_cast<uint8_t>(_mm_extract_epi16(c2, 0));
+            prev3 = static_cast<uint8_t>(_mm_extract_epi16(c3, 0));
+        }
+#endif
+        for (; i < pixels; ++i, dp += 4) {
+            prev0 = static_cast<uint8_t>(prev0 + p0[i]);
+            prev1 = static_cast<uint8_t>(prev1 + p1[i]);
+            prev2 = static_cast<uint8_t>(prev2 + p2[i]);
+            prev3 = static_cast<uint8_t>(prev3 + p3[i]);
+            if (use_subgreen) {
+                dp[0] = static_cast<uint8_t>(prev0 + prev1);
+                dp[1] = prev1;
+                dp[2] = static_cast<uint8_t>(prev2 + prev1);
+                dp[3] = prev3;
+            } else {
+                dp[0] = prev0;
+                dp[1] = prev1;
+                dp[2] = prev2;
+                dp[3] = prev3;
+            }
+        }
+    } else {
+        const uint8_t* p0 = planes;
+        const uint8_t* p1 = planes + pixels;
+        const uint8_t* p2 = planes + 2 * pixels;
+        uint8_t prev0 = 0, prev1 = 0, prev2 = 0;
+        uint8_t* dp = pix_dst;
+        size_t i = 0;
+#ifdef __SSE2__
+        auto prefix_sum16_sse2 = [](__m128i x, __m128i& carry) -> __m128i {
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 1));
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 2));
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 4));
+            x = _mm_add_epi8(x, _mm_slli_si128(x, 8));
+            x = _mm_add_epi8(x, carry);
+            uint8_t last = static_cast<uint8_t>(_mm_extract_epi16(x, 7) >> 8);
+            carry = _mm_set1_epi8(static_cast<char>(last));
+            return x;
+        };
+        __m128i c0 = _mm_setzero_si128(), c1 = _mm_setzero_si128(), c2 = _mm_setzero_si128();
+        alignas(16) uint8_t rb[16], gb[16], bb[16];
+        for (; i + 16 <= pixels; i += 16, dp += 48) {
+            __m128i r = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i)), c0);
+            __m128i g = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i)), c1);
+            __m128i b = prefix_sum16_sse2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i)), c2);
+            if (use_subgreen) {
+                r = _mm_add_epi8(r, g);
+                b = _mm_add_epi8(b, g);
+            }
+            _mm_store_si128(reinterpret_cast<__m128i*>(rb), r);
+            _mm_store_si128(reinterpret_cast<__m128i*>(gb), g);
+            _mm_store_si128(reinterpret_cast<__m128i*>(bb), b);
+            for (int k = 0; k < 16; ++k) {
+                dp[k * 3 + 0] = rb[k];
+                dp[k * 3 + 1] = gb[k];
+                dp[k * 3 + 2] = bb[k];
+            }
+        }
+        if (i > 0) {
+            prev0 = static_cast<uint8_t>(_mm_extract_epi16(c0, 0));
+            prev1 = static_cast<uint8_t>(_mm_extract_epi16(c1, 0));
+            prev2 = static_cast<uint8_t>(_mm_extract_epi16(c2, 0));
+        }
+#endif
+        if (use_subgreen) {
+            for (; i < pixels; ++i, dp += 3) {
+                prev0 = static_cast<uint8_t>(prev0 + p0[i]);
+                prev1 = static_cast<uint8_t>(prev1 + p1[i]);
+                prev2 = static_cast<uint8_t>(prev2 + p2[i]);
+                dp[0] = static_cast<uint8_t>(prev0 + prev1);
+                dp[1] = prev1;
+                dp[2] = static_cast<uint8_t>(prev2 + prev1);
+            }
+        } else {
+            for (; i < pixels; ++i, dp += 3) {
+                prev0 = static_cast<uint8_t>(prev0 + p0[i]);
+                prev1 = static_cast<uint8_t>(prev1 + p1[i]);
+                prev2 = static_cast<uint8_t>(prev2 + p2[i]);
+                dp[0] = prev0;
+                dp[1] = prev1;
+                dp[2] = prev2;
+            }
         }
     }
     if (tail > 0) {
@@ -3172,6 +3700,7 @@ inline int b64_char_val(uint8_t c) {
 }
 
 inline bool b64_decode_canonical_span(const uint8_t* src, size_t n, ByteVec& out) {
+    static constexpr std::array<int8_t, 256> kB64LUT = make_b64_lut();
     if (n < 512 || (n & 3u) != 0) return false;
     size_t pad = 0;
     if (src[n - 1] == '=') {
@@ -3180,52 +3709,84 @@ inline bool b64_decode_canonical_span(const uint8_t* src, size_t n, ByteVec& out
     }
     size_t out_len = (n / 4) * 3 - pad;
     out.resize(out_len);
+    uint8_t* dst = out.data();
+    size_t i = 0;
     size_t di = 0;
-    for (size_t i = 0; i < n; i += 4) {
-        int a = b64_char_val(src[i]);
-        int b = b64_char_val(src[i + 1]);
-        if (a < 0 || b < 0) return false;
-        int c = (src[i + 2] == '=' && i + 4 == n) ? 0 : b64_char_val(src[i + 2]);
-        int d = (src[i + 3] == '=' && i + 4 == n) ? 0 : b64_char_val(src[i + 3]);
-        if (c < 0 || d < 0) return false;
+    const size_t body_end = n - 4;
+    for (; i < body_end; i += 4, di += 3) {
+        int a = kB64LUT[src[i]];
+        int b = kB64LUT[src[i + 1]];
+        int c = kB64LUT[src[i + 2]];
+        int d = kB64LUT[src[i + 3]];
+        if ((a | b | c | d) < 0) return false;
+        uint32_t v = (static_cast<uint32_t>(a) << 18) | (static_cast<uint32_t>(b) << 12) |
+                     (static_cast<uint32_t>(c) << 6) | static_cast<uint32_t>(d);
+        dst[di] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        dst[di + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        dst[di + 2] = static_cast<uint8_t>(v & 0xFF);
+    }
+    {
+        int a = kB64LUT[src[i]];
+        int b = kB64LUT[src[i + 1]];
+        if ((a | b) < 0) return false;
+        int c = (src[i + 2] == '=') ? 0 : kB64LUT[src[i + 2]];
+        int d = (src[i + 3] == '=') ? 0 : kB64LUT[src[i + 3]];
+        if ((c | d) < 0) return false;
         if (src[i + 2] == '=' && src[i + 3] != '=') return false;
         uint32_t v = (static_cast<uint32_t>(a) << 18) | (static_cast<uint32_t>(b) << 12) |
                      (static_cast<uint32_t>(c) << 6) | static_cast<uint32_t>(d);
-        if (di < out_len) out[di++] = static_cast<uint8_t>((v >> 16) & 0xFF);
-        if (di < out_len) out[di++] = static_cast<uint8_t>((v >> 8) & 0xFF);
-        if (di < out_len) out[di++] = static_cast<uint8_t>(v & 0xFF);
+        if (di < out_len) dst[di++] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        if (di < out_len) dst[di++] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        if (di < out_len) dst[di++] = static_cast<uint8_t>(v & 0xFF);
     }
-    if (pad == 1 && (b64_char_val(src[n - 2]) & 0x03) != 0) return false;
-    if (pad == 2 && (b64_char_val(src[n - 3]) & 0x0F) != 0) return false;
+    if (pad == 1 && (kB64LUT[src[n - 2]] & 0x03) != 0) return false;
+    if (pad == 2 && (kB64LUT[src[n - 3]] & 0x0F) != 0) return false;
     return di == out_len;
 }
 
 inline void b64_encode_canonical_span(const uint8_t* src, size_t n, ByteVec& out) {
     static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    out.reserve(out.size() + ((n + 2) / 3) * 4);
+    const size_t enc_len = ((n + 2) / 3) * 4;
+    const size_t old_sz = out.size();
+    out.resize(old_sz + enc_len);
+    uint8_t* dst = out.data() + old_sz;
     size_t i = 0;
-    for (; i + 3 <= n; i += 3) {
+    auto pack4 = [&](uint32_t v, uint8_t* p) {
+        uint32_t out4 = static_cast<uint32_t>(static_cast<uint8_t>(tbl[(v >> 18) & 63])) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(tbl[(v >> 12) & 63])) << 8) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(tbl[(v >> 6) & 63])) << 16) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(tbl[v & 63])) << 24);
+        std::memcpy(p, &out4, 4);
+    };
+    for (; i + 12 <= n; i += 12, dst += 16) {
+        uint32_t v0 = (static_cast<uint32_t>(src[i]) << 16) | (static_cast<uint32_t>(src[i + 1]) << 8) | src[i + 2];
+        uint32_t v1 = (static_cast<uint32_t>(src[i + 3]) << 16) | (static_cast<uint32_t>(src[i + 4]) << 8) | src[i + 5];
+        uint32_t v2 = (static_cast<uint32_t>(src[i + 6]) << 16) | (static_cast<uint32_t>(src[i + 7]) << 8) | src[i + 8];
+        uint32_t v3 = (static_cast<uint32_t>(src[i + 9]) << 16) | (static_cast<uint32_t>(src[i + 10]) << 8) | src[i + 11];
+        pack4(v0, dst);
+        pack4(v1, dst + 4);
+        pack4(v2, dst + 8);
+        pack4(v3, dst + 12);
+    }
+    for (; i + 3 <= n; i += 3, dst += 4) {
         uint32_t v = (static_cast<uint32_t>(src[i]) << 16) |
                      (static_cast<uint32_t>(src[i + 1]) << 8) |
                      static_cast<uint32_t>(src[i + 2]);
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 18) & 63]));
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 12) & 63]));
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 6) & 63]));
-        out.push_back(static_cast<uint8_t>(tbl[v & 63]));
+        pack4(v, dst);
     }
     size_t rem = n - i;
     if (rem == 1) {
         uint32_t v = static_cast<uint32_t>(src[i]) << 16;
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 18) & 63]));
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 12) & 63]));
-        out.push_back('=');
-        out.push_back('=');
+        dst[0] = static_cast<uint8_t>(tbl[(v >> 18) & 63]);
+        dst[1] = static_cast<uint8_t>(tbl[(v >> 12) & 63]);
+        dst[2] = '=';
+        dst[3] = '=';
     } else if (rem == 2) {
         uint32_t v = (static_cast<uint32_t>(src[i]) << 16) | (static_cast<uint32_t>(src[i + 1]) << 8);
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 18) & 63]));
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 12) & 63]));
-        out.push_back(static_cast<uint8_t>(tbl[(v >> 6) & 63]));
-        out.push_back('=');
+        dst[0] = static_cast<uint8_t>(tbl[(v >> 18) & 63]);
+        dst[1] = static_cast<uint8_t>(tbl[(v >> 12) & 63]);
+        dst[2] = static_cast<uint8_t>(tbl[(v >> 6) & 63]);
+        dst[3] = '=';
     }
 }
 
@@ -3655,8 +4216,9 @@ inline bool jsn_stream_decode(const uint8_t* tr, size_t tr_len,
     if (!meta || mlen < 4) return false;
     uint32_t ns = read_le32(meta);
     size_t mp = 4;
-    out.clear();
-    out.reserve(static_cast<size_t>(orig_sz));
+    out.resize(static_cast<size_t>(orig_sz));
+    uint8_t* dst = out.data();
+    const uint8_t* const dst_end = dst + static_cast<size_t>(orig_sz);
     size_t cur = 0;
     for (uint32_t i = 0; i < ns; ++i) {
         uint64_t delta = 0, tlen = 0, olen = 0;
@@ -3666,28 +4228,45 @@ inline bool jsn_stream_decode(const uint8_t* tr, size_t tr_len,
         uint8_t sym_qt = meta[mp++], sym_bs = meta[mp++];
         size_t off = cur + static_cast<size_t>(delta);
         if (off > tr_len || tlen > tr_len - off) return false;
-        if (off > cur) out.insert(out.end(), tr + cur, tr + off);
+        if (off > cur) {
+            size_t gap = off - cur;
+            if (static_cast<size_t>(dst_end - dst) < gap) return false;
+            std::memcpy(dst, tr + cur, gap);
+            dst += gap;
+        }
         bool instr = false;
+        const uint8_t* tp = tr + off;
         for (size_t j = 0; j < tlen; ++j) {
-            uint8_t c = tr[off + j];
+            uint8_t c = tp[j];
             if (!instr) {
-                if (c == '"') instr = true;
-                out.push_back(c);
+                const uint8_t* q = static_cast<const uint8_t*>(
+                    std::memchr(tp + j, '"', tlen - j));
+                size_t run = q ? static_cast<size_t>(q - (tp + j) + 1) : (tlen - j);
+                if (static_cast<size_t>(dst_end - dst) < run) return false;
+                std::memcpy(dst, tp + j, run);
+                dst += run;
+                j += run - 1;
+                if (q) instr = true;
             } else {
-                if (c == '"') { instr = false; out.push_back('"'); }
-                else if (c == 0x0A) { out.push_back('\\'); out.push_back('n'); }
-                else if (c == 0x0D) { out.push_back('\\'); out.push_back('r'); }
-                else if (c == 0x09) { out.push_back('\\'); out.push_back('t'); }
-                else if (c == sym_qt) { out.push_back('\\'); out.push_back('"'); }
-                else if (c == sym_bs) { out.push_back('\\'); out.push_back('\\'); }
-                else out.push_back(c);
+                if (c == '"') { if (dst >= dst_end) return false; instr = false; *dst++ = '"'; }
+                else if (c == 0x0A) { if (dst_end - dst < 2) return false; *dst++ = '\\'; *dst++ = 'n'; }
+                else if (c == 0x0D) { if (dst_end - dst < 2) return false; *dst++ = '\\'; *dst++ = 'r'; }
+                else if (c == 0x09) { if (dst_end - dst < 2) return false; *dst++ = '\\'; *dst++ = 't'; }
+                else if (c == sym_qt) { if (dst_end - dst < 2) return false; *dst++ = '\\'; *dst++ = '"'; }
+                else if (c == sym_bs) { if (dst_end - dst < 2) return false; *dst++ = '\\'; *dst++ = '\\'; }
+                else { if (dst >= dst_end) return false; *dst++ = c; }
             }
         }
         cur = off + static_cast<size_t>(tlen);
     }
     if (mp != mlen) return false;
-    if (cur < tr_len) out.insert(out.end(), tr + cur, tr + tr_len);
-    return out.size() == orig_sz;
+    if (cur < tr_len) {
+        size_t rem = tr_len - cur;
+        if (static_cast<size_t>(dst_end - dst) != rem) return false;
+        std::memcpy(dst, tr + cur, rem);
+        dst += rem;
+    }
+    return dst == dst_end;
 }
 
 } // namespace prism::precond

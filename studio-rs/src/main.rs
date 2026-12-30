@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod archive_index;
 mod fs_api;
 mod media_repack;
 mod prism_cli;
@@ -103,8 +104,8 @@ fn dispatch_api(
         "cancel_cold_scan" => scanner::cancel_cold_scan(),
         "clear_scan_cache" => scanner::clear_scan_cache(),
         "delete_optimizer_items" => scanner::delete_optimizer_items(args),
-        "compress_cold_items" => scanner::compress_cold_items(emit.clone(), args),
-        "compress_cold_together" => scanner::compress_cold_together(emit.clone(), args),
+        "compress_cold_items" => scanner::compress_cold_items(task_state.clone(), emit.clone(), args),
+        "compress_cold_together" => scanner::compress_cold_together(task_state.clone(), emit.clone(), args),
         "execute_recommended_actions" => scanner::execute_recommended_actions(task_state.clone(), emit.clone(), args),
 
         "vault_list" => vault::vault_list(),
@@ -112,17 +113,24 @@ fn dispatch_api(
         "vault_open" => vault::vault_open(args),
         "vault_restore" => vault::vault_restore(args),
         "vault_remove" => vault::vault_remove(args),
+        "vault_pin_cache" => vault::vault_pin_cache(args),
+        "vault_evict_cache" => vault::vault_evict_cache(args),
+        "vault_sync_back" => vault::vault_sync_back(args),
+
+        "scan_prism_archives" => archive_index::scan_prism_archives(args),
+        "search_prism_archives" => archive_index::search_prism_archives(args),
+        "get_archive_index_stats" => archive_index::get_archive_index_stats(args),
 
         "scan_media_in_sources" => media_repack::scan_media_in_sources(args),
         "inspect_archive_media" => media_repack::inspect_archive_media(args),
         "get_media_preview" => media_repack::get_media_preview(args),
-        "start_media_reencode" => media_repack::start_media_reencode(emit.clone(), args),
-        "start_media_restore" => media_repack::start_media_restore(emit.clone(), args),
-        "reencode_optimizer_items" => media_repack::reencode_optimizer_items(emit.clone(), args),
+        "start_media_reencode" => media_repack::start_media_reencode(task_state.clone(), emit.clone(), args),
+        "start_media_restore" => media_repack::start_media_restore(task_state.clone(), emit.clone(), args),
+        "reencode_optimizer_items" => media_repack::reencode_optimizer_items(task_state.clone(), emit.clone(), args),
         "install_native_media_tool" => media_repack::install_native_media_tool(args),
         "uninstall_native_media_tool" => media_repack::uninstall_native_media_tool(args),
         "inspect_repack_archive" => media_repack::inspect_repack_archive(args),
-        "start_repack_archive" => media_repack::start_repack_archive(emit.clone(), args),
+        "start_repack_archive" => media_repack::start_repack_archive(task_state.clone(), emit.clone(), args),
 
         "get_settings" => settings_win::get_settings(),
         "save_settings" => settings_win::save_settings(args),
@@ -314,14 +322,16 @@ mod tests {
             "get_quick_folders","inspect_paths","list_folder","check_conflicts","check_extract_conflicts",
             "pick_files","pick_folder","pick_save_archive","get_disk_status","list_drives","get_drives","start_cold_scan","cancel_cold_scan","clear_scan_cache","delete_optimizer_items",
             "compress_cold_items","compress_cold_together","execute_recommended_actions","vault_list","vault_add","vault_open",
-            "vault_restore","vault_remove","scan_media_in_sources","inspect_archive_media","get_media_preview",
+            "vault_restore","vault_remove","vault_pin_cache","vault_evict_cache","vault_sync_back",
+            "scan_prism_archives","search_prism_archives","get_archive_index_stats",
+            "scan_media_in_sources","inspect_archive_media","get_media_preview",
             "start_media_reencode","start_media_restore","reencode_optimizer_items","install_native_media_tool",
             "uninstall_native_media_tool","inspect_repack_archive","start_repack_archive","get_settings",
             "save_settings","reset_settings","get_startup_action","copy_to_clipboard","register_shell",
             "unregister_shell","set_prism_association","get_benchmark_data","get_custom_benchmarks",
             "start_custom_benchmark","delete_custom_benchmark","clear_custom_benchmarks",
         ];
-        assert_eq!(methods.len(), 58);
+        assert_eq!(methods.len(), 64);
         for m in methods {
             assert!(src.contains(&format!("\"{}\" =>", m)), "method {} not wired", m);
         }
@@ -503,14 +513,15 @@ mod tests {
         for k in [
             "media_prompt_on_compress", "media_image_mode", "media_video_mode", "media_audio_mode",
             "extract_restore_images", "extract_restore_videos", "enable_ptns", "default_level",
-            "default_threads", "cpu_info", "cpu_threads", "prism_associated", "shell_registered",
-            "media_capabilities",
+            "default_threads", "compute_device", "cpu_info", "cpu_threads", "gpu_info",
+            "prism_associated", "shell_registered", "media_capabilities",
         ] {
             assert!(s.get(k).map_or(false, |v| !v.is_null()), "missing settings key {}: {}", k, s);
         }
         assert!(s["media_prompt_on_compress"].is_boolean());
         assert!(s["media_capabilities"]["native_tools"].is_object(), "{}", s["media_capabilities"]);
         assert!(s["cpu_info"]["logical_threads"].as_u64().unwrap_or(0) > 1, "{}", s["cpu_info"]);
+        assert!(s["gpu_info"]["available"].is_boolean(), "{}", s["gpu_info"]);
         assert!(s["prism_associated"].is_boolean());
     }
 

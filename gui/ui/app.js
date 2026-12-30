@@ -301,24 +301,49 @@ window.__prismEvent = (event, data) => {
     showDoneBanner(data);
     if (data.task === "compress" && data.ok && data.output_archive) {
       loadArchive(data.output_archive);
-    } else if ((data.task === "extract" || data.task === "repack") && data.ok && state.mode === "fs") {
+    } else if ((data.task === "extract" || data.task === "repack" || data.task === "repack_archive") && data.ok && state.mode === "fs") {
       refreshFsFolder();
-    } else if ((data.task === "media_reencode" || data.task === "media_restore") && data.ok) {
+    } else if (data.task === "media_reencode" || data.task === "media_restore") {
       const box = document.getElementById("media-result-box");
       const txt = document.getElementById("media-result-text");
       const openBtn = document.getElementById("btn-media-open-out");
-      if (box && txt) {
-        const cnt = data.task === "media_reencode" ? (data.converted_count || 0) : (data.restored || 0);
-        const verb = data.task === "media_reencode" ? "Re-encoded" : "Restored";
-        const saved = (data.orig_bytes || 0) - (data.out_bytes || 0);
-        const savedStr = data.orig_bytes > 0
-          ? ` · ${fmtBytes(data.orig_bytes)} &rarr; ${fmtBytes(data.out_bytes)} (${saved >= 0 ? "-" : "+"}${fmtBytes(Math.abs(saved))})`
-          : "";
-        txt.innerHTML = `<strong>${verb} ${cnt} file(s)</strong> in ${data.elapsed || 0}s${savedStr}`;
-        box.classList.remove("hidden");
-        state.lastMediaOutDir = data.output_dir || "";
-        if (openBtn) openBtn.classList.toggle("hidden", !state.lastMediaOutDir);
+      if (data.ok) {
+        if (box && txt) {
+          const cnt = data.task === "media_reencode" ? (data.converted_count || 0) : (data.restored || 0);
+          const verb = data.task === "media_reencode" ? "Re-encoded" : "Restored";
+          const saved = (data.orig_bytes || 0) - (data.out_bytes || 0);
+          const savedStr = data.orig_bytes > 0
+            ? ` &middot; ${fmtBytes(data.orig_bytes)} &rarr; ${fmtBytes(data.out_bytes)} (${saved >= 0 ? "-" : "+"}${fmtBytes(Math.abs(saved))})`
+            : "";
+          txt.innerHTML = `<strong>${verb} ${cnt} file(s)</strong> in ${num(data.elapsed).toFixed(1)}s${savedStr}`;
+          box.classList.remove("hidden", "opt-error-state");
+          state.lastMediaOutDir = data.output_dir || "";
+          if (openBtn) openBtn.classList.toggle("hidden", !state.lastMediaOutDir);
+        }
+      } else {
+        state.lastMediaOutDir = "";
+        if (txt) txt.textContent = "";
+        if (box) {
+          box.classList.add("hidden");
+          box.classList.remove("opt-error-state");
+        }
+        if (openBtn) openBtn.classList.add("hidden");
       }
+    } else if (data.task === "benchmark") {
+      const bpWrap = document.getElementById("bench-progress-wrap");
+      const bpText = document.getElementById("bench-progress-text");
+      const bpPill = document.getElementById("bench-progress-pill");
+      const bpFill = document.getElementById("bench-progress-fill");
+      const runBtn = document.getElementById("btn-bench-run");
+      const qBtn = document.getElementById("btn-bench-quick");
+      const cBtn = document.getElementById("btn-bench-cancel");
+      if (bpWrap) bpWrap.classList.add("hidden");
+      if (bpText) bpText.textContent = "Preparing benchmark...";
+      if (bpPill) bpPill.textContent = "0%";
+      if (bpFill) bpFill.style.width = "0%";
+      if (runBtn) runBtn.disabled = false;
+      if (qBtn) qBtn.disabled = false;
+      if (cBtn) cBtn.classList.add("hidden");
     } else if (data.task === "execute_recommended_actions") {
       handleRecommendedActionsResult(data);
     }
@@ -457,10 +482,16 @@ window.__prismEvent = (event, data) => {
     const qBtn = document.getElementById("btn-bench-quick");
     const cBtn = document.getElementById("btn-bench-cancel");
     const bpWrap = document.getElementById("bench-progress-wrap");
+    const bpText = document.getElementById("bench-progress-text");
+    const bpPill = document.getElementById("bench-progress-pill");
+    const bpFill = document.getElementById("bench-progress-fill");
     if (runBtn) runBtn.disabled = false;
     if (qBtn) qBtn.disabled = false;
     if (cBtn) cBtn.classList.add("hidden");
     if (bpWrap) bpWrap.classList.add("hidden");
+    if (bpText) bpText.textContent = "Preparing benchmark...";
+    if (bpPill) bpPill.textContent = "0%";
+    if (bpFill) bpFill.style.width = "0%";
     if (data && data.ok && Array.isArray(data.records) && data.records.length) {
       renderBenchPresetComparison(data.records);
     }
@@ -473,6 +504,7 @@ window.__prismEvent = (event, data) => {
 function switchView(name) {
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
+  if (name === "archives") initArchivesView();
   if (name === "vault") refreshVault();
   if (name === "benchmarks") { loadBenchmarks(); loadCustomBenchmarks(); }
   if (name === "settings") loadSettings();
@@ -2195,47 +2227,350 @@ function renderScanResults(data) {
   renderOptTable();
 }
 
+// ===== v2.1.0: Archives Library & Instant Search =====
+const _archState = {
+  initialized: false,
+  scannedOnce: false,
+  scanning: false,
+  category: "all",
+  debounceTimer: null,
+  lastResults: [],
+  lastStats: null,
+};
+
+function formatArchiveEngine(engine) {
+  const s = String(engine || "").toLowerCase();
+  if (s.includes("everything")) return { label: "Everything Instant", isEverything: true };
+  return { label: "Native Fast Index", isEverything: false };
+}
+
+function updateArchiveStats(stats) {
+  if (!stats) return;
+  _archState.lastStats = stats;
+  const elCount = document.getElementById("arch-stat-count");
+  const elComp = document.getElementById("arch-stat-compressed");
+  const elOrig = document.getElementById("arch-stat-orig");
+  const elSaved = document.getElementById("arch-stat-saved");
+  const elBadge = document.getElementById("arch-engine-badge");
+  if (elCount) elCount.textContent = String(num(stats.total_archives));
+  if (elComp) elComp.textContent = fmtBytes(num(stats.total_compressed_bytes));
+  if (elOrig) elOrig.textContent = fmtBytes(num(stats.total_orig_bytes));
+  if (elSaved) elSaved.textContent = fmtBytes(num(stats.total_saved_bytes));
+  if (elBadge) {
+    const info = formatArchiveEngine(stats.engine);
+    elBadge.textContent = info.label;
+    elBadge.classList.toggle("is-everything", info.isEverything);
+  }
+}
+
+function renderArchiveResults(payload) {
+  const listEl = document.getElementById("arch-results-list");
+  const metaEl = document.getElementById("arch-results-meta");
+  if (!listEl) return;
+
+  const results = Array.isArray(payload && payload.results) ? payload.results : [];
+  _archState.lastResults = results;
+  if (payload && payload.stats) updateArchiveStats(payload.stats);
+
+  const totalMatches = num(payload && payload.total_matches != null ? payload.total_matches : results.length);
+  const elapsed = payload && payload.elapsed_ms != null ? Number(payload.elapsed_ms).toFixed(1) : "0.0";
+  if (metaEl) {
+    metaEl.textContent = `${totalMatches} result${totalMatches === 1 ? "" : "s"} \u00b7 ${elapsed} ms`;
+  }
+
+  if (!results.length) {
+    const q = ((document.getElementById("arch-search-input") || {}).value || "").trim();
+    listEl.innerHTML = `
+      <div class="arch-empty-state">
+        <strong>${q ? "No matching archives or inner files" : "No .prism archives indexed yet"}</strong>
+        <span>${q ? "Try broadening your query or switching category chips." : "Click Rescan PC to discover all .prism archives on your drives."}</span>
+      </div>`;
+    return;
+  }
+
+  listEl.innerHTML = results.map((r) => {
+    const isArchive = r.kind === "archive";
+    const safeArcPath = escHtml(r.archive_path || r.path || "");
+    const safeInnerPath = escHtml(r.path || "");
+    if (isArchive) {
+      const compBytes = num(r.compressed_bytes != null ? r.compressed_bytes : r.size);
+      const origBytes = num(r.orig_bytes);
+      const savedBytes = num(r.saved_bytes != null ? r.saved_bytes : Math.max(0, origBytes - compBytes));
+      const ratioPct = r.ratio_pct != null ? Number(r.ratio_pct).toFixed(1) : (origBytes > 0 ? ((savedBytes / origBytes) * 100).toFixed(1) : "0.0");
+      const entryCount = num(r.entry_count);
+      const algo = escHtml(r.algorithm || "prism");
+      const dir = escHtml(r.dir || "");
+      return `
+        <div class="arch-result-row arch-row-archive">
+          <div class="arch-res-main">
+            <div class="arch-res-title">\u{1F4E6} ${escHtml(r.name || "archive.prism")}</div>
+            <div class="arch-res-sub" title="${safeArcPath}">${dir || safeArcPath}</div>
+            <div class="arch-res-meta">
+              <span class="arch-pill arch-pill-kind">Archive</span>
+              <span class="arch-pill">${fmtBytes(compBytes)} &rarr; ${fmtBytes(origBytes)}</span>
+              <span class="arch-pill arch-pill-saved">Saved ${ratioPct}%</span>
+              <span class="arch-pill">${entryCount} ${entryCount === 1 ? "entry" : "entries"}</span>
+              <span class="arch-pill">${algo}</span>
+            </div>
+          </div>
+          <div class="arch-res-actions">
+            <button class="btn-primary btn-sm arch-act-browse" data-arc="${safeArcPath}" title="Open archive in Explorer">Browse</button>
+            <button class="btn-secondary btn-sm arch-act-verify" data-arc="${safeArcPath}" title="Verify archive integrity (SHA-256)">Verify</button>
+            <button class="btn-ghost btn-sm arch-act-reveal" data-arc="${safeArcPath}" title="Reveal archive in Windows Explorer">Reveal</button>
+          </div>
+        </div>`;
+    } else {
+      const arcName = escHtml(r.archive_name || String(r.archive_path || "").split(/[\\/]/).pop() || "archive.prism");
+      const fileSize = num(r.size);
+      const isDir = Boolean(r.is_dir || r.kind === "folder");
+      return `
+        <div class="arch-result-row arch-row-inner">
+          <div class="arch-res-main">
+            <div class="arch-res-title">${isDir ? "\u{1F4C1}" : "\u{1F4C4}"} ${escHtml(r.name || "")}</div>
+            <div class="arch-res-sub" title="${safeArcPath} \u2192 ${safeInnerPath}">${arcName} &rarr; ${safeInnerPath}</div>
+            <div class="arch-res-meta">
+              <span class="arch-pill">${isDir ? "Inner Folder" : "Inner File"}</span>
+              <span class="arch-pill">${fmtBytes(fileSize)}</span>
+            </div>
+          </div>
+          <div class="arch-res-actions">
+            ${isDir ? "" : `<button class="btn-primary btn-sm arch-act-open" data-arc="${safeArcPath}" data-entry="${safeInnerPath}" title="Open file directly with default app">Open</button>`}
+            <button class="btn-secondary btn-sm arch-act-extract" data-arc="${safeArcPath}" data-entry="${safeInnerPath}" title="Extract from archive">Extract File</button>
+            <button class="btn-ghost btn-sm arch-act-browse" data-arc="${safeArcPath}" title="Browse containing archive">Browse Archive</button>
+          </div>
+        </div>`;
+    }
+  }).join("");
+
+  listEl.querySelectorAll(".arch-act-browse").forEach((b) => {
+    b.onclick = () => {
+      const arc = b.dataset.arc;
+      if (!arc) return;
+      switchView("explorer");
+      loadArchive(arc);
+    };
+  });
+  listEl.querySelectorAll(".arch-act-verify").forEach((b) => {
+    b.onclick = () => {
+      const arc = b.dataset.arc;
+      if (arc) api().start_verify(arc);
+    };
+  });
+  listEl.querySelectorAll(".arch-act-reveal").forEach((b) => {
+    b.onclick = () => {
+      const arc = b.dataset.arc;
+      if (arc) api().fs_open_in_explorer(arc);
+    };
+  });
+  listEl.querySelectorAll(".arch-act-open").forEach((b) => {
+    b.onclick = async () => {
+      const arc = b.dataset.arc;
+      const entry = b.dataset.entry;
+      if (!arc || !entry) return;
+      setStatus("Opening entry from archive...", 30);
+      const r = await api().open_entry_direct(arc, entry);
+      if (r && r.ok === false) toast(`Open failed: ${r.error || "unknown error"}`, "error");
+      else setStatus("Ready", null);
+    };
+  });
+  listEl.querySelectorAll(".arch-act-extract").forEach((b) => {
+    b.onclick = async () => {
+      const arc = b.dataset.arc;
+      const entry = b.dataset.entry;
+      if (!arc) return;
+      if (typeof openExtractModal === "function") openExtractModal(arc, entry ? [entry] : null);
+      else {
+        const dest = await api().pick_folder();
+        if (dest) api().start_extract(arc, dest);
+      }
+    };
+  });
+}
+
+async function runArchiveSearch() {
+  const input = document.getElementById("arch-search-input");
+  const query = (input && input.value) || "";
+  const clearBtn = document.getElementById("arch-search-clear");
+  if (clearBtn) clearBtn.classList.toggle("hidden", !query);
+  try {
+    const res = await api().search_prism_archives(query, _archState.category, 500);
+    renderArchiveResults(res || { results: [], total_matches: 0, elapsed_ms: 0 });
+  } catch (err) {
+    toast(`Archive search failed: ${err && err.message ? err.message : err}`, "error");
+  }
+}
+
+async function rescanPrismArchives(force = true) {
+  if (_archState.scanning) return;
+  _archState.scanning = true;
+  const btn = document.getElementById("arch-rescan-btn");
+  const origText = btn ? btn.textContent : "Rescan PC";
+  if (btn) { btn.disabled = true; btn.textContent = "Scanning..."; }
+  setStatus("Scanning PC for .prism archives...", 20);
+  try {
+    const res = await api().scan_prism_archives(Boolean(force));
+    _archState.scannedOnce = true;
+    if (res && res.stats) updateArchiveStats(res.stats);
+    else if (res && res.engine) updateArchiveStats({ engine: res.engine, total_archives: (res.archives || []).length, total_compressed_bytes: 0, total_orig_bytes: 0, total_saved_bytes: 0 });
+    await runArchiveSearch();
+    if (force) {
+      const count = num(res && res.stats ? res.stats.total_archives : (res && res.archives ? res.archives.length : 0));
+      toast(`Indexed ${count} .prism archive${count === 1 ? "" : "s"}.`, "success");
+    }
+  } catch (err) {
+    toast(`Archive scan failed: ${err && err.message ? err.message : err}`, "error");
+  } finally {
+    _archState.scanning = false;
+    if (btn) { btn.disabled = false; btn.textContent = origText; }
+    setStatus("Ready", null);
+  }
+}
+
+function bindArchivesControlsOnce() {
+  if (_archState.initialized) return;
+  _archState.initialized = true;
+  const inp = document.getElementById("arch-search-input");
+  if (inp) {
+    inp.oninput = () => {
+      if (_archState.debounceTimer) clearTimeout(_archState.debounceTimer);
+      _archState.debounceTimer = setTimeout(() => runArchiveSearch(), 80);
+    };
+  }
+  const clearBtn = document.getElementById("arch-search-clear");
+  if (clearBtn) {
+    clearBtn.onclick = () => {
+      const el = document.getElementById("arch-search-input");
+      if (el) { el.value = ""; el.focus(); }
+      runArchiveSearch();
+    };
+  }
+  const rescanBtn = document.getElementById("arch-rescan-btn");
+  if (rescanBtn) rescanBtn.onclick = () => rescanPrismArchives(true);
+  document.querySelectorAll("#arch-filter-chips .arch-chip").forEach((chip) => {
+    chip.onclick = () => {
+      _archState.category = chip.dataset.archCat || "all";
+      document.querySelectorAll("#arch-filter-chips .arch-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      runArchiveSearch();
+    };
+  });
+}
+
+async function initArchivesView() {
+  bindArchivesControlsOnce();
+  try {
+    const stats = await api().get_archive_index_stats();
+    if (stats) updateArchiveStats(stats);
+    if ((!stats || num(stats.total_archives) === 0) && !_archState.scannedOnce) {
+      await rescanPrismArchives(false);
+    } else {
+      await runArchiveSearch();
+    }
+  } catch (_e) {
+    await runArchiveSearch();
+  }
+}
+
+function shelfModeLabel(mode) {
+  const m = String(mode || "lossless").toLowerCase();
+  if (m === "hybrid") return "Smart Hybrid";
+  if (m === "max_space") return "Max Space";
+  return "Lossless";
+}
+
 async function refreshVault() {
   const rawItems = await api().vault_list();
   const items = Array.isArray(rawItems) ? rawItems : [];
-  const orig = items.reduce((a, x) => a + x.orig_bytes, 0);
-  const comp = items.reduce((a, x) => a + x.comp_bytes, 0);
+  const orig = items.reduce((a, x) => a + num(x.orig_bytes), 0);
+  const comp = items.reduce((a, x) => a + num(x.comp_bytes), 0);
+  const savedTotal = items.length && items[0].total_saved_bytes != null
+    ? num(items[0].total_saved_bytes)
+    : Math.max(0, orig - comp);
+  const cacheTotal = items.length && items[0].total_cache_bytes != null
+    ? num(items[0].total_cache_bytes)
+    : items.reduce((a, x) => a + num(x.cache_bytes), 0);
+
+  const sumSaved = document.getElementById("vault-sum-saved");
+  const sumCache = document.getElementById("vault-sum-cache");
+  if (sumSaved) sumSaved.textContent = fmtBytes(savedTotal);
+  if (sumCache) sumCache.textContent = fmtBytes(cacheTotal);
+
   document.getElementById("vault-kpis").innerHTML = `
-    <div class="kpi-card"><small>Vault Items</small><strong>${items.length}</strong></div>
+    <div class="kpi-card"><small>Shelf Items</small><strong>${items.length}</strong></div>
     <div class="kpi-card"><small>Original Size</small><strong>${fmtBytes(orig)}</strong></div>
-    <div class="kpi-card"><small>Space Saved</small><strong>${fmtBytes(orig - comp)}</strong></div>
+    <div class="kpi-card"><small>Space Saved</small><strong>${fmtBytes(savedTotal)}</strong></div>
   `;
   const vq = ((document.getElementById("vault-search") || {}).value || "").trim().toLowerCase();
   const shown = vq ? items.filter((it) => `${it.name || ""} ${it.original_path || ""}`.toLowerCase().includes(vq)) : items;
-  document.getElementById("vault-tbody").innerHTML = !shown.length ? emptyRow(5, "\u{1F512}", vq ? "No vault items match" : "Your Vault is empty", vq ? "Try a different search term." : "Keep files or folders compressed on disk and open them with one click.", vq ? [] : [["btn-vault-add", "+ Add Files"], ["btn-vault-add-folder", "+ Add Folder"]]) : shown.map((it) => `
+  document.getElementById("vault-tbody").innerHTML = !shown.length ? emptyRow(5, "\u{1F512}", vq ? "No Shelf items match" : "Your PRISM Shelf is empty", vq ? "Try a different search term." : "Keep files or folders compressed on disk and open them instantaneously from cache.", vq ? [] : [["btn-vault-add", "+ Shelve Files"], ["btn-vault-add-folder", "+ Shelve Folder"]]) : shown.map((it) => {
+    const mode = shelfModeLabel(it.media_mode);
+    const cached = Boolean(it.cached);
+    const dirty = Boolean(it.dirty);
+    const pinned = Boolean(it.pinned);
+    const statusBadge = dirty
+      ? `<span class="shelf-badge shelf-badge-dirty" title="Local cached copy was modified; click Sync Back to save into archive">Modified</span>`
+      : cached
+        ? `<span class="shelf-badge shelf-badge-cached" title="Extracted in local Shelf cache for instant opening">Cached &middot; Instant</span>`
+        : `<span class="shelf-badge" title="Stored compressed on disk">Shelved</span>`;
+    const pinBadge = pinned ? `<span class="shelf-badge shelf-badge-pinned" title="Pinned in cache">Pinned</span>` : "";
+    const modeBadge = `<span class="shelf-badge shelf-badge-mode">${escHtml(mode)}</span>`;
+    return `
     <tr>
-      <td title="${escHtml(it.original_path)}">${it.is_dir ? "\u{1F4C1} " : "\u{1F4C4} "}${escHtml(it.name)}</td>
+      <td title="${escHtml(it.original_path)}">
+        <div class="shelf-name-cell">
+          <div class="shelf-name-top">${it.is_dir ? "\u{1F4C1}" : "\u{1F4C4}"} <span>${escHtml(it.name)}</span></div>
+          <div class="shelf-badges">${modeBadge}${statusBadge}${pinBadge}</div>
+        </div>
+      </td>
       <td>${fmtBytes(it.orig_bytes)}</td>
       <td>${fmtBytes(it.comp_bytes)}</td>
       <td>${fmtBytes(it.saved_bytes)}${it.orig_bytes > 0 ? `<br><small class="vault-saved-pct">${Math.round((Number(it.saved_bytes) || 0) / Number(it.orig_bytes) * 100)}%</small>` : ""}</td>
       <td>
-        <button class="btn-primary btn-sm v-open" data-id="${escHtml(it.id)}" title="Extract to cache & open with default app">Open</button>
-        <button class="btn-secondary btn-sm v-rest" data-id="${escHtml(it.id)}" title="Restore back to original location">Restore</button>
-        <button class="btn-ghost btn-sm v-reveal" data-id="${escHtml(it.id)}" title="Reveal .prism archive in Explorer">Reveal</button>
-        <button class="btn-ghost btn-sm v-del" data-id="${escHtml(it.id)}" title="Remove item & delete vault archive">Remove</button>
+        <div class="shelf-actions-cell">
+          <button class="btn-primary btn-sm v-open" data-id="${escHtml(it.id)}" title="${cached ? "Open instantaneously from local cache" : "Extract to cache & open with default app"}">Open</button>
+          <button class="btn-secondary btn-sm v-pin" data-id="${escHtml(it.id)}" data-pinned="${pinned ? "1" : "0"}" title="${pinned ? "Unpin item from cache" : "Pin item to keep cached"}">${pinned ? "Unpin" : "Pin"}</button>
+          ${dirty ? `<button class="btn-secondary btn-sm v-sync" data-id="${escHtml(it.id)}" title="Re-pack modified cached files back into .prism archive">Sync Back</button>` : ""}
+          ${cached ? `<button class="btn-ghost btn-sm v-evict" data-id="${escHtml(it.id)}" title="Evict local cache (keeps .prism archive intact)">Evict Cache</button>` : ""}
+          <button class="btn-secondary btn-sm v-rest" data-id="${escHtml(it.id)}" title="Restore back to original location">Restore</button>
+          <button class="btn-ghost btn-sm v-reveal" data-id="${escHtml(it.id)}" title="Reveal .prism archive in Explorer">Reveal</button>
+          <button class="btn-ghost btn-sm v-del" data-id="${escHtml(it.id)}" title="Remove item & delete Shelf archive">Remove</button>
+        </div>
       </td>
-    </tr>
-  `).join("");
+    </tr>`;
+  }).join("");
   document.querySelectorAll(".v-open").forEach((b) => (b.onclick = async () => {
-    setStatus("Opening vault item...", 30);
+    setStatus("Opening from PRISM Shelf...", 30);
     const r = await api().vault_open(b.dataset.id, true);
     if (r && r.ok === false) toast(`Open failed: ${r.error || "unknown error"}`, "error");
-    else setStatus("Opened from Vault", null);
+    else { setStatus("Opened from PRISM Shelf", null); refreshVault(); }
+  }));
+  document.querySelectorAll(".v-pin").forEach((b) => (b.onclick = async () => {
+    const nextPinned = b.dataset.pinned !== "1";
+    const r = await api().vault_pin_cache(b.dataset.id, nextPinned);
+    if (r && r.ok === false) toast(`Pin toggle failed: ${r.error || "unknown error"}`, "error");
+    else refreshVault();
+  }));
+  document.querySelectorAll(".v-sync").forEach((b) => (b.onclick = async () => {
+    const lvl = Number(document.getElementById("vault-add-level")?.value || 5);
+    setStatus("Syncing changes back to Shelf archive...", 35);
+    const r = await api().vault_sync_back(b.dataset.id, lvl);
+    setStatus("Ready", null);
+    if (r && r.ok === false) toast(`Sync failed: ${r.error || "unknown error"}`, "error");
+    else { toast("Synced back to PRISM Shelf archive.", "success"); refreshVault(); }
+  }));
+  document.querySelectorAll(".v-evict").forEach((b) => (b.onclick = async () => {
+    const r = await api().vault_evict_cache(b.dataset.id);
+    if (r && r.ok === false) toast(`Evict failed: ${r.error || "unknown error"}`, "error");
+    else { toast("Cache evicted; archive preserved.", "success"); refreshVault(); }
   }));
   document.querySelectorAll(".v-reveal").forEach((b) => (b.onclick = () => api().vault_open(b.dataset.id, false)));
   document.querySelectorAll(".v-rest").forEach((b) => (b.onclick = async () => {
     try {
       const r = await api().vault_restore(b.dataset.id, true);
-      if (r && r.ok === false) { toast(`Vault restore failed: ${r.error || "unknown error"}`, "error"); return; }
-      setStatus("Restored from Vault", null);
-      toast("Restored from Vault", "success");
+      if (r && r.ok === false) { toast(`Shelf restore failed: ${r.error || "unknown error"}`, "error"); return; }
+      setStatus("Restored from PRISM Shelf", null);
+      toast("Restored from PRISM Shelf", "success");
     } catch (err) {
-      toast(`Vault restore failed: ${err && err.message ? err.message : err}`, "error");
+      toast(`Shelf restore failed: ${err && err.message ? err.message : err}`, "error");
     }
   }));
   bindEmptyCtas(document.getElementById("vault-tbody"));
@@ -2447,6 +2782,34 @@ function applySidebarCollapsed(collapsed) {
   });
 }
 
+function renderGpuInfoNote(gpu, computeDevice) {
+  const gpuNote = document.getElementById("gpu-info-note");
+  if (!gpuNote) return;
+  const g = gpu || {};
+  if (!g.available) {
+    gpuNote.textContent = "No OpenCL GPU detected (falls back to CPU)";
+    return;
+  }
+  const rawName = g.name || "OpenCL GPU";
+  const vendor = (g.vendor || "").trim();
+  const displayName = vendor && !rawName.toLowerCase().startsWith(vendor.toLowerCase())
+    ? `${vendor} ${rawName}`
+    : rawName;
+  const isDiscrete = typeof g.discrete === "boolean" ? g.discrete : !g.unified;
+  const badge = isDiscrete ? "Discrete GPU" : "Integrated GPU";
+  const parts = [displayName, badge];
+  if (g.compute_units) parts.push(`${g.compute_units} CUs`);
+  if (g.vram_mb) parts.push(`${g.vram_mb} MB${g.unified ? " Unified" : ""}`);
+  if (g.clock_mhz) parts.push(`${g.clock_mhz} MHz`);
+  const dev = ["cpu", "gpu", "auto"].includes(computeDevice) ? computeDevice : "cpu";
+  const tip = dev === "auto"
+    ? "Auto: uses GPU when beneficial, falls back to CPU"
+    : dev === "gpu"
+      ? "GPU: prefers OpenCL acceleration"
+      : "CPU: runs strictly on CPU threads";
+  gpuNote.textContent = `${parts.join(" · ")} — ${tip}`;
+}
+
 async function loadSettings() {
   const s = await api().get_settings();
   state.settings = s;
@@ -2466,6 +2829,13 @@ async function loadSettings() {
   if (cpuNote) {
     cpuNote.textContent = `Detected CPU: ${cpu.physical_cores} physical cores, ${cpu.logical_threads} logical threads`;
   }
+  const compDev = ["cpu", "gpu", "auto"].includes(s.compute_device) ? s.compute_device : "cpu";
+  const setDevEl = document.getElementById("set-compute-device");
+  if (setDevEl) setDevEl.value = compDev;
+  const compDevEl = document.getElementById("comp-device");
+  if (compDevEl) compDevEl.value = compDev;
+  renderGpuInfoNote(s.gpu_info || {}, compDev);
+  state.gpuInfo = s.gpu_info || {};
   document.getElementById("set-overwrite").value = s.overwrite_policy || "ask";
   document.getElementById("set-out-dir").value = s.default_output_dir || "";
   document.getElementById("set-meta").checked = s.embed_meta !== false;
@@ -3432,27 +3802,29 @@ window.addEventListener("pywebviewready", async () => {
     const lvl = Number(document.getElementById("opt-comp-level").value || state.settings.default_level || 5);
     const recycle = conf.origPolicy === "recycle";
     const permDel = conf.origPolicy === "delete";
-    setStatus("Moving to Direct-Use Vault...", 10);
-    await api().vault_add(paths, lvl, recycle, permDel);
+    const mediaMode = (document.getElementById("vault-media-mode") || {}).value || "lossless";
+    setStatus("Shelving in PRISM Shelf...", 10);
+    await api().vault_add(paths, lvl, recycle, permDel, mediaMode);
     await removeCompletedFromScan(paths);
-    setStatus("Moved to Direct-Use Vault", null);
+    setStatus("Added to PRISM Shelf", null);
     switchView("vault");
   };
   const addToVaultWithFeedback = async (paths) => {
     if (!paths || !paths.length) return;
     const lvl = Number(document.getElementById("vault-add-level")?.value || 5);
     const recycle = document.getElementById("vault-recycle-orig")?.checked !== false;
+    const mediaMode = (document.getElementById("vault-media-mode") || {}).value || "lossless";
     const b1 = document.getElementById("btn-vault-add");
     const b2 = document.getElementById("btn-vault-add-folder");
     if (b1) b1.disabled = true;
     if (b2) b2.disabled = true;
-    setStatus(`Adding ${paths.length} item(s) to Vault (L${lvl})...`, 20);
+    setStatus(`Shelving ${paths.length} item(s) in PRISM Shelf (L${lvl})...`, 20);
     try {
-      const r = await api().vault_add(paths, lvl, recycle);
-      if (r && r.ok === false) toast(`Vault add warning: ${r.error || "failed"}`, "error");
-      else toast(`Added ${paths.length} item(s) to Vault (SHA-256 verified).`, "success");
+      const r = await api().vault_add(paths, lvl, recycle, false, mediaMode);
+      if (r && r.ok === false) toast(`Shelf add warning: ${r.error || "failed"}`, "error");
+      else toast(`Shelved ${paths.length} item(s) in PRISM Shelf (SHA-256 verified).`, "success");
     } catch (err) {
-      toast(`Vault add failed: ${err && err.message ? err.message : err}`, "error");
+      toast(`Shelf add failed: ${err && err.message ? err.message : err}`, "error");
     } finally {
       if (b1) b1.disabled = false;
       if (b2) b2.disabled = false;
@@ -3460,6 +3832,14 @@ window.addEventListener("pywebviewready", async () => {
       refreshVault();
     }
   };
+  const vaultEvictAllBtn = document.getElementById("btn-vault-evict-all");
+  if (vaultEvictAllBtn) {
+    vaultEvictAllBtn.onclick = async () => {
+      const r = await api().vault_evict_cache("");
+      if (r && r.ok === false) toast(`Clear cache failed: ${r.error || "unknown error"}`, "error");
+      else { toast("Cleared non-pinned Shelf cache.", "success"); refreshVault(); }
+    };
+  }
   document.getElementById("btn-vault-add").onclick = async () => {
     const files = await api().pick_files(true, false);
     if (files.length) await addToVaultWithFeedback(files);
@@ -3542,6 +3922,19 @@ window.addEventListener("pywebviewready", async () => {
       if (cTh) cTh.value = String(e.target.value || 0);
     };
   }
+  const syncComputeDevice = (val) => {
+    const dev = ["cpu", "gpu", "auto"].includes(val) ? val : "cpu";
+    const sEl = document.getElementById("set-compute-device");
+    const cEl = document.getElementById("comp-device");
+    if (sEl && sEl.value !== dev) sEl.value = dev;
+    if (cEl && cEl.value !== dev) cEl.value = dev;
+    renderGpuInfoNote(state.gpuInfo || (state.settings && state.settings.gpu_info) || {}, dev);
+    saveSet({ compute_device: dev });
+  };
+  const setDevChg = document.getElementById("set-compute-device");
+  if (setDevChg) setDevChg.onchange = (e) => syncComputeDevice(e.target.value);
+  const compDevChg = document.getElementById("comp-device");
+  if (compDevChg) compDevChg.onchange = (e) => syncComputeDevice(e.target.value);
   document.getElementById("set-overwrite").onchange = (e) => saveSet({ overwrite_policy: e.target.value });
   document.getElementById("set-out-dir").onchange = (e) => saveSet({ default_output_dir: e.target.value.trim() });
   document.getElementById("btn-set-browse-out").onclick = async () => {
@@ -3659,8 +4052,11 @@ window.addEventListener("pywebviewready", async () => {
   };
   document.getElementById("btn-media-clear").onclick = () => {
     state.mediaQueue = [];
+    state.lastMediaOutDir = "";
     document.getElementById("media-scan-pill").textContent = "Add photos, videos, or folders to re-encode or restore.";
     document.getElementById("media-result-box").classList.add("hidden");
+    document.getElementById("media-result-text").textContent = "";
+    document.getElementById("btn-media-open-out").classList.add("hidden");
     renderMediaQueue();
   };
   document.getElementById("btn-media-browse-out").onclick = async () => {
@@ -3973,7 +4369,7 @@ function closeTopModal() {
 }
 
 function wireShortcuts() {
-  const views = ["explorer", "compress", "media", "optimizer", "vault", "benchmarks", "settings"];
+  const views = ["explorer", "compress", "media", "optimizer", "archives", "vault", "benchmarks", "settings"];
   $id("btn-shortcuts-close").onclick = () => $id("modal-shortcuts").classList.add("hidden");
   document.addEventListener("keydown", (e) => {
     const t = e.target;
@@ -3996,9 +4392,16 @@ function wireShortcuts() {
       if (sb) sb.click();
       return;
     }
+    if (ctrl && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      switchView("archives");
+      const inp = $id("arch-search-input");
+      if (inp) { inp.focus(); inp.select && inp.select(); }
+      return;
+    }
     if (ctrl && e.key.toLowerCase() === "f") {
       e.preventDefault();
-      const map = { explorer: "exp-search", vault: "vault-search", optimizer: "opt-filter-search" };
+      const map = { explorer: "exp-search", archives: "arch-search-input", vault: "vault-search", optimizer: "opt-filter-search" };
       const el = $id(map[activeView()] || "exp-search");
       if (el) { if (activeView() !== "explorer" && !map[activeView()]) switchView("explorer"); el.focus(); el.select && el.select(); }
       return;
@@ -4006,6 +4409,7 @@ function wireShortcuts() {
     if (e.key === "F5") {
       e.preventDefault();
       if (activeView() === "explorer") $id("btn-exp-refresh").click();
+      else if (activeView() === "archives") runArchiveSearch();
       else if (activeView() === "vault") refreshVault();
       return;
     }
@@ -4086,9 +4490,10 @@ async function handleOsDrop(paths) {
     else if (v === "vault") {
       const lvl = Number(document.getElementById("vault-add-level")?.value || 5);
       const recycle = document.getElementById("vault-recycle-orig")?.checked !== false;
-      await api().vault_add(paths, lvl, recycle);
+      const mediaMode = (document.getElementById("vault-media-mode") || {}).value || "lossless";
+      await api().vault_add(paths, lvl, recycle, false, mediaMode);
       refreshVault();
-      toast(`Added ${paths.length} item(s) to Vault`, "success");
+      toast(`Shelved ${paths.length} item(s) in PRISM Shelf`, "success");
     }
     else if (v === "benchmarks") {
       const t = document.getElementById("bench-target");
@@ -4191,4 +4596,5 @@ document.addEventListener("DOMContentLoaded", () => {
   const ive = $id("btn-exp-insp-verify"); if (ive) ive.onclick = () => { if (state.archive) api().start_verify(state.archive); };
   const sho = $id("btn-shortcuts-open"); if (sho) sho.onclick = () => $id("modal-shortcuts").classList.remove("hidden");
   const vs = $id("vault-search"); if (vs) vs.oninput = () => refreshVault();
+  if (typeof bindArchivesControlsOnce === "function") bindArchivesControlsOnce();
 });

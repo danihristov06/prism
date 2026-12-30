@@ -1,4 +1,7 @@
-use crate::prism_cli::{find_prism_exe, new_command_no_window, EventEmitter, TaskState};
+use crate::prism_cli::{
+    find_prism_exe, is_task_cancelled, new_command_no_window, try_begin_task, EventEmitter,
+    TaskState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -3893,13 +3896,6 @@ pub fn delete_optimizer_items(args: Vec<Value>) -> Value {
     })
 }
 
-fn verify_prism_sha256(prism_exe: &Path, archive_path: &str) -> bool {
-    let out = new_command_no_window(prism_exe)
-        .args(["t", archive_path, "--sha256"])
-        .output();
-    matches!(out, Ok(ref o) if o.status.success())
-}
-
 fn dispose_original(path: &Path, recycle_originals: bool, permanent_delete: bool) -> bool {
     if permanent_delete {
         if path.is_dir() {
@@ -3933,8 +3929,10 @@ fn run_prism_tracked_code(task_state: &Arc<Mutex<TaskState>>, prism_exe: &Path, 
     {
         return None;
     }
-    let mut child = new_command_no_window(prism_exe)
-        .args(args)
+    let mut cmd = new_command_no_window(prism_exe);
+    cmd.args(args);
+    crate::settings_win::append_device_arg(&mut cmd);
+    let mut child = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -4479,7 +4477,11 @@ pub fn execute_recommended_actions(
     json!({ "ok": true })
 }
 
-pub fn compress_cold_items(emit: EventEmitter, args: Vec<Value>) -> Value {
+pub fn compress_cold_items(
+    task_state: Arc<Mutex<TaskState>>,
+    emit: EventEmitter,
+    args: Vec<Value>,
+) -> Value {
     let items: Vec<String> = args
         .first()
         .and_then(|v| v.as_array())
@@ -4505,17 +4507,72 @@ pub fn compress_cold_items(emit: EventEmitter, args: Vec<Value>) -> Value {
     let Some(prism_exe) = find_prism_exe() else {
         return json!({ "ok": false, "error": "prism.exe not found", "results": [] });
     };
+    let Some(_guard) = try_begin_task(&task_state) else {
+        return json!({ "ok": false, "error": "Another task is already running", "results": [] });
+    };
 
     let t_all = Instant::now();
+    let total = items.len();
     let lvl_str = level.to_string();
     let threads_str = default_prism_threads();
     let mut results = Vec::new();
+    let mut done_paths_for_cache: Vec<PathBuf> = Vec::new();
+
+    emit(
+        "task_start",
+        json!({ "task": "compress_cold_items", "total": total, "level": level }),
+    );
+
     for (idx, item) in items.iter().enumerate() {
-        let src_path = Path::new(item);
-        if is_drive_root(src_path) || is_hard_excluded_path(src_path).is_some() || is_prism_vault_path(src_path) {
+        if is_task_cancelled(&task_state) {
+            emit(
+                "task_done",
+                json!({
+                    "ok": false,
+                    "cancelled": true,
+                    "task": "compress_cold_items",
+                    "error": "Cancelled",
+                    "elapsed": t_all.elapsed().as_secs_f64()
+                }),
+            );
+            return json!({ "ok": false, "cancelled": true, "error": "Cancelled", "results": results });
+        }
+
+        let raw_src = Path::new(item);
+        if is_drive_root(raw_src) || is_hard_excluded_path(raw_src).is_some() || is_prism_vault_path(raw_src) {
             results.push(json!({ "ok": false, "path": item, "error": "Protected path" }));
             continue;
         }
+        if !raw_src.exists() {
+            results.push(json!({ "ok": false, "path": item, "error": "Path does not exist" }));
+            continue;
+        }
+        let canon = match fs::canonicalize(raw_src) {
+            Ok(c) => strip_verbatim_prefix(&c),
+            Err(e) => {
+                results.push(json!({ "ok": false, "path": item, "error": format!("Cannot resolve path: {}", e) }));
+                continue;
+            }
+        };
+        if is_drive_root(&canon) || is_hard_excluded_path(&canon).is_some() || is_prism_vault_path(&canon) {
+            results.push(json!({ "ok": false, "path": item, "error": "Protected path" }));
+            continue;
+        }
+        let src_path = canon.as_path();
+
+        let pct = ((idx * 100) / total.max(1)) as u64;
+        emit(
+            "task_progress",
+            json!({
+                "task": "compress_cold_items",
+                "pct": pct,
+                "current": idx + 1,
+                "total": total,
+                "phase": "Compressing",
+                "msg": format!("Compressing {}", src_path.file_name().and_then(|s| s.to_str()).unwrap_or(item))
+            }),
+        );
+
         let is_repack = is_repackable_archive_path(src_path);
         let out_pb = if is_repack {
             repack_output_path(src_path)
@@ -4524,41 +4581,139 @@ pub fn compress_cold_items(emit: EventEmitter, args: Vec<Value>) -> Value {
         };
         let out = out_pb.to_string_lossy().to_string();
         let orig_size = dir_size_bytes(src_path);
-        let status = if is_repack {
-            new_command_no_window(&prism_exe)
-                .args(["r", item, &out, "--level", &lvl_str, "--threads", &threads_str, "-y"])
-                .output()
+
+        let comp_res = if is_repack {
+            run_prism_tracked(
+                &task_state,
+                &prism_exe,
+                &["r", item, &out, "--level", &lvl_str, "--threads", &threads_str, "-y"],
+            )
         } else {
-            new_command_no_window(&prism_exe)
-                .args(["c", item, &out, "--level", &lvl_str, "--threads", &threads_str, "-y"])
-                .output()
+            run_prism_tracked(
+                &task_state,
+                &prism_exe,
+                &["c", item, &out, "--level", &lvl_str, "--threads", &threads_str, "-y"],
+            )
         };
-        let comp_ok = matches!(status, Ok(ref o) if o.status.success());
+        let Some(comp_ok) = comp_res else {
+            let _ = fs::remove_file(&out);
+            if !done_paths_for_cache.is_empty() {
+                invalidate_and_save_paths(&done_paths_for_cache);
+            }
+            emit(
+                "task_done",
+                json!({
+                    "ok": false,
+                    "cancelled": true,
+                    "task": "compress_cold_items",
+                    "error": "Cancelled",
+                    "elapsed": t_all.elapsed().as_secs_f64()
+                }),
+            );
+            return json!({ "ok": false, "cancelled": true, "error": "Cancelled", "results": results });
+        };
+
         let out_size = fs::metadata(&out).map(|m| m.len()).unwrap_or(u64::MAX);
-        let ok = comp_ok && (orig_size == 0 || out_size < orig_size) && verify_prism_sha256(&prism_exe, &out);
+        let smaller = orig_size == 0 || out_size < orig_size;
+        let verified = if comp_ok && smaller {
+            match run_prism_tracked(
+                &task_state,
+                &prism_exe,
+                &["t", &out, "--sha256", "--threads", &threads_str],
+            ) {
+                Some(v) => v,
+                None => {
+                    let _ = fs::remove_file(&out);
+                    if !done_paths_for_cache.is_empty() {
+                        invalidate_and_save_paths(&done_paths_for_cache);
+                    }
+                    emit(
+                        "task_done",
+                        json!({
+                            "ok": false,
+                            "cancelled": true,
+                            "task": "compress_cold_items",
+                            "error": "Cancelled",
+                            "elapsed": t_all.elapsed().as_secs_f64()
+                        }),
+                    );
+                    return json!({ "ok": false, "cancelled": true, "error": "Cancelled", "results": results });
+                }
+            }
+        } else {
+            false
+        };
+
+        let ok = comp_ok && smaller && verified;
+        let mut recycle_failed = false;
+        let mut item_err = String::new();
         if ok {
-            let _ = dispose_original(src_path, recycle_originals, permanent_delete);
+            if !dispose_original(src_path, recycle_originals, permanent_delete) {
+                recycle_failed = true;
+            }
+            done_paths_for_cache.push(PathBuf::from(item));
         } else {
             let _ = fs::remove_file(&out);
+            item_err = if !comp_ok {
+                "Compression failed".to_string()
+            } else if !smaller {
+                "Archive was not smaller than original".to_string()
+            } else {
+                "SHA-256 verification failed".to_string()
+            };
         }
         emit(
             "log",
-            json!({ "line": format!("[ColdCompress] {}/{} -> {} (ok={})", idx + 1, items.len(), out, ok) }),
+            json!({ "line": format!("[ColdCompress] {}/{} -> {} (ok={}, recycle_failed={})", idx + 1, total, out, ok, recycle_failed) }),
         );
-        results.push(json!({
+        let mut row = json!({
             "ok": ok,
             "path": item,
-            "archive": out
-        }));
+            "archive": out,
+            "recycle_failed": recycle_failed
+        });
+        if !item_err.is_empty() {
+            row["error"] = json!(item_err);
+        }
+        results.push(row);
     }
-    emit(
-        "task_done",
-        json!({ "ok": true, "task": "compress_cold_items", "elapsed": t_all.elapsed().as_secs_f64() }),
-    );
-    json!({ "ok": true, "results": results })
+
+    if !done_paths_for_cache.is_empty() {
+        invalidate_and_save_paths(&done_paths_for_cache);
+    }
+    let succeeded = results.iter().filter(|r| r["ok"] == json!(true)).count();
+    let failed = results.iter().filter(|r| r["ok"] == json!(false)).count();
+    let all_failed = !results.is_empty() && succeeded == 0 && failed > 0;
+    let summary_error = if succeeded > 0 {
+        String::new()
+    } else {
+        results
+            .iter()
+            .find_map(|r| r["error"].as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "No items were compressed".to_string())
+    };
+    let overall_ok = !all_failed;
+    let mut done_payload = json!({
+        "ok": overall_ok,
+        "task": "compress_cold_items",
+        "elapsed": t_all.elapsed().as_secs_f64()
+    });
+    if !summary_error.is_empty() {
+        done_payload["error"] = json!(summary_error);
+    }
+    emit("task_done", done_payload);
+    let mut out_val = json!({ "ok": overall_ok, "results": results });
+    if !summary_error.is_empty() {
+        out_val["summary_error"] = json!(summary_error);
+    }
+    out_val
 }
 
-pub fn compress_cold_together(emit: EventEmitter, args: Vec<Value>) -> Value {
+pub fn compress_cold_together(
+    task_state: Arc<Mutex<TaskState>>,
+    emit: EventEmitter,
+    args: Vec<Value>,
+) -> Value {
     let items: Vec<String> = args
         .first()
         .and_then(|v| v.as_array())
@@ -4583,9 +4738,18 @@ pub fn compress_cold_together(emit: EventEmitter, args: Vec<Value>) -> Value {
         if is_drive_root(p) || is_hard_excluded_path(p).is_some() || is_prism_vault_path(p) {
             return json!({ "ok": false, "error": format!("Protected path: {}", item) });
         }
+        if let Ok(c) = fs::canonicalize(p) {
+            let canon = strip_verbatim_prefix(&c);
+            if is_drive_root(&canon) || is_hard_excluded_path(&canon).is_some() || is_prism_vault_path(&canon) {
+                return json!({ "ok": false, "error": format!("Protected path: {}", item) });
+            }
+        }
     }
     let Some(prism_exe) = find_prism_exe() else {
         return json!({ "ok": false, "error": "prism.exe not found" });
+    };
+    let Some(_guard) = try_begin_task(&task_state) else {
+        return json!({ "ok": false, "error": "Another task is already running" });
     };
 
     let out_path = if out_arg.is_empty() {
@@ -4613,19 +4777,87 @@ pub fn compress_cold_together(emit: EventEmitter, args: Vec<Value>) -> Value {
     cmd_args.push("--level".to_string());
     cmd_args.push(lvl_str);
     cmd_args.push("--threads".to_string());
-    cmd_args.push(threads_str);
+    cmd_args.push(threads_str.clone());
     cmd_args.push("-y".to_string());
 
     let t_all = Instant::now();
-    let out = new_command_no_window(&prism_exe).args(&cmd_args).output();
-    let comp_ok = matches!(out, Ok(ref o) if o.status.success());
+    emit(
+        "task_start",
+        json!({ "task": "compress_cold_together", "orig_bytes": orig_total, "level": level }),
+    );
+    emit(
+        "task_progress",
+        json!({
+            "task": "compress_cold_together",
+            "pct": 10,
+            "phase": "Compressing",
+            "msg": format!("Compressing {} item(s) together...", items.len())
+        }),
+    );
+
+    let arg_refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
+    let Some(comp_ok) = run_prism_tracked(&task_state, &prism_exe, &arg_refs) else {
+        let _ = fs::remove_file(&out_path);
+        emit(
+            "task_done",
+            json!({
+                "ok": false,
+                "cancelled": true,
+                "task": "compress_cold_together",
+                "elapsed": t_all.elapsed().as_secs_f64(),
+                "error": "Cancelled"
+            }),
+        );
+        return json!({ "ok": false, "cancelled": true, "error": "Cancelled" });
+    };
+
     let out_size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(u64::MAX);
     let smaller = orig_total == 0 || out_size < orig_total;
-    let ok = comp_ok && smaller && verify_prism_sha256(&prism_exe, &out_path);
+    let verified = if comp_ok && smaller {
+        emit(
+            "task_progress",
+            json!({
+                "task": "compress_cold_together",
+                "pct": 75,
+                "phase": "Verifying",
+                "msg": "Verifying archive SHA-256..."
+            }),
+        );
+        match run_prism_tracked(
+            &task_state,
+            &prism_exe,
+            &["t", &out_path, "--sha256", "--threads", &threads_str],
+        ) {
+            Some(v) => v,
+            None => {
+                let _ = fs::remove_file(&out_path);
+                emit(
+                    "task_done",
+                    json!({
+                        "ok": false,
+                        "cancelled": true,
+                        "task": "compress_cold_together",
+                        "elapsed": t_all.elapsed().as_secs_f64(),
+                        "error": "Cancelled"
+                    }),
+                );
+                return json!({ "ok": false, "cancelled": true, "error": "Cancelled" });
+            }
+        }
+    } else {
+        false
+    };
+
+    let ok = comp_ok && smaller && verified;
+    let mut recycle_failed_count: usize = 0;
     if ok {
         for item in &items {
-            let _ = dispose_original(Path::new(item), recycle_originals, permanent_delete);
+            if !dispose_original(Path::new(item), recycle_originals, permanent_delete) {
+                recycle_failed_count += 1;
+            }
         }
+        let modified: Vec<PathBuf> = items.iter().map(PathBuf::from).collect();
+        invalidate_and_save_paths(&modified);
     } else {
         let _ = fs::remove_file(&out_path);
     }
@@ -4644,7 +4876,12 @@ pub fn compress_cold_together(emit: EventEmitter, args: Vec<Value>) -> Value {
             "error": err_msg }),
     );
     if ok {
-        json!({ "ok": true, "archive": out_path })
+        json!({
+            "ok": true,
+            "archive": out_path,
+            "recycle_failed": recycle_failed_count > 0,
+            "recycle_failed_count": recycle_failed_count
+        })
     } else {
         json!({ "ok": false, "error": err_msg })
     }
@@ -6200,6 +6437,104 @@ mod tests {
         assert!(ext_dir.join("docs").join("b.xml").is_file());
         assert!(ext_dir.join("src").join("app.txt").is_file());
         assert!(ext_dir.join("raw").join("stored.txt").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_compress_cold_guards_and_recycle_failed_flag() {
+        if find_prism_exe().is_none() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            if root.join("prism.exe").is_file() {
+                let _ = std::env::set_current_dir(&root);
+            }
+        }
+        let tmp = make_temp_dir("cold_guard");
+        let src = tmp.join("big.txt");
+        fs::write(&src, "compressible cold text ".repeat(2000)).unwrap();
+
+        let ts = Arc::new(Mutex::new(TaskState::default()));
+        ts.lock().unwrap().running = true;
+
+        // Concurrency guard rejects when another task is running
+        if find_prism_exe().is_some() {
+            let r1 = compress_cold_items(
+                ts.clone(),
+                noop_emitter(),
+                vec![json!([src.to_string_lossy().to_string()])],
+            );
+            assert_eq!(r1["ok"], json!(false), "{}", r1);
+            assert!(r1["error"].as_str().unwrap_or("").contains("already running"));
+
+            let r2 = compress_cold_together(
+                ts.clone(),
+                noop_emitter(),
+                vec![json!([src.to_string_lossy().to_string()])],
+            );
+            assert_eq!(r2["ok"], json!(false), "{}", r2);
+            assert!(r2["error"].as_str().unwrap_or("").contains("already running"));
+        }
+
+        // Release guard and test cancel_flag + task_start/task_done events
+        ts.lock().unwrap().running = false;
+        if find_prism_exe().is_some() {
+            let ts_ev = ts.clone();
+            let evs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let evs_c = evs.clone();
+            let emit: EventEmitter = Arc::new(move |ev: &str, _| {
+                evs_c.lock().unwrap().push(ev.to_string());
+                if ev == "task_start" {
+                    ts_ev.lock().unwrap().cancel_flag.store(true, Ordering::SeqCst);
+                }
+            });
+            let rc = compress_cold_items(
+                ts.clone(),
+                emit,
+                vec![json!([src.to_string_lossy().to_string()]), json!(1), json!(false), json!(false)],
+            );
+            assert_eq!(rc["ok"], json!(false), "{}", rc);
+            assert_eq!(rc["cancelled"], json!(true), "{}", rc);
+            assert!(!ts.lock().unwrap().running);
+            let seen = evs.lock().unwrap().clone();
+            assert!(seen.contains(&"task_start".to_string()), "{:?}", seen);
+            assert!(seen.contains(&"task_done".to_string()), "{:?}", seen);
+
+            // Real compression with keep original emits task_start/task_progress/task_done and sets recycle_failed=false
+            let evs2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let evs2_c = evs2.clone();
+            let emit2: EventEmitter = Arc::new(move |ev: &str, _| {
+                evs2_c.lock().unwrap().push(ev.to_string());
+            });
+            let r_ok = compress_cold_items(
+                ts.clone(),
+                emit2,
+                vec![json!([src.to_string_lossy().to_string()]), json!(1), json!(false), json!(false)],
+            );
+            assert_eq!(r_ok["ok"], json!(true), "{}", r_ok);
+            let item0 = &r_ok["results"][0];
+            assert_eq!(item0["ok"], json!(true), "{}", r_ok);
+            assert_eq!(item0["recycle_failed"], json!(false), "{}", r_ok);
+            let seen2 = evs2.lock().unwrap().clone();
+            assert!(seen2.contains(&"task_start".to_string()), "{:?}", seen2);
+            assert!(seen2.contains(&"task_progress".to_string()), "{:?}", seen2);
+            assert!(seen2.contains(&"task_done".to_string()), "{:?}", seen2);
+
+            // Locked file (held open with FILE_SHARE_READ only, no FILE_SHARE_DELETE) forces delete failure -> recycle_failed=true
+            let locked_src = tmp.join("locked.txt");
+            fs::write(&locked_src, "compressible locked text ".repeat(2000)).unwrap();
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock_handle = OpenOptions::new().read(true).share_mode(1).open(&locked_src).unwrap();
+            let r_lock = compress_cold_items(
+                ts.clone(),
+                noop_emitter(),
+                vec![json!([locked_src.to_string_lossy().to_string()]), json!(1), json!(false), json!(true)],
+            );
+            assert_eq!(r_lock["ok"], json!(true), "{}", r_lock);
+            let l0 = &r_lock["results"][0];
+            assert_eq!(l0["ok"], json!(true), "{}", r_lock);
+            assert_eq!(l0["recycle_failed"], json!(true), "locked file must report recycle_failed=true: {}", r_lock);
+            drop(_lock_handle);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

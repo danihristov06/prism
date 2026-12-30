@@ -1,10 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <new>
 #include <type_traits>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 namespace prism {
 
@@ -24,6 +29,14 @@ public:
 
     template <typename U>
     DefaultInitAlloc(const DefaultInitAlloc<U>&) noexcept {}
+
+    T* allocate(std::size_t n) {
+        return Base::allocate(n);
+    }
+
+    void deallocate(T* p, std::size_t n) noexcept {
+        Base::deallocate(p, n);
+    }
 
     template <typename U>
     void construct(U* p) noexcept(std::is_nothrow_default_constructible_v<U>) {

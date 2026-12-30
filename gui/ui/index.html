@@ -19,7 +19,7 @@
         </div>
         <div class="brand-text">
           <div class="brand-name">PRISM</div>
-          <div class="brand-sub" id="brand-version">Studio v2.0.8</div>
+          <div class="brand-sub" id="brand-version">Studio v2.2.0</div>
         </div>
         <button id="btn-sidebar-toggle" class="sidebar-toggle-btn" title="Collapse sidebar (Ctrl+B)" aria-label="Toggle sidebar">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="15 9 12 12 15 15"/></svg>
@@ -45,9 +45,13 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <span>Storage Optimizer</span>
         </button>
+        <button class="nav-item" data-view="archives">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+          <span>Archives</span>
+        </button>
         <button class="nav-item" data-view="vault">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span>Direct-Use Vault</span>
+          <span>PRISM Shelf</span>
         </button>
         <button class="nav-item" data-view="benchmarks">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
@@ -204,17 +208,29 @@
             <label class="field-label">Level: <span id="comp-level-val">5</span></label>
             <input type="range" id="comp-level" min="1" max="9" value="5" class="slider" />
 
-            <label class="field-label">Threads</label>
-            <select id="comp-threads" class="input">
-              <option value="0" selected>Auto (All CPU Cores)</option>
-              <option value="2">2 Threads</option>
-              <option value="4">4 Threads</option>
-              <option value="6">6 Threads</option>
-              <option value="8">8 Threads</option>
-              <option value="10">10 Threads</option>
-              <option value="12">12 Threads</option>
-              <option value="16">16 Threads</option>
-            </select>
+            <div class="modal-grid-2">
+              <div class="modal-field">
+                <label class="field-label">Threads</label>
+                <select id="comp-threads" class="input">
+                  <option value="0" selected>Auto (All CPU Cores)</option>
+                  <option value="2">2 Threads</option>
+                  <option value="4">4 Threads</option>
+                  <option value="6">6 Threads</option>
+                  <option value="8">8 Threads</option>
+                  <option value="10">10 Threads</option>
+                  <option value="12">12 Threads</option>
+                  <option value="16">16 Threads</option>
+                </select>
+              </div>
+              <div class="modal-field">
+                <label class="field-label">Compute</label>
+                <select id="comp-device" class="input">
+                  <option value="cpu" selected>CPU</option>
+                  <option value="gpu">GPU (OpenCL)</option>
+                  <option value="auto">Auto</option>
+                </select>
+              </div>
+            </div>
 
             <label class="field-label">Output Archive</label>
             <div class="input-row">
@@ -595,32 +611,92 @@
         </div>
       </section>
 
-      <!-- VIEW 4: DIRECT-USE VAULT -->
+      <!-- VIEW: ARCHIVES LIBRARY & INSTANT SEARCH -->
+      <section id="view-archives" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Archives Library</h1>
+            <p class="subtitle">Instant Everything-style search across every <code>.prism</code> archive &amp; inner file on your PC</p>
+          </div>
+          <div class="header-actions">
+            <span class="arch-engine-badge" id="arch-engine-badge" title="Active archive discovery engine">Native Fast Index</span>
+            <button class="btn-secondary" id="arch-rescan-btn" title="Rescan PC for .prism archives">Rescan PC</button>
+          </div>
+        </header>
+
+        <div class="arch-search-panel">
+          <div class="arch-search-bar">
+            <svg class="arch-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" id="arch-search-input" class="arch-search-input" placeholder="Search archives &amp; inner files... (Ctrl+K)" autocomplete="off" spellcheck="false" />
+            <button class="btn-ghost btn-sm arch-clear-btn hidden" id="arch-search-clear" title="Clear search">&times;</button>
+          </div>
+          <div class="arch-filter-row">
+            <div class="arch-chips" id="arch-filter-chips">
+              <button class="arch-chip active" data-arch-cat="all">All</button>
+              <button class="arch-chip" data-arch-cat="archives">Archives</button>
+              <button class="arch-chip" data-arch-cat="files">Inner Files</button>
+              <button class="arch-chip" data-arch-cat="games">Games</button>
+              <button class="arch-chip" data-arch-cat="code">Code</button>
+              <button class="arch-chip" data-arch-cat="media">Media</button>
+            </div>
+            <span class="arch-syntax-hint">ext:png &middot; size:&gt;10mb &middot; arc:games &middot; *wildcards*</span>
+          </div>
+        </div>
+
+        <div class="arch-stats-strip" id="arch-stats-strip">
+          <div class="arch-stat"><small>Archives Found</small><strong id="arch-stat-count">0</strong></div>
+          <div class="arch-stat"><small>Archived Size</small><strong id="arch-stat-compressed">0 B</strong></div>
+          <div class="arch-stat"><small>Original Size</small><strong id="arch-stat-orig">0 B</strong></div>
+          <div class="arch-stat"><small>Space Saved</small><strong id="arch-stat-saved" class="arch-stat-green">0 B</strong></div>
+        </div>
+
+        <div class="card card-fill arch-results-card">
+          <div class="arch-results-head">
+            <span id="arch-results-meta" class="subtitle">Ready to search indexed archives</span>
+          </div>
+          <div class="arch-results-list" id="arch-results-list"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: PRISM SHELF -->
       <section id="view-vault" class="view">
         <header class="view-header">
           <div>
-            <h1>Direct-Use Vault</h1>
-            <p class="subtitle">Keep files &amp; folders compressed on disk — open directly with 1 click (verified SHA-256)</p>
+            <h1>PRISM Shelf</h1>
+            <p class="subtitle">Keep files &amp; folders compressed on disk — instant open from cache with smart media modes (SHA-256 verified)</p>
           </div>
           <div class="header-actions">
-            <select id="vault-add-level" class="input" style="width:auto;min-width:116px" title="Compression level for newly added vault items">
+            <select id="vault-media-mode" class="input" style="width:auto;min-width:170px" title="Media handling mode when shelving files/folders">
+              <option value="lossless" selected>Lossless Native</option>
+              <option value="hybrid">Smart Hybrid (App-Safe)</option>
+              <option value="max_space">Max Space (WebP/HEVC)</option>
+            </select>
+            <select id="vault-add-level" class="input" style="width:auto;min-width:108px" title="Compression level for newly shelved items">
               <option value="1">L1 Fast</option>
               <option value="5" selected>L5 Normal</option>
               <option value="9">L9 Ultra</option>
             </select>
-            <button class="btn-secondary" id="btn-vault-add-folder" title="Compress a folder into the Vault">+ Add Folder</button>
-            <button class="btn-primary" id="btn-vault-add" title="Compress one or more files into the Vault">+ Add Files</button>
+            <button class="btn-secondary" id="btn-vault-add-folder" title="Compress a folder into PRISM Shelf">+ Shelve Folder</button>
+            <button class="btn-primary" id="btn-vault-add" title="Compress one or more files into PRISM Shelf">+ Shelve Files</button>
           </div>
         </header>
 
+        <div class="shelf-summary-bar" id="vault-summary-bar">
+          <div class="shelf-summary-stats">
+            <span class="shelf-sum-pill">Saved: <strong id="vault-sum-saved">0 B</strong></span>
+            <span class="shelf-sum-pill">Cache: <strong id="vault-sum-cache">0 B</strong></span>
+          </div>
+          <button class="btn-secondary btn-sm" id="btn-vault-evict-all" title="Clear local cache for all non-pinned Shelf items (archives stay safe)">Clear Non-Pinned Cache</button>
+        </div>
+
         <div class="kpi-row" id="vault-kpis"></div>
         <div class="toolbar-row vault-toolbar">
-          <input type="text" id="vault-search" class="input" placeholder="Search vault... (Ctrl+F)" style="max-width:280px" />
+          <input type="text" id="vault-search" class="input" placeholder="Search PRISM Shelf... (Ctrl+F)" style="max-width:280px" />
           <label class="vault-recycle-toggle" title="After SHA-256 verification succeeds, move the original uncompressed file/folder to the Windows Recycle Bin">
             <input type="checkbox" id="vault-recycle-orig" checked />
             <span>Recycle original after verify</span>
           </label>
-          <span class="subtitle vault-drop-hint">Tip: Drag &amp; drop files or folders here to add</span>
+          <span class="subtitle vault-drop-hint">Tip: Drag &amp; drop files or folders here to shelve</span>
         </div>
 
         <div class="card card-fill">
@@ -629,10 +705,10 @@
               <thead>
                 <tr>
                   <th>Name</th>
-                  <th style="width:110px">Original</th>
-                  <th style="width:110px">Compressed</th>
-                  <th style="width:110px">Saved</th>
-                  <th style="width:270px">Actions</th>
+                  <th style="width:100px">Original</th>
+                  <th style="width:100px">Compressed</th>
+                  <th style="width:100px">Saved</th>
+                  <th style="width:360px">Actions</th>
                 </tr>
               </thead>
               <tbody id="vault-tbody"></tbody>
@@ -802,11 +878,24 @@
               <option value="9">Ultra (Level 9)</option>
             </select>
 
-            <label class="field-label">Default Threads</label>
-            <select id="set-threads" class="input">
-              <option value="0" selected>Auto (All CPU Cores)</option>
-            </select>
+            <div class="modal-grid-2">
+              <div class="modal-field">
+                <label class="field-label">Default Threads</label>
+                <select id="set-threads" class="input">
+                  <option value="0" selected>Auto (All CPU Cores)</option>
+                </select>
+              </div>
+              <div class="modal-field">
+                <label class="field-label">Compute Device</label>
+                <select id="set-compute-device" class="input">
+                  <option value="cpu" selected>CPU</option>
+                  <option value="gpu">GPU (OpenCL)</option>
+                  <option value="auto">Auto (GPU when faster)</option>
+                </select>
+              </div>
+            </div>
             <p class="subtitle status-note" id="cpu-info-note">Detecting CPU...</p>
+            <p class="subtitle status-note" id="gpu-info-note">Detecting GPU...</p>
 
             <label class="field-label">Default Overwrite Policy</label>
             <select id="set-overwrite" class="input">
@@ -1240,6 +1329,7 @@
   <div class="modal-card">
     <h3>Keyboard shortcuts</h3>
     <table class="kbd-table">
+      <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Instant Archives Library search</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Focus filter</td></tr>
       <tr><td><kbd>F5</kbd></td><td>Refresh folder</td></tr>
       <tr><td><kbd>Alt</kbd>+<kbd>&larr;</kbd>/<kbd>&rarr;</kbd></td><td>History back / forward</td></tr>
@@ -1247,7 +1337,7 @@
       <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select all optimizable rows</td></tr>
       <tr><td><kbd>Space</kbd></td><td>Optimizer: cycle active row mark</td></tr>
       <tr><td><kbd>O</kbd> / <kbd>D</kbd></td><td>Optimizer: toggle Optimize / Delete mark</td></tr>
-      <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>..<kbd>7</kbd></td><td>Switch view</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>..<kbd>8</kbd></td><td>Switch view</td></tr>
       <tr><td><kbd>Ctrl+B</kbd></td><td>Collapse / expand sidebar menu</td></tr>
       <tr><td><kbd>Esc</kbd></td><td>Close dialogs / menus / clear selection</td></tr>
       <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>

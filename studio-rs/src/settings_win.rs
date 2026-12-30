@@ -1,6 +1,7 @@
 use crate::prism_cli::{find_prism_exe, new_command_no_window, EventEmitter};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{GlobalFree, ERROR_SUCCESS};
 use windows_sys::Win32::System::DataExchange::{
@@ -60,6 +61,7 @@ fn default_settings() -> Map<String, Value> {
         "size_unit": "MB (1024)",
         "default_level": 9,
         "default_threads": 0,
+        "compute_device": "cpu",
         "default_output_dir": "",
         "enable_ptns": true,
         "overwrite_policy": "ask",
@@ -128,16 +130,120 @@ fn clamp_threads(v: &Value, max_t: usize) -> i64 {
     }
 }
 
+fn normalize_compute_device(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gpu" => "gpu".to_string(),
+        "auto" => "auto".to_string(),
+        _ => "cpu".to_string(),
+    }
+}
+
+pub(crate) fn current_compute_device() -> String {
+    let s = load_settings();
+    let raw = s.get("compute_device").and_then(|v| v.as_str()).unwrap_or("cpu");
+    normalize_compute_device(raw)
+}
+
+pub(crate) fn append_device_arg(cmd: &mut std::process::Command) {
+    let dev = current_compute_device();
+    if dev != "cpu" {
+        cmd.args(["--device", &dev]);
+    }
+}
+
+fn default_gpu_info() -> Value {
+    json!({
+        "available": false,
+        "name": "",
+        "vram_mb": 0,
+        "compute_units": 0,
+        "unified": false
+    })
+}
+
+fn parse_gpu_info_json(stdout: &str) -> Value {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(avail) = v.get("available").and_then(|x| x.as_bool()) {
+                let mut obj = Map::new();
+                obj.insert("available".into(), json!(avail));
+                obj.insert(
+                    "name".into(),
+                    json!(v.get("name").and_then(|x| x.as_str()).unwrap_or("")),
+                );
+                obj.insert(
+                    "vram_mb".into(),
+                    json!(v.get("vram_mb").and_then(|x| x.as_u64()).unwrap_or(0)),
+                );
+                obj.insert(
+                    "compute_units".into(),
+                    json!(v.get("compute_units").and_then(|x| x.as_u64()).unwrap_or(0)),
+                );
+                obj.insert(
+                    "unified".into(),
+                    json!(v.get("unified").and_then(|x| x.as_bool()).unwrap_or(false)),
+                );
+                if let Some(vendor) = v.get("vendor").and_then(|x| x.as_str()) {
+                    obj.insert("vendor".into(), json!(vendor));
+                }
+                if let Some(discrete) = v.get("discrete").and_then(|x| x.as_bool()) {
+                    obj.insert("discrete".into(), json!(discrete));
+                }
+                if let Some(clock) = v.get("clock_mhz").and_then(|x| x.as_u64()) {
+                    obj.insert("clock_mhz".into(), json!(clock));
+                }
+                if let Some(max_alloc) = v.get("max_alloc_mb").and_then(|x| x.as_u64()) {
+                    obj.insert("max_alloc_mb".into(), json!(max_alloc));
+                }
+                if let Some(ocl) = v.get("opencl_version").and_then(|x| x.as_str()) {
+                    obj.insert("opencl_version".into(), json!(ocl));
+                }
+                return Value::Object(obj);
+            }
+        }
+    }
+    default_gpu_info()
+}
+
+fn detect_gpu_info() -> Value {
+    static GPU_INFO: OnceLock<Value> = OnceLock::new();
+    GPU_INFO
+        .get_or_init(|| {
+            let Some(exe) = find_prism_exe() else {
+                return default_gpu_info();
+            };
+            let Ok(out) = new_command_no_window(&exe).arg("gpu-info").output() else {
+                return default_gpu_info();
+            };
+            if !out.status.success() {
+                return default_gpu_info();
+            }
+            parse_gpu_info_json(&String::from_utf8_lossy(&out.stdout))
+        })
+        .clone()
+}
+
 fn build_settings(mut s: Map<String, Value>) -> Value {
     let logical = logical_threads();
     let dt = clamp_threads(s.get("default_threads").unwrap_or(&Value::Null), logical);
     s.insert("default_threads".into(), json!(dt));
+    let dev = normalize_compute_device(
+        s.get("compute_device")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cpu"),
+    );
+    s.insert("compute_device".into(), json!(dev));
     s.insert("app_version".into(), json!(env!("CARGO_PKG_VERSION")));
     s.insert(
         "cpu_info".into(),
         json!({ "physical_cores": physical_cores(logical), "logical_threads": logical }),
     );
     s.insert("cpu_threads".into(), json!(logical));
+    s.insert("gpu_info".into(), detect_gpu_info());
     s.insert("prism_associated".into(), json!(is_prism_associated()));
     s.insert("shell_registered".into(), json!(is_registered()));
     s.insert(
@@ -164,13 +270,18 @@ pub fn save_settings(args: Vec<Value>) -> Value {
         for (k, v) in upd {
             if matches!(
                 k.as_str(),
-                "app_version" | "cpu_info" | "cpu_threads" | "prism_associated" | "shell_registered"
-                    | "everything_status" | "media_capabilities"
+                "app_version" | "cpu_info" | "cpu_threads" | "gpu_info" | "prism_associated"
+                    | "shell_registered" | "everything_status" | "media_capabilities"
             ) {
                 continue;
             }
             if k == "default_threads" {
                 s.insert(k.clone(), json!(clamp_threads(v, logical)));
+            } else if k == "compute_device" {
+                s.insert(
+                    k.clone(),
+                    json!(normalize_compute_device(v.as_str().unwrap_or("cpu"))),
+                );
             } else {
                 s.insert(k.clone(), v.clone());
             }
@@ -703,6 +814,7 @@ pub fn start_custom_benchmark(emit: EventEmitter, args: Vec<Value>) -> Value {
                 "--level", &lvl.to_string(),
                 "--threads", &threads.to_string(),
             ]);
+            append_device_arg(&mut cmd);
             let child_res = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
             let ok = match child_res {
                 Ok(mut ch) => {
@@ -736,6 +848,7 @@ pub fn start_custom_benchmark(emit: EventEmitter, args: Vec<Value>) -> Value {
             let t_dec = Instant::now();
             let mut dec_cmd = new_command_no_window(&prism_exe);
             dec_cmd.args(["t", out_prism.to_string_lossy().as_ref(), "--threads", &threads.to_string()]);
+            append_device_arg(&mut dec_cmd);
             let dec_ok = match dec_cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
                 Ok(mut ch) => {
                     *bench_child_pid().lock().unwrap() = Some(ch.id());
@@ -836,4 +949,71 @@ pub fn delete_custom_benchmark(args: Vec<Value>) -> Value {
 pub fn clear_custom_benchmarks() -> Value {
     save_custom(&[]);
     json!([])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_compute_device_clamps_invalid_values_to_cpu() {
+        assert_eq!(normalize_compute_device("cpu"), "cpu");
+        assert_eq!(normalize_compute_device("GPU"), "gpu");
+        assert_eq!(normalize_compute_device(" Auto "), "auto");
+        assert_eq!(normalize_compute_device("cuda"), "cpu");
+        assert_eq!(normalize_compute_device(""), "cpu");
+    }
+
+    #[test]
+    fn parse_gpu_info_json_handles_valid_and_fallback() {
+        let ok = parse_gpu_info_json(
+            "info line\n{\"available\":true,\"name\":\"AMD Radeon(TM) Graphics\",\"vram_mb\":512,\"compute_units\":6,\"unified\":true}\n",
+        );
+        assert_eq!(ok["available"], json!(true));
+        assert_eq!(ok["name"], json!("AMD Radeon(TM) Graphics"));
+        assert_eq!(ok["vram_mb"], json!(512));
+        assert_eq!(ok["compute_units"], json!(6));
+        assert_eq!(ok["unified"], json!(true));
+        assert!(ok.get("vendor").is_none());
+        assert!(ok.get("discrete").is_none());
+
+        let fb = parse_gpu_info_json("not json at all");
+        assert_eq!(fb["available"], json!(false));
+        assert_eq!(fb["name"], json!(""));
+        assert_eq!(fb["vram_mb"], json!(0));
+        assert_eq!(fb["compute_units"], json!(0));
+        assert_eq!(fb["unified"], json!(false));
+    }
+
+    #[test]
+    fn parse_gpu_info_json_preserves_optional_multivendor_fields() {
+        let nv = parse_gpu_info_json(
+            "{\"available\":true,\"vendor\":\"NVIDIA\",\"name\":\"RTX 4070\",\"vram_mb\":12288,\"compute_units\":46,\"unified\":false,\"discrete\":true,\"clock_mhz\":2475,\"max_alloc_mb\":3072,\"opencl_version\":\"OpenCL 3.0\"}\n",
+        );
+        assert_eq!(nv["available"], json!(true));
+        assert_eq!(nv["vendor"], json!("NVIDIA"));
+        assert_eq!(nv["name"], json!("RTX 4070"));
+        assert_eq!(nv["vram_mb"], json!(12288));
+        assert_eq!(nv["compute_units"], json!(46));
+        assert_eq!(nv["unified"], json!(false));
+        assert_eq!(nv["discrete"], json!(true));
+        assert_eq!(nv["clock_mhz"], json!(2475));
+        assert_eq!(nv["max_alloc_mb"], json!(3072));
+        assert_eq!(nv["opencl_version"], json!("OpenCL 3.0"));
+    }
+
+    #[test]
+    fn compute_device_setting_roundtrip_and_gpu_info_readonly() {
+        let orig = current_compute_device();
+        let saved = save_settings(vec![json!({
+            "compute_device": "gpu",
+            "gpu_info": { "available": true, "name": "spoofed" }
+        })]);
+        assert_eq!(saved["compute_device"], json!("gpu"));
+        assert_eq!(current_compute_device(), "gpu");
+        assert_ne!(saved["gpu_info"]["name"], json!("spoofed"));
+
+        let restored = save_settings(vec![json!({ "compute_device": orig })]);
+        assert_eq!(restored["compute_device"], json!(orig));
+    }
 }

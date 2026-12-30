@@ -768,6 +768,564 @@ def _suite_f_streaming_repack(td):
     return results
 
 
+def _suite_g_fast_unified(td):
+    """Verify unified PRISM fast-tier (L1 & L2: QLFC_FAST + HC4 LZMA2) across c, r, t --sha256, d, l, x1, xm, i, meta, plus v2.0.8 compat."""
+    import random
+    import zipfile
+
+    results = {}
+
+    # 1. L1 directory archive (>9 MiB text/binary + incompressible store bucket)
+    t0 = time.perf_counter()
+    fdir = os.path.join(td, "fast_l1_dir")
+    os.makedirs(os.path.join(fdir, "sub"), exist_ok=True)
+    big_txt = (b"PRISM_UNIFIED_FAST_L1_TEXT_RECORD_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n") * 150_000  # ~10.65 MiB
+    small_json = (b'{"id":123,"status":"ok","msg":"fast_unified_payload"}\n') * 2000
+    rng = random.Random(20261226)
+    incomp = rng.randbytes(512 * 1024)
+    p_big = os.path.join(fdir, "big.log")
+    p_json = os.path.join(fdir, "sub", "data.json")
+    p_rand = os.path.join(fdir, "sub", "rand.bin")
+    open(p_big, "wb").write(big_txt)
+    open(p_json, "wb").write(small_json)
+    open(p_rand, "wb").write(incomp)
+
+    arc1 = os.path.join(td, "fast_l1.prism")
+    ext1 = os.path.join(td, "fast_l1_ext")
+    x1_out = os.path.join(td, "fast_l1_x1.json")
+    xm_dir = os.path.join(td, "fast_l1_xm")
+
+    rc, out, _ = _run_prism_affined(["c", "--level", "1", "--threads", "4", "-y", fdir, arc1])
+    assert rc == 0, f"prism c L1 fast dir failed: {out}"
+    rc, out, _ = _run_prism_affined(["t", arc1, "--sha256"])
+    assert rc == 0, f"prism t L1 fast dir failed: {out}"
+    rc, out, _ = _run_prism_affined(["l", arc1])
+    assert rc == 0 and "big.log" in out, f"prism l L1 fast dir failed: {out}"
+    rc, out, _ = _run_prism_affined(["d", arc1, ext1, "-y"])
+    assert rc == 0, f"prism d L1 fast dir failed: {out}"
+    assert _sha256_file(os.path.join(ext1, "big.log")) == _sha256_file(p_big)
+    assert _sha256_file(os.path.join(ext1, "sub", "data.json")) == _sha256_file(p_json)
+    assert _sha256_file(os.path.join(ext1, "sub", "rand.bin")) == _sha256_file(p_rand)
+    rc, out, _ = _run_prism_affined(["x1", arc1, "sub/data.json", x1_out, "-y"])
+    assert rc == 0 and open(x1_out, "rb").read() == small_json, f"prism x1 L1 fast failed: {out}"
+    rc, out, _ = _run_prism_affined(["xm", arc1, xm_dir, "big.log", "sub/rand.bin", "-y"])
+    assert rc == 0, f"prism xm L1 fast failed: {out}"
+    assert open(os.path.join(xm_dir, "big.log"), "rb").read() == big_txt
+    assert open(os.path.join(xm_dir, "sub", "rand.bin"), "rb").read() == incomp
+
+    orig_l1 = len(big_txt) + len(small_json) + len(incomp)
+    assert os.path.getsize(arc1) < orig_l1 * 0.25, "L1 fast dir archive should compress well"
+    results["fast_unified_l1_dir"] = {
+        "ok": True,
+        "orig_bytes": orig_l1,
+        "comp_bytes": os.path.getsize(arc1),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 2. L2 single-stream (small + >10 MiB text/binary) & L1/L2 repack + PMET + v2.0.8 compat
+    t0 = time.perf_counter()
+    s_small = os.path.join(td, "fast_l2_small.txt")
+    s_big = os.path.join(td, "fast_l2_big.txt")
+    open(s_small, "wb").write(small_json)
+    open(s_big, "wb").write(big_txt)
+
+    for tag, src_p, lvl in [("sm", s_small, "2"), ("bg", s_big, "2")]:
+        a_p = os.path.join(td, f"fast_l2_{tag}.prism")
+        d_p = os.path.join(td, f"fast_l2_{tag}.out")
+        rc, out, _ = _run_prism_affined(["c", "--level", lvl, "--threads", "4", "-y", src_p, a_p])
+        assert rc == 0, f"prism c L2 single {tag} failed: {out}"
+        rc, info_out, _ = _run_prism_affined(["i", a_p])
+        assert rc == 0 and "ZSTD" not in info_out, f"prism i L2 single {tag} unexpectedly mentions ZSTD: {info_out}"
+        rc, out, _ = _run_prism_affined(["t", a_p, "--sha256"])
+        assert rc == 0, f"prism t L2 single {tag} failed: {out}"
+        rc, out, _ = _run_prism_affined(["d", a_p, d_p, "-y"])
+        assert rc == 0, f"prism d L2 single {tag} failed: {out}"
+        assert _sha256_file(d_p) == _sha256_file(src_p)
+
+    # Repack at L1 and L2 with --meta (also tests cmd_repack PMET footer)
+    rz_path = os.path.join(td, "fast_repack.zip")
+    with zipfile.ZipFile(rz_path, "w") as zf:
+        zf.writestr("a/doc.json", small_json, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("b/doc2.json", small_json, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("c/rand.bin", incomp[:65536], compress_type=zipfile.ZIP_STORED)
+
+    for lvl in ("1", "2"):
+        r_arc = os.path.join(td, f"fast_repack_l{lvl}.prism")
+        r_ext = os.path.join(td, f"fast_repack_l{lvl}_ext")
+        r_x1 = os.path.join(td, f"fast_repack_l{lvl}_x1.json")
+        rc, out, _ = _run_prism_affined(["r", "--level", lvl, "--threads", "4", "--meta", "-y", rz_path, r_arc])
+        assert rc == 0, f"prism r L{lvl} failed: {out}"
+        rc, meta_out, _ = _run_prism_affined(["meta", r_arc])
+        assert rc == 0 and '"has_pmet":true' in meta_out, f"prism r --meta L{lvl} missing PMET: {meta_out}"
+        rc, out, _ = _run_prism_affined(["t", r_arc, "--sha256"])
+        assert rc == 0, f"prism t repack L{lvl} failed: {out}"
+        rc, out, _ = _run_prism_affined(["d", r_arc, r_ext, "-y"])
+        assert rc == 0, f"prism d repack L{lvl} failed: {out}"
+        assert open(os.path.join(r_ext, "a", "doc.json"), "rb").read() == small_json
+        assert open(os.path.join(r_ext, "b", "doc2.json"), "rb").read() == small_json
+        assert open(os.path.join(r_ext, "c", "rand.bin"), "rb").read() == incomp[:65536]
+        rc, out, _ = _run_prism_affined(["x1", r_arc, "a/doc.json", r_x1, "-y"])
+        assert rc == 0 and open(r_x1, "rb").read() == small_json, f"prism x1 repack L{lvl} failed: {out}"
+
+    # Backward compatibility: decode a v2.0.8 L1 archive with the current binary if available
+    v208_bin = r"C:\Users\dani\.gemini\antigravity-cli\brain\21d263a4-4cde-4911-a07e-237f1e1494ad\scratch\prism_v208_baseline.exe"
+    if os.path.exists(v208_bin):
+        v208_arc = os.path.join(td, "v208_l1_compat.prism")
+        r_v = subprocess.run([v208_bin, "c", "--level", "1", "--threads", "4", "-y", fdir, v208_arc], capture_output=True, text=True)
+        assert r_v.returncode == 0, f"v208 compress failed: {r_v.stdout} {r_v.stderr}"
+        rc, out, _ = _run_prism_affined(["t", v208_arc, "--sha256"])
+        assert rc == 0, f"v208 archive verify failed on iter5 binary: {out}"
+
+    results["fast_unified_l2_single_repack"] = {
+        "ok": True,
+        "orig_bytes": len(big_txt),
+        "comp_bytes": os.path.getsize(os.path.join(td, "fast_l2_bg.prism")),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 3. GPU info + --device gpu vs --device cpu bit-exact round-trip (stride + RGBA + float32)
+    t0 = time.perf_counter()
+    rc_gi, gi_out, _ = _run_prism_affined(["gpu-info"])
+    assert rc_gi == 0, f"prism gpu-info failed: {gi_out}"
+    gi = json.loads(gi_out.strip().splitlines()[-1])
+    for k in ("available", "name", "vram_mb", "compute_units", "unified"):
+        assert k in gi, f"gpu-info missing key {k}: {gi}"
+
+    # Build 4.5 MiB stride-16, 4.5 MiB smooth RGBA, and 4.5 MiB smooth float32 files to exercise all GPU kernels
+    import math
+    import struct
+    g_stride = os.path.join(td, "gpu_stride16.bin")
+    n_rec = (4 * 1024 * 1024 + 512 * 1024) // 16
+    buf_s = bytearray(n_rec * 16)
+    for idx in range(n_rec):
+        struct.pack_into("<QII", buf_s, idx * 16, 1_000_000_000 + idx * 17, idx * 3, (idx * 7) & 0xFFFF)
+    open(g_stride, "wb").write(buf_s)
+
+    g_rgba = os.path.join(td, "gpu_rgba.raw")
+    n_px = (4 * 1024 * 1024 + 512 * 1024) // 4
+    buf_rgba = bytearray(n_px * 4)
+    for idx in range(n_px):
+        o = idx * 4
+        v = (idx >> 2) & 0xFF
+        buf_rgba[o] = v
+        buf_rgba[o + 1] = (v + 12) & 0xFF
+        buf_rgba[o + 2] = (v + 24) & 0xFF
+        buf_rgba[o + 3] = 255
+    open(g_rgba, "wb").write(buf_rgba)
+
+    g_f32 = os.path.join(td, "gpu_float32.bin")
+    n_f = (4 * 1024 * 1024 + 512 * 1024) // 4
+    buf_f = bytearray(n_f * 4)
+    for idx in range(n_f):
+        struct.pack_into("<f", buf_f, idx * 4, 1.0 + 0.0001 * (idx & 1023) + 0.25 * math.sin(idx * 0.01))
+    open(g_f32, "wb").write(buf_f)
+
+    g_pcm = os.path.join(td, "gpu_pcm16.wav")
+    pcm_frames = (4 * 1024 * 1024 + 512 * 1024) // 4
+    pcm_bytes = pcm_frames * 4
+    buf_pcm = bytearray(44 + pcm_bytes)
+    buf_pcm[0:4] = b"RIFF"
+    struct.pack_into("<I", buf_pcm, 4, 36 + pcm_bytes)
+    buf_pcm[8:12] = b"WAVE"
+    buf_pcm[12:16] = b"fmt "
+    struct.pack_into("<IHHIIHH", buf_pcm, 16, 16, 1, 2, 44100, 44100 * 4, 4, 16)
+    buf_pcm[36:40] = b"data"
+    struct.pack_into("<I", buf_pcm, 40, pcm_bytes)
+    for idx in range(pcm_frames):
+        s_l = int(18000.0 * math.sin(idx * 0.03))
+        s_r = int(16000.0 * math.cos(idx * 0.025))
+        struct.pack_into("<hh", buf_pcm, 44 + idx * 4, s_l, s_r)
+    open(g_pcm, "wb").write(buf_pcm)
+
+    # 4.5 MiB synthetic ARM64 ELF & SPARC ELF to verify GPU==CPU bit-exact BCJ parity
+    g_arm64 = os.path.join(td, "gpu_arm64.elf")
+    arm_sz = 4 * 1024 * 1024 + 512 * 1024
+    buf_arm = bytearray(arm_sz)
+    buf_arm[0:8] = b"\x7fELF\x02\x01\x01\x00"
+    struct.pack_into("<H", buf_arm, 16, 2)    # ET_EXEC
+    struct.pack_into("<H", buf_arm, 18, 183)  # EM_AARCH64
+    for idx in range(16, arm_sz // 4):
+        m = idx & 7
+        if m == 0:
+            instr = 0x94000000 | ((idx * 3 + 17) & 0x03FFFFFF)  # BL
+        elif m == 1:
+            instr = 0x90000000 | ((idx & 0x1F) << 0) | (((idx * 5) & 0x3) << 29) | (((idx * 7) & 0x7FFFF) << 5)  # ADRP
+        else:
+            instr = 0xD503201F  # NOP
+        struct.pack_into("<I", buf_arm, idx * 4, instr)
+    open(g_arm64, "wb").write(buf_arm)
+
+    g_sparc = os.path.join(td, "gpu_sparc.elf")
+    sparc_sz = 4 * 1024 * 1024 + 512 * 1024
+    buf_sparc = bytearray(sparc_sz)
+    buf_sparc[0:8] = b"\x7fELF\x02\x02\x01\x00"
+    struct.pack_into(">H", buf_sparc, 16, 2)  # ET_EXEC
+    struct.pack_into(">H", buf_sparc, 18, 2)  # EM_SPARC
+    for idx in range(16, sparc_sz // 4):
+        if (idx & 3) == 0:
+            instr = 0x40000000 | ((idx * 5 + 11) & 0x3FFFFFFF)  # CALL
+        else:
+            instr = 0x01000000  # NOP
+        struct.pack_into(">I", buf_sparc, idx * 4, instr)
+    open(g_sparc, "wb").write(buf_sparc)
+
+    # 16 MiB+ synthetic repeatable corpus to exercise gear_mask_scan (cdc_encode / lrm_encode) on GPU
+    g_gear = os.path.join(td, "gpu_gear16m.bin")
+    import random as _rnd
+    _rng = _rnd.Random(20903)
+    _blk_a = _rng.randbytes(4096)
+    _blk_b = b"PRISM_GEAR_SCAN_TEST_BLOCK_" * 150
+    _blk_b = _blk_b[:4096]
+    _buf_g = bytearray()
+    for _i in range(4200):  # ~17.2 MiB > 16 MiB iGPU threshold
+        if (_i & 3) == 0:
+            _buf_g.extend(_blk_a)
+        elif (_i & 3) == 1:
+            _buf_g.extend(_blk_b)
+        else:
+            _buf_g.extend(bytes((_j + _i * 13) & 0x7F for _j in range(4096)))
+    open(g_gear, "wb").write(_buf_g)
+
+    total_gpu_orig = 0
+    total_gpu_comp = 0
+    for tag, src_p in [("stride", g_stride), ("rgba", g_rgba), ("f32", g_f32), ("pcm16", g_pcm), ("arm64", g_arm64), ("sparc", g_sparc), ("gear16m", g_gear)]:
+        arc_cpu = os.path.join(td, f"gpu_{tag}_cpu.prism")
+        rc1, o1, _ = _run_prism_affined(["c", "--level", "5", "--threads", "4", "--device", "cpu", "-y", src_p, arc_cpu])
+        assert rc1 == 0, f"cpu {tag} compress failed: {o1}"
+        cpu_bytes = open(arc_cpu, "rb").read()
+        src_sha = _sha256_file(src_p)
+        for mode_label, extra_env in [("igpu", None), ("discrete", {"PRISM_GPU_FORCE_DISCRETE": "1"})]:
+            arc_gpu = os.path.join(td, f"gpu_{tag}_{mode_label}.prism")
+            out_gpu = os.path.join(td, f"gpu_{tag}_{mode_label}_dec.bin")
+            env_g = os.environ.copy()
+            if extra_env:
+                env_g.update(extra_env)
+            else:
+                env_g.pop("PRISM_GPU_FORCE_DISCRETE", None)
+            rc2 = subprocess.run([PRISM_EXE, "c", "--level", "5", "--threads", "4", "--device", "gpu", "-y", src_p, arc_gpu], env=env_g, capture_output=True, text=True)
+            assert rc2.returncode == 0, f"gpu({mode_label}) {tag} compress failed: {rc2.stdout}{rc2.stderr}"
+            assert open(arc_gpu, "rb").read() == cpu_bytes, f"GPU({mode_label}) vs CPU {tag} archive MUST be bit-exact identical!"
+            rc3 = subprocess.run([PRISM_EXE, "d", "--device", "gpu", "--threads", "4", "-y", arc_gpu, out_gpu], env=env_g, capture_output=True, text=True)
+            assert rc3.returncode == 0, f"gpu({mode_label}) {tag} decompress failed: {rc3.stdout}{rc3.stderr}"
+            assert _sha256_file(out_gpu) == src_sha, f"GPU({mode_label}) {tag} round-trip SHA-256 mismatch!"
+        total_gpu_orig += os.path.getsize(src_p)
+        total_gpu_comp += len(cpu_bytes)
+
+    results["gpu_opencl_bitexact"] = {
+        "ok": True,
+        "orig_bytes": total_gpu_orig,
+        "comp_bytes": total_gpu_comp,
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 4. QA regression tests: --help exit 0, invalid --device exit 1, Unicode paths
+    t0 = time.perf_counter()
+    for hf in ("--help", "-h"):
+        rc_h, o_h, _ = _run_prism_affined([hf])
+        assert rc_h == 0, f"{hf} must exit 0, got {rc_h}: {o_h}"
+    uni_dir = os.path.join(td, "tëst folder 日本語")
+    os.makedirs(os.path.join(uni_dir, "подпапка"), exist_ok=True)
+    uni_f1 = os.path.join(uni_dir, "café_file.txt")
+    uni_f2 = os.path.join(uni_dir, "подпапка", "データ.bin")
+    open(uni_f1, "wb").write(b"Hello Unicode world! " * 200)
+    open(uni_f2, "wb").write(bytes(range(256)) * 64)
+    uni_arc = os.path.join(td, "uni arc 日本語.prism")
+    uni_out = os.path.join(td, "out_ext 日本語")
+    rc_bad, o_bad, e_bad = _run_prism_affined(["c", uni_f1, os.path.join(td, "bad_dev.prism"), "--device", "foo", "-y"])
+    assert rc_bad == 1, f"invalid --device foo must exit 1, got {rc_bad}: {o_bad}{e_bad}"
+    rc_miss, o_miss, e_miss = _run_prism_affined(["c", uni_f1, os.path.join(td, "bad_dev2.prism"), "--device"])
+    assert rc_miss == 1, f"missing --device value must exit 1, got {rc_miss}: {o_miss}{e_miss}"
+    rc_uc, o_uc, e_uc = _run_prism_affined(["c", "--level", "5", "-y", uni_dir, uni_arc])
+    assert rc_uc == 0, f"unicode compress failed: {o_uc}{e_uc}"
+    rc_ut, o_ut, e_ut = _run_prism_affined(["t", "--sha256", uni_arc])
+    assert rc_ut == 0, f"unicode verify failed: {o_ut}{e_ut}"
+    rc_ui, o_ui, e_ui = _run_prism_affined(["i", uni_arc])
+    assert rc_ui == 0, f"unicode info failed: {o_ui}{e_ui}"
+    rc_ul, o_ul, e_ul = _run_prism_affined(["l", uni_arc])
+    assert rc_ul == 0, f"unicode list failed: {o_ul}{e_ul}"
+    rc_ud, o_ud, e_ud = _run_prism_affined(["d", "-y", uni_arc, uni_out])
+    assert rc_ud == 0, f"unicode decompress failed: {o_ud}{e_ud}"
+    assert _sha256_file(os.path.join(uni_out, "café_file.txt")) == _sha256_file(uni_f1)
+    assert _sha256_file(os.path.join(uni_out, "подпапка", "データ.bin")) == _sha256_file(uni_f2)
+    results["cli_qa_unicode_device_help"] = {
+        "ok": True,
+        "orig_bytes": os.path.getsize(uni_f1) + os.path.getsize(uni_f2),
+        "comp_bytes": os.path.getsize(uni_arc),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    return results
+
+
+def _suite_h_iter6_formats(td: str) -> dict:
+    """Verify FMT_SOURCEMAP (15) and FMT_PE_SPLIT (16) bit-exact roundtrip & compression ratio."""
+    results = {}
+
+    # 1. FMT_SOURCEMAP roundtrip (>= 64 KiB JS .map with VLQ mappings + sourcesContent + escapes)
+    t0 = time.perf_counter()
+    sm_src = os.path.join(td, "bundle.js.map")
+    sm_arc = os.path.join(td, "bundle.js.map.prism")
+    sm_out = os.path.join(td, "bundle.js.map.out")
+    vlq_seg = ";AAAA,SAAS,CAAC,GAAG,IAAI,CAAC,IAAI,GAAG,CAAC,EAAE,MAAM,CAAC,IAAI,CAAC"
+    mappings_val = (vlq_seg * 600)
+    js_unit = (
+        'export function compute(x) { const msg = "value=\\\\\\"" + x + "\\\\"; '
+        'return msg.length > 0 ? x * 2 + 1 : 0; }\\n'
+    )
+    src_entries = [json.dumps((js_unit * 40) + f"// src {i}\n") for i in range(8)]
+    sources_arr = ", ".join(f'"src/mod_{i}.js"' for i in range(8))
+    sm_payload = (
+        '{\n  "version": 3,\n  "file": "bundle.js",\n'
+        f'  "sources": [{sources_arr}],\n'
+        '  "names": ["compute", "msg", "length"],\n'
+        f'  "mappings": "{mappings_val}",\n'
+        f'  "sourcesContent": [{", ".join(src_entries)}]\n}}\n'
+    ).encode("utf-8")
+    assert len(sm_payload) >= 65536, f"Expected >= 64 KiB sourcemap, got {len(sm_payload)}"
+    open(sm_src, "wb").write(sm_payload)
+    rc, out, _ = _run_prism_affined(["c", "--level", "5", "--threads", "2", "-y", sm_src, sm_arc])
+    assert rc == 0, f"sourcemap compress failed: {out}"
+    rc, out, _ = _run_prism_affined(["t", "--sha256", sm_arc])
+    assert rc == 0, f"sourcemap verify failed: {out}"
+    rc, out, _ = _run_prism_affined(["x", "-y", sm_arc, sm_out])
+    assert rc == 0, f"sourcemap extract failed: {out}"
+    assert _sha256_file(sm_src) == _sha256_file(sm_out), "sourcemap SHA-256 mismatch!"
+    sm_comp = os.path.getsize(sm_arc)
+    assert sm_comp < len(sm_payload) * 0.15, f"sourcemap compression too weak: {len(sm_payload)} -> {sm_comp}"
+    results["fmt_sourcemap_roundtrip"] = {
+        "ok": True,
+        "orig_bytes": len(sm_payload),
+        "comp_bytes": sm_comp,
+        "ratio_pct": round(sm_comp * 100.0 / len(sm_payload), 2),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 2. FMT_PE_SPLIT roundtrip on a copy of prism.exe
+    t0 = time.perf_counter()
+    pe_src = os.path.join(td, "sample_prism.exe")
+    pe_arc = os.path.join(td, "sample_prism.exe.prism")
+    pe_out = os.path.join(td, "sample_prism.exe.out")
+    shutil.copy2(PRISM_EXE, pe_src)
+    pe_orig = os.path.getsize(pe_src)
+    rc, out, _ = _run_prism_affined(["c", "--level", "5", "--threads", "2", "-y", pe_src, pe_arc])
+    assert rc == 0, f"pe_split compress failed: {out}"
+    rc, out, _ = _run_prism_affined(["t", "--sha256", pe_arc])
+    assert rc == 0, f"pe_split verify failed: {out}"
+    rc, out, _ = _run_prism_affined(["x", "-y", pe_arc, pe_out])
+    assert rc == 0, f"pe_split extract failed: {out}"
+    assert _sha256_file(pe_src) == _sha256_file(pe_out), "pe_split SHA-256 mismatch!"
+    pe_comp = os.path.getsize(pe_arc)
+    assert pe_comp < pe_orig, f"pe_split did not compress: {pe_orig} -> {pe_comp}"
+    results["fmt_pe_split_roundtrip"] = {
+        "ok": True,
+        "orig_bytes": pe_orig,
+        "comp_bytes": pe_comp,
+        "ratio_pct": round(pe_comp * 100.0 / pe_orig, 2),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 3. FMT_PNG_PREFLATE roundtrip (>= 64 KiB multi-IDAT RGB PNG, zlib level 6)
+    import zlib
+    t0 = time.perf_counter()
+    png_src = os.path.join(td, "sample_multi_idat.png")
+    w, h = 1024, 512
+    raw_scanlines = bytearray()
+    for y in range(h):
+        raw_scanlines.append(1)  # Sub filter
+        tx = y & 63
+        prev_r = prev_g = prev_b = 0
+        for x in range(w):
+            sx = x & 63
+            tile = (x >> 6) ^ (y >> 6)
+            r = ((sx * 4 + tx * 2 + (tile & 7) * 17) ^ ((sx * tx) >> 3)) & 0xFF
+            g = ((sx * 2 + tx * 4 + (tile & 15) * 11) + ((sx ^ tx) << 1)) & 0xFF
+            b = (((sx + tx) * 3 + (tile & 3) * 29) & 0xFF)
+            raw_scanlines.extend(((r - prev_r) & 0xFF, (g - prev_g) & 0xFF, (b - prev_b) & 0xFF))
+            prev_r, prev_g, prev_b = r, g, b
+    zdata = zlib.compress(bytes(raw_scanlines), level=6)
+
+    def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png_parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr), _png_chunk(b"tEXt", b"Comment\x00prism-iter7")]
+    for off in range(0, len(zdata), 16384):
+        png_parts.append(_png_chunk(b"IDAT", zdata[off:off + 16384]))
+    png_parts.append(_png_chunk(b"IEND", b""))
+    png_bytes = b"".join(png_parts)
+    with open(png_src, "wb") as f:
+        f.write(png_bytes)
+    png_orig = len(png_bytes)
+    assert png_orig >= 65536, f"test PNG too small: {png_orig}"
+    png_comp_l5 = 0
+    png_comp_l9 = 0
+    for lvl in (5, 9):
+        png_arc = os.path.join(td, f"sample_multi_idat_l{lvl}.prism")
+        png_out = os.path.join(td, f"sample_multi_idat_l{lvl}.out.png")
+        rc, out, _ = _run_prism_affined(["c", "--level", str(lvl), "--threads", "2", "-y", png_src, png_arc])
+        assert rc == 0, f"png_preflate L{lvl} compress failed: {out}"
+        with open(png_arc, "rb") as af:
+            assert b"PSFP\x11" in af.read(64), f"FMT_PNG_PREFLATE (17) did not activate at L{lvl}"
+        rc, out, _ = _run_prism_affined(["t", "--sha256", png_arc])
+        assert rc == 0, f"png_preflate L{lvl} verify failed: {out}"
+        rc, out, _ = _run_prism_affined(["x", "-y", png_arc, png_out])
+        assert rc == 0, f"png_preflate L{lvl} extract failed: {out}"
+        assert _sha256_file(png_src) == _sha256_file(png_out), f"png_preflate L{lvl} SHA-256 mismatch!"
+        csz = os.path.getsize(png_arc)
+        assert csz < png_orig * 0.85, f"png_preflate L{lvl} compression too weak: {png_orig} -> {csz}"
+        if lvl == 5:
+            png_comp_l5 = csz
+        else:
+            png_comp_l9 = csz
+    results["fmt_png_preflate_roundtrip"] = {
+        "ok": True,
+        "orig_bytes": png_orig,
+        "comp_bytes": png_comp_l9,
+        "comp_bytes_l5": png_comp_l5,
+        "ratio_pct": round(png_comp_l9 * 100.0 / png_orig, 2),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 33. Parallel per-file PSFP inside directory archives (PNG + .map + PE/EXE + text) at L5 and L9
+    t0 = time.perf_counter()
+    psfp_dir = os.path.join(td, "dir_psfp_src")
+    os.makedirs(os.path.join(psfp_dir, "assets"), exist_ok=True)
+    os.makedirs(os.path.join(psfp_dir, "dist"), exist_ok=True)
+    os.makedirs(os.path.join(psfp_dir, "bin"), exist_ok=True)
+
+    p_tex_a = os.path.join(psfp_dir, "assets", "tex_a.png")
+    with open(p_tex_a, "wb") as f:
+        f.write(png_bytes)
+
+    raw_b = bytearray()
+    for y in range(512):
+        raw_b.append(2)  # Up filter
+        for x in range(1024):
+            sx = x & 63
+            ty = y & 63
+            tile = (x >> 6) * 7 + (y >> 6) * 13
+            v = ((sx * 5 + ty * 3 + tile * 17) ^ ((sx * ty) >> 2)) & 0xFF
+            g = ((sx * 7 + ty * 2 + tile * 29) ^ ((sx + 1) * (ty + 3) >> 3)) & 0xFF
+            b = ((sx * 3 + ty * 9 + tile * 11) + (sx ^ ty)) & 0xFF
+            raw_b.extend((v, g, b))
+    zdata_b = zlib.compress(bytes(raw_b), level=6)
+    png_b_parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 512, 8, 2, 0, 0, 0))]
+    for off in range(0, len(zdata_b), 16384):
+        png_b_parts.append(_png_chunk(b"IDAT", zdata_b[off:off + 16384]))
+    png_b_parts.append(_png_chunk(b"IEND", b""))
+    p_tex_b = os.path.join(psfp_dir, "assets", "tex_b.png")
+    with open(p_tex_b, "wb") as f:
+        f.write(b"".join(png_b_parts))
+
+    mappings_str = ";".join(["AAAA,SAAS,CAAC,GAAG,OAAO,KAAK,CAAC,QAAQ" * 4 for _ in range(900)])
+    src_content = "export function renderFrame(ctx, dt) { return ctx.width * dt + Math.sin(dt); }\\n" * 600
+    smap_obj = (
+        '{"version":3,"file":"bundle.js","sources":["src/index.ts"],"sourcesContent":["'
+        + src_content
+        + '"],"names":["renderFrame","ctx","dt"],"mappings":"'
+        + mappings_str
+        + '"}'
+    )
+    p_map = os.path.join(psfp_dir, "dist", "bundle.js.map")
+    with open(p_map, "wb") as f:
+        f.write(smap_obj.encode("utf-8"))
+
+    p_pe = os.path.join(psfp_dir, "bin", "native_tool.exe")
+    if os.path.isfile(PRISM_EXE):
+        shutil.copy2(PRISM_EXE, p_pe)
+    else:
+        with open(p_pe, "wb") as f:
+            f.write(b"MZ" + b"\x00" * 65534)
+
+    p_txt = os.path.join(psfp_dir, "readme.txt")
+    with open(p_txt, "wb") as f:
+        f.write(b"PRISM v2.1.0 per-file PSFP directory archive test.\n" * 500)
+
+    rel_files = [
+        "assets/tex_a.png",
+        "assets/tex_b.png",
+        "dist/bundle.js.map",
+        "bin/native_tool.exe",
+        "readme.txt",
+    ]
+    orig_shas = {r: _sha256_file(os.path.join(psfp_dir, r)) for r in rel_files}
+    orig_total = sum(os.path.getsize(os.path.join(psfp_dir, r)) for r in rel_files)
+    assert os.path.getsize(p_tex_a) >= 65536
+    assert os.path.getsize(p_tex_b) >= 65536
+    assert os.path.getsize(p_map) >= 65536
+
+    dir_comp_l5 = 0
+    dir_comp_l9 = 0
+    for lvl in (5, 9):
+        d_arc = os.path.join(td, f"dir_psfp_l{lvl}.prism")
+        d_ext = os.path.join(td, f"dir_psfp_l{lvl}_ext")
+        x1_png = os.path.join(td, f"dir_psfp_l{lvl}_x1.png")
+        x1_map = os.path.join(td, f"dir_psfp_l{lvl}_x1.map")
+        rc, out, _ = _run_prism_affined(["c", "--level", str(lvl), "--threads", "4", "-y", psfp_dir, d_arc])
+        assert rc == 0, f"dir_per_file_psfp L{lvl} compress failed: {out}"
+        rc, out, _ = _run_prism_affined(["t", "--sha256", d_arc])
+        assert rc == 0, f"dir_per_file_psfp L{lvl} verify failed: {out}"
+        rc, out, _ = _run_prism_affined(["l", d_arc])
+        assert rc == 0 and "assets/tex_a.png" in out and "dist/bundle.js.map" in out, f"dir_per_file_psfp L{lvl} list failed: {out}"
+        rc, out, _ = _run_prism_affined(["d", d_arc, d_ext, "-y"])
+        assert rc == 0, f"dir_per_file_psfp L{lvl} extract failed: {out}"
+        for r in rel_files:
+            ep = os.path.join(d_ext, r)
+            assert os.path.isfile(ep), f"dir_per_file_psfp L{lvl} missing {r}"
+            assert _sha256_file(ep) == orig_shas[r], f"dir_per_file_psfp L{lvl} SHA-256 mismatch on {r}"
+        rc, out, _ = _run_prism_affined(["x1", d_arc, "assets/tex_a.png", x1_png, "-y"])
+        assert rc == 0 and _sha256_file(x1_png) == orig_shas["assets/tex_a.png"], f"dir_per_file_psfp L{lvl} x1 png failed: {out}"
+        rc, out, _ = _run_prism_affined(["x1", d_arc, "dist/bundle.js.map", x1_map, "-y"])
+        assert rc == 0 and _sha256_file(x1_map) == orig_shas["dist/bundle.js.map"], f"dir_per_file_psfp L{lvl} x1 map failed: {out}"
+        csz = os.path.getsize(d_arc)
+        assert csz < orig_total * 0.70, f"dir_per_file_psfp L{lvl} compression too weak: {orig_total} -> {csz}"
+        if lvl == 5:
+            dir_comp_l5 = csz
+        else:
+            dir_comp_l9 = csz
+
+    results["dir_per_file_psfp_roundtrip"] = {
+        "ok": True,
+        "orig_bytes": orig_total,
+        "comp_bytes": dir_comp_l9,
+        "comp_bytes_l5": dir_comp_l5,
+        "ratio_pct": round(dir_comp_l9 * 100.0 / orig_total, 2),
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    # 34. CLI -l alias matches --level 1 and --level 9 and rejects missing value
+    t0 = time.perf_counter()
+    cli_src = p_txt
+    cli_orig = os.path.getsize(cli_src)
+    cli_sizes = {}
+    for lvl in (1, 9):
+        a_long = os.path.join(td, f"cli_long_l{lvl}.prism")
+        a_short = os.path.join(td, f"cli_short_l{lvl}.prism")
+        rc1, o1, _ = _run_prism_affined(["c", cli_src, a_long, "--level", str(lvl), "--threads", "2", "-y"])
+        rc2, o2, _ = _run_prism_affined(["c", cli_src, a_short, "-l", str(lvl), "--threads", "2", "-y"])
+        assert rc1 == 0, f"--level {lvl} compress failed: {o1}"
+        assert rc2 == 0, f"-l {lvl} compress failed: {o2}"
+        assert os.path.getsize(a_short) == os.path.getsize(a_long), (
+            f"-l {lvl} size mismatch vs --level {lvl}: {os.path.getsize(a_short)} != {os.path.getsize(a_long)}"
+        )
+        rc_t, o_t, _ = _run_prism_affined(["t", "--sha256", a_short])
+        assert rc_t == 0, f"-l {lvl} verify failed: {o_t}"
+        cli_sizes[f"l{lvl}"] = os.path.getsize(a_short)
+    rc_miss, _, _ = _run_prism_affined(["c", cli_src, os.path.join(td, "cli_miss.prism"), "-l"])
+    assert rc_miss != 0, "Expected non-zero exit when -l is missing its level value"
+    results["cli_short_level_alias"] = {
+        "ok": True,
+        "orig_bytes": cli_orig,
+        "comp_bytes": cli_sizes["l9"],
+        "comp_bytes_l1": cli_sizes["l1"],
+        "comp_bytes_l9": cli_sizes["l9"],
+        "enc_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--save-baseline", action="store_true")
@@ -786,6 +1344,8 @@ def main():
         all_res.update(_suite_d_integration())
         all_res.update(_suite_e_telemetry_and_corruption(td))
         all_res.update(_suite_f_streaming_repack(td))
+        all_res.update(_suite_g_fast_unified(td))
+        all_res.update(_suite_h_iter6_formats(td))
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -810,7 +1370,12 @@ def main():
             b = base.get(k)
             if not b:
                 continue
-            if r["comp_bytes"] > b["comp_bytes"] * 1.01 + 64:
+            if k == "codec_exec_x86" and r.get("orig_bytes") and b.get("orig_bytes") and r["orig_bytes"] != b["orig_bytes"]:
+                r_pct = r.get("ratio_pct", (r["comp_bytes"] / r["orig_bytes"]) * 100.0)
+                b_pct = b.get("ratio_pct", (b["comp_bytes"] / b["orig_bytes"]) * 100.0)
+                if r_pct > b_pct + 0.5:
+                    regressions.append(f"RATIO REGRESSION {k}: {b_pct:.2f}% -> {r_pct:.2f}%")
+            elif r["comp_bytes"] > b["comp_bytes"] * 1.01 + 64:
                 regressions.append(f"SIZE REGRESSION {k}: {b['comp_bytes']} -> {r['comp_bytes']}")
             if r["enc_ms"] > max(b["enc_ms"] * 1.35, b["enc_ms"] + 500):
                 print(f"  [WARN] {k} slower: {b['enc_ms']} ms -> {r['enc_ms']} ms")

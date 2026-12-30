@@ -87,10 +87,88 @@ pub fn safe_rel_subpath(rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+pub struct TaskRunGuard(Arc<Mutex<TaskState>>);
+
+impl Drop for TaskRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.lock() {
+            st.running = false;
+            st.child_pid = None;
+        }
+    }
+}
+
+/// Attempts to claim exclusive execution on `TaskState`.
+/// Returns `None` if another task is already running.
+pub fn try_begin_task(state: &Arc<Mutex<TaskState>>) -> Option<TaskRunGuard> {
+    let mut st = state.lock().unwrap();
+    if st.running {
+        return None;
+    }
+    st.running = true;
+    st.cancel_flag.store(false, Ordering::SeqCst);
+    st.child_pid = None;
+    Some(TaskRunGuard(state.clone()))
+}
+
+pub fn is_task_cancelled(state: &Arc<Mutex<TaskState>>) -> bool {
+    state
+        .lock()
+        .map(|st| st.cancel_flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrackedStatus {
+    Exited(i32),
+    Cancelled,
+    SpawnError(String),
+}
+
+/// Spawns `cmd` with stdio nulled, registers `child_pid` in `TaskState` for `cancel_task`,
+/// and distinguishes cancellation, process exit code, and spawn errors.
+pub fn run_command_tracked(state: &Arc<Mutex<TaskState>>, mut cmd: Command) -> TrackedStatus {
+    if is_task_cancelled(state) {
+        return TrackedStatus::Cancelled;
+    }
+    let mut child = match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(e) => return TrackedStatus::SpawnError(e.to_string()),
+    };
+    let pid = child.id();
+    let cancelled_during_spawn = if let Ok(mut st) = state.lock() {
+        if st.cancel_flag.load(Ordering::SeqCst) {
+            true
+        } else {
+            st.child_pid = Some(pid);
+            false
+        }
+    } else {
+        false
+    };
+    if cancelled_during_spawn {
+        let _ = child.kill();
+        let _ = child.wait();
+        return TrackedStatus::Cancelled;
+    }
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    if let Ok(mut st) = state.lock() {
+        st.child_pid = None;
+    }
+    if is_task_cancelled(state) {
+        TrackedStatus::Cancelled
+    } else {
+        TrackedStatus::Exited(code)
+    }
+}
+
 pub fn cancel_task(state: &Arc<Mutex<TaskState>>) -> Value {
-    let st = state.lock().unwrap();
-    st.cancel_flag.store(true, Ordering::SeqCst);
-    if let Some(pid) = st.child_pid {
+    let pid = {
+        let st = state.lock().unwrap();
+        st.cancel_flag.store(true, Ordering::SeqCst);
+        st.child_pid
+    };
+    if let Some(pid) = pid {
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -566,7 +644,9 @@ fn run_prism_task(state: Arc<Mutex<TaskState>>, emit: EventEmitter, cancel: Arc<
     emit("task_start", json!({ "task": spec.task, "orig_bytes": spec.orig_bytes, "level": spec.level }));
 
     let mut cmd = new_command_no_window(&exe);
-    cmd.args(&spec.args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&spec.args);
+    crate::settings_win::append_device_arg(&mut cmd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child: Child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -811,8 +891,10 @@ pub fn start_compress(state: Arc<Mutex<TaskState>>, emit: EventEmitter, args: Ve
                 em("task_progress", json!({ "task": "compress", "pct": 99, "phase": "Verifying", "msg": "Verifying SHA-256", "orig_bytes": orig_bytes, "processed_bytes": orig_bytes, "out_bytes": archive_total_size(&out) }));
                 let vok = match find_prism_exe() {
                     Some(exe) => {
-                        match new_command_no_window(&exe)
-                            .args(["t", out.as_str(), "--sha256"])
+                        let mut vcmd = new_command_no_window(&exe);
+                        vcmd.args(["t", out.as_str(), "--sha256"]);
+                        crate::settings_win::append_device_arg(&mut vcmd);
+                        match vcmd
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
                             .spawn()
@@ -1215,9 +1297,10 @@ pub fn open_entry_direct(args: Vec<Value>) -> Value {
     if let Some(parent) = out_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let out = new_command_no_window(&exe)
-        .args(["x1", &archive, &entry_path, out_file.to_string_lossy().as_ref()])
-        .output();
+    let mut xcmd = new_command_no_window(&exe);
+    xcmd.args(["x1", &archive, &entry_path, out_file.to_string_lossy().as_ref()]);
+    crate::settings_win::append_device_arg(&mut xcmd);
+    let out = xcmd.output();
     match out {
         Ok(o) if o.status.success() => {
             if launch && !crate::fs_api::shell_open_path(&out_file) {

@@ -172,6 +172,7 @@ def main() -> None:
     parser.add_argument("--portable", action="store_true", help="Build with -msse4.2 instead of -march=native -mavx2 -mbmi2")
     parser.add_argument("--pgo-gen", action="store_true", help="Generate PGO profile data")
     parser.add_argument("--pgo-use", action="store_true", help="Use PGO profile data")
+    parser.add_argument("--debug-syms", action="store_true", help="Keep symbols + DWARF (-g, no -s) for crash symbolization")
     args = parser.parse_args()
 
     gcc = resolve_tool("gcc", args.toolchain)
@@ -185,6 +186,8 @@ def main() -> None:
     os.makedirs(BUILD_DIR, exist_ok=True)
 
     opt_flags = ["-O3", "-DNDEBUG", "-fno-math-errno", "-funroll-loops"]
+    if os.name == "nt":
+        opt_flags.append("-Wa,-muse-unaligned-vector-move")
     if args.portable:
         opt_flags.append("-msse4.2")
     else:
@@ -260,7 +263,7 @@ def main() -> None:
         f"-I{SRC_DIR}", f"-I{paths['bsc_root']}", f"-I{paths['lzma_c']}", f"-I{paths['zlib_root']}", f"-I{paths['preflate_root']}",
         os.path.join(SRC_DIR, "prism_main.cpp"),
         libbsc, liblzma, libz, libpreflate,
-        "-static", "-s", "-o", out_bin,
+        "-static", *(["-g"] if args.debug_syms else ["-s"]), "-o", out_bin,
     ]
     subprocess.run(cmd, check=True)
     dt = time.perf_counter() - t0

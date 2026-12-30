@@ -286,7 +286,7 @@ const apiMock = new Proxy({}, {
   get(_, prop) {
     return async (...args) => {
       apiCalls.push({ method: String(prop), args });
-      if (prop === "get_settings") return { ok: true, app_version: "2.0.8", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", settings: { app_version: "2.0.8", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask" } };
+      if (prop === "get_settings") return { ok: true, app_version: "2.2.0", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", compute_device: "cpu", gpu_info: { available: true, name: "AMD Radeon(TM) Graphics (gfx90c)", vram_mb: 512, compute_units: 6, unified: true }, settings: { app_version: "2.2.0", size_unit: "MB (1024)", default_level: 5, overwrite_policy: "ask", compute_device: "cpu" } };
       if (prop === "get_fs_roots") return { ok: true, roots: [{ name: "C:\\", path: "C:\\" }] };
       if (prop === "list_dir") return { ok: true, path: "C:\\", parent: "", items: [] };
       if (prop === "get_quick_folders" || prop === "get_drives") return [];
@@ -1291,5 +1291,391 @@ assert.equal(inCtx(`optGetMark(${JSON.stringify(mixOpt.path)})`), "none");
 assert.equal(inCtx(`optGetMark(${JSON.stringify(mixDel.path)})`), "none");
 console.log("[PASS] 11.6 #opt-select-all styled 4-state cycle (none -> act -> delete -> all -> none) works.");
 
+// =========================================================================
+// 12. Audit Fixes: repack_archive, media-result-box reset, benchmark progress reset, mojibake
+// =========================================================================
+// 12.1 repack_archive task_done refreshes Explorer in fs mode
+inCtx("state.mode = 'fs'; state.fsPath = 'C:\\\\Users\\\\Test';");
+apiCalls.length = 0;
+ev("task_done", { task: "repack_archive", ok: true, elapsed: 2.5 });
+await tick();
+assert.ok(apiCalls.some((c) => c.method === "fs_list"), "repack_archive task_done (ok) must auto-refresh Explorer via fs_list");
+apiCalls.length = 0;
+ev("task_done", { task: "repack_archive", ok: false, error: "Repack failed", elapsed: 0.9 });
+await tick();
+assert.ok(!apiCalls.some((c) => c.method === "fs_list"), "repack_archive task_done (!ok) must not refresh Explorer");
+console.log("[PASS] 12.1 repack_archive task_done auto-refreshes Explorer on success.");
+
+// 12.2 Media result banner: formatted elapsed, &middot; (zero mojibake), and reset on failure
+const mBox = mockDocument.getElementById("media-result-box");
+const mTxt = mockDocument.getElementById("media-result-text");
+const mOpen = mockDocument.getElementById("btn-media-open-out");
+ev("task_done", {
+  task: "media_reencode",
+  ok: true,
+  converted_count: 3,
+  orig_bytes: 10000000,
+  out_bytes: 6000000,
+  elapsed: 2.34567,
+  output_dir: "C:\\Out",
+});
+assert.ok(!mBox.classList.contains("hidden"), "#media-result-box must show on media_reencode success");
+assert.ok(mTxt.innerHTML.includes("in 2.3s"), `Elapsed time must be formatted to 1 decimal place, got: ${mTxt.innerHTML}`);
+assert.ok(!mTxt.innerHTML.includes("2.34567"), "Raw unformatted float seconds must not appear");
+assert.ok(mTxt.innerHTML.includes("&middot;") && !/Â·/.test(mTxt.innerHTML), `Media result banner must use &middot; with zero mojibake, got: ${mTxt.innerHTML}`);
+assert.ok(!mOpen.classList.contains("hidden"), "#btn-media-open-out should be visible when output_dir is present");
+
+ev("task_done", { task: "media_reencode", ok: false, error: "Encoder crashed", elapsed: 0.4 });
+assert.ok(mBox.classList.contains("hidden"), "#media-result-box must hide on media_reencode failure");
+assert.equal(mTxt.textContent, "", "#media-result-text must be cleared on failure");
+assert.ok(mOpen.classList.contains("hidden"), "#btn-media-open-out must hide on failure");
+assert.equal(inCtx("state.lastMediaOutDir"), "", "state.lastMediaOutDir must clear on failure");
+
+ev("task_done", { task: "media_restore", ok: true, restored: 2, orig_bytes: 5000000, out_bytes: 8000000, elapsed: 1.789, output_dir: "C:\\Restored" });
+assert.ok(!mBox.classList.contains("hidden") && mTxt.innerHTML.includes("in 1.8s"), "media_restore success must format elapsed time");
+ev("task_done", { task: "media_restore", ok: false, error: "Restore cancelled", elapsed: 0.2 });
+assert.ok(mBox.classList.contains("hidden") && mTxt.textContent === "", "#media-result-box must reset on media_restore failure");
+console.log("[PASS] 12.2 Media result banner formats elapsed, avoids mojibake, and resets on failure.");
+
+// 12.3 Benchmark progress wrap hides & resets on task_done
+const bpWrap = mockDocument.getElementById("bench-progress-wrap");
+const bpPill = mockDocument.getElementById("bench-progress-pill");
+const bpFill = mockDocument.getElementById("bench-progress-fill");
+const bRunBtn = mockDocument.getElementById("btn-bench-run");
+const bQuickBtn = mockDocument.getElementById("btn-bench-quick");
+const bCancelBtn = mockDocument.getElementById("btn-bench-cancel");
+bRunBtn.disabled = true;
+bQuickBtn.disabled = true;
+bCancelBtn.classList.remove("hidden");
+ev("task_start", { task: "benchmark" });
+ev("task_progress", { task: "benchmark", msg: "Running L5...", pct: 64, elapsed: 3.2 });
+assert.ok(!bpWrap.classList.contains("hidden"), "#bench-progress-wrap must show during benchmark task_progress");
+assert.equal(bpPill.textContent, "64%", "#bench-progress-pill must update during benchmark");
+assert.equal(bpFill.style.width, "64%", "#bench-progress-fill width must update during benchmark");
+
+ev("task_done", { task: "benchmark", ok: true, elapsed: 7.4 });
+assert.ok(bpWrap.classList.contains("hidden"), "#bench-progress-wrap must hide on benchmark task_done");
+assert.equal(bpPill.textContent, "0%", "#bench-progress-pill must reset to 0% on benchmark task_done");
+assert.equal(bpFill.style.width, "0%", "#bench-progress-fill width must reset to 0% on benchmark task_done");
+assert.equal(bRunBtn.disabled, false, "#btn-bench-run must re-enable on benchmark task_done");
+assert.equal(bQuickBtn.disabled, false, "#btn-bench-quick must re-enable on benchmark task_done");
+assert.ok(bCancelBtn.classList.contains("hidden"), "#btn-bench-cancel must hide on benchmark task_done");
+console.log("[PASS] 12.3 #bench-progress-wrap hides and resets pill/fill/buttons on benchmark task_done.");
+
+// 12.4 Zero UTF-8 mojibake across gui/ui/{index.html,app.js,styles.css}
+const cssSrc = fs.readFileSync(path.join(ROOT, "gui", "ui", "styles.css"), "utf-8");
+for (const [fname, content] of [["index.html", html], ["app.js", appJs], ["styles.css", cssSrc]]) {
+  assert.ok(!/Â·|â€/.test(content), `${fname} must not contain UTF-8 mojibake`);
+}
+console.log("[PASS] 12.4 Zero UTF-8 mojibake across gui/ui/{index.html,app.js,styles.css}.");
+
+// 12.5 Compute Device selector (Settings <-> Compress sync, multi-vendor GPU info note, persistence)
+await inCtx("loadSettings()");
+const setDevEl = mockDocument.getElementById("set-compute-device");
+const compDevEl = mockDocument.getElementById("comp-device");
+const gpuNoteEl = mockDocument.getElementById("gpu-info-note");
+assert.ok(setDevEl && compDevEl && gpuNoteEl, "#set-compute-device, #comp-device, and #gpu-info-note must exist");
+assert.equal(setDevEl.value, "cpu", "#set-compute-device must hydrate from get_settings()");
+assert.equal(compDevEl.value, "cpu", "#comp-device must hydrate from get_settings()");
+assert.ok(
+  gpuNoteEl.textContent.includes("AMD Radeon(TM) Graphics (gfx90c)") &&
+  gpuNoteEl.textContent.includes("Integrated GPU") &&
+  gpuNoteEl.textContent.includes("6 CUs") &&
+  gpuNoteEl.textContent.includes("512 MB Unified") &&
+  gpuNoteEl.textContent.includes("CPU:"),
+  `#gpu-info-note should render integrated GPU badge, CUs, Unified VRAM, and CPU tip, got: ${gpuNoteEl.textContent}`
+);
+
+apiCalls.length = 0;
+compDevEl.value = "gpu";
+compDevEl.dispatchEvent({ type: "change", target: compDevEl, bubbles: true });
+await tick();
+assert.equal(setDevEl.value, "gpu", "Changing #comp-device must sync #set-compute-device");
+assert.ok(gpuNoteEl.textContent.includes("GPU:"), `Expected GPU tip after switching to gpu, got: ${gpuNoteEl.textContent}`);
+assert.ok(
+  apiCalls.some((c) => c.method === "save_settings" && c.args[0] && c.args[0].compute_device === "gpu"),
+  "Changing #comp-device must persist compute_device via save_settings({ compute_device: 'gpu' })"
+);
+
+apiCalls.length = 0;
+setDevEl.value = "auto";
+setDevEl.dispatchEvent({ type: "change", target: setDevEl, bubbles: true });
+await tick();
+assert.equal(compDevEl.value, "auto", "Changing #set-compute-device must sync #comp-device");
+assert.ok(gpuNoteEl.textContent.includes("Auto:"), `Expected Auto tip after switching to auto, got: ${gpuNoteEl.textContent}`);
+assert.ok(
+  apiCalls.some((c) => c.method === "save_settings" && c.args[0] && c.args[0].compute_device === "auto"),
+  "Changing #set-compute-device must persist compute_device via save_settings({ compute_device: 'auto' })"
+);
+
+// Discrete NVIDIA GPU payload with optional multi-vendor fields
+const realApiGpu = sandbox.pywebview.api;
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    if (prop === "get_settings") {
+      return async () => ({
+        ok: true,
+        app_version: "2.2.0",
+        compute_device: "auto",
+        gpu_info: {
+          available: true,
+          vendor: "NVIDIA",
+          name: "RTX 4070",
+          vram_mb: 12288,
+          compute_units: 46,
+          unified: false,
+          discrete: true,
+          clock_mhz: 2475,
+          max_alloc_mb: 3072,
+          opencl_version: "OpenCL 3.0",
+        },
+      });
+    }
+    return realApiGpu[prop];
+  },
+});
+await inCtx("loadSettings()");
+assert.ok(
+  gpuNoteEl.textContent.includes("NVIDIA RTX 4070") &&
+  gpuNoteEl.textContent.includes("Discrete GPU") &&
+  gpuNoteEl.textContent.includes("46 CUs") &&
+  gpuNoteEl.textContent.includes("12288 MB") &&
+  gpuNoteEl.textContent.includes("Auto:"),
+  `Expected discrete NVIDIA GPU note, got: ${gpuNoteEl.textContent}`
+);
+
+// Integrated AMD GPU payload with optional multi-vendor fields
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    if (prop === "get_settings") {
+      return async () => ({
+        ok: true,
+        app_version: "2.2.0",
+        compute_device: "gpu",
+        gpu_info: {
+          available: true,
+          vendor: "AMD",
+          name: "gfx90c",
+          vram_mb: 12310,
+          compute_units: 6,
+          unified: true,
+          discrete: false,
+          clock_mhz: 1800,
+        },
+      });
+    }
+    return realApiGpu[prop];
+  },
+});
+await inCtx("loadSettings()");
+assert.ok(
+  gpuNoteEl.textContent.includes("AMD gfx90c") &&
+  gpuNoteEl.textContent.includes("Integrated GPU") &&
+  gpuNoteEl.textContent.includes("6 CUs") &&
+  gpuNoteEl.textContent.includes("12310 MB Unified") &&
+  gpuNoteEl.textContent.includes("GPU:"),
+  `Expected integrated AMD GPU note, got: ${gpuNoteEl.textContent}`
+);
+
+// Unavailable GPU fallback note
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    if (prop === "get_settings") {
+      return async () => ({ ok: true, app_version: "2.2.0", compute_device: "cpu", gpu_info: { available: false } });
+    }
+    return realApiGpu[prop];
+  },
+});
+await inCtx("loadSettings()");
+assert.ok(
+  gpuNoteEl.textContent.includes("No OpenCL GPU detected"),
+  `Expected fallback GPU note when unavailable, got: ${gpuNoteEl.textContent}`
+);
+sandbox.pywebview.api = realApiGpu;
+console.log("[PASS] 12.5 Compute Device selector hydration, two-way sync, multi-vendor #gpu-info-note, and save_settings persistence work.");
+
+// ============================================================================
+// Suite 13: Archives Library & Instant Search + PRISM Shelf (v2.1.0)
+// ============================================================================
+const brandVerEl = mockDocument.getElementById("brand-version");
+assert.ok(brandVerEl && brandVerEl.textContent.includes("2.2.0"), `Expected Studio v2.2.0 brand label, got: ${brandVerEl && brandVerEl.textContent}`);
+
+// 13.1 Archives Library tab, scan_prism_archives, engine badge, stats, and search_prism_archives
+const archCalls = [];
+const realApi13 = sandbox.pywebview.api;
+const mockArchiveStats = {
+  total_archives: 2,
+  total_compressed_bytes: 512 * 1024 * 1024,
+  total_orig_bytes: 1024 * 1024 * 1024,
+  total_saved_bytes: 512 * 1024 * 1024,
+  total_indexed_entries: 42,
+  engine: "everything_ipc",
+};
+const mockSearchResults = {
+  query: "",
+  category: "all",
+  total_matches: 2,
+  elapsed_ms: 0.4,
+  stats: mockArchiveStats,
+  results: [
+    {
+      kind: "archive",
+      name: "games_backup.prism",
+      path: "D:\\Archives\\games_backup.prism",
+      dir: "D:\\Archives",
+      archive_path: "D:\\Archives\\games_backup.prism",
+      archive_name: "games_backup.prism",
+      compressed_bytes: 512 * 1024 * 1024,
+      orig_bytes: 1024 * 1024 * 1024,
+      saved_bytes: 512 * 1024 * 1024,
+      ratio_pct: 50.0,
+      entry_count: 42,
+      algorithm: "zstd-l5",
+    },
+    {
+      kind: "file",
+      name: "hero.png",
+      path: "textures/hero.png",
+      archive_path: "D:\\Archives\\games_backup.prism",
+      archive_name: "games_backup.prism",
+      size: 4096 * 1024,
+      is_dir: false,
+    },
+  ],
+};
+
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    if (prop === "get_archive_index_stats") return async () => { archCalls.push("get_archive_index_stats"); return { ...mockArchiveStats, total_archives: 0 }; };
+    if (prop === "scan_prism_archives") return async (force) => { archCalls.push(["scan_prism_archives", force]); return { ok: true, engine: "everything_ipc", stats: mockArchiveStats, archives: [] }; };
+    if (prop === "search_prism_archives") return async (q, cat, limit) => { archCalls.push(["search_prism_archives", q, cat, limit]); return mockSearchResults; };
+    if (prop === "open_archive") return async (p) => { archCalls.push(["open_archive", p]); return { ok: true, meta: { orig_bytes: 1000, archive_bytes: 500, savings_pct: 50 }, total_entries: 1 }; };
+    if (prop === "start_verify") return async (p) => { archCalls.push(["start_verify", p]); return { ok: true }; };
+    if (prop === "open_entry_direct") return async (arc, entry) => { archCalls.push(["open_entry_direct", arc, entry]); return { ok: true }; };
+    if (prop === "fs_open_in_explorer") return async (p) => { archCalls.push(["fs_open_in_explorer", p]); return { ok: true }; };
+    return realApi13[prop];
+  },
+});
+
+await inCtx("_archState.scannedOnce = false; _archState.scanning = false;");
+const archNavBtn = mockDocument.querySelectorAll(".nav-item").find((n) => n.dataset.view === "archives");
+assert.ok(archNavBtn, "Archives nav item must exist");
+archNavBtn.click();
+await new Promise((r) => setTimeout(r, 40));
+
+assert.ok(archCalls.some((c) => Array.isArray(c) && c[0] === "scan_prism_archives"), "Opening empty Archives tab should trigger scan_prism_archives");
+assert.ok(archCalls.some((c) => Array.isArray(c) && c[0] === "search_prism_archives"), "Archives tab should call search_prism_archives");
+assert.strictEqual(mockDocument.getElementById("arch-stat-count").textContent, "2", "Archives Found stat should populate");
+assert.strictEqual(mockDocument.getElementById("arch-engine-badge").textContent, "Everything Instant", "Engine badge should render Everything Instant");
+
+const archListHtml = mockDocument.getElementById("arch-results-list").innerHTML;
+assert.ok(archListHtml.includes("games_backup.prism") && archListHtml.includes("arch-row-archive"), "Archive result row must render");
+assert.ok(archListHtml.includes("hero.png") && archListHtml.includes("arch-row-inner"), "Inner file result row must render");
+assert.ok(archListHtml.includes("arch-act-browse") && archListHtml.includes("arch-act-verify") && archListHtml.includes("arch-act-open"), "Quick action buttons must render");
+
+// Trigger Verify & Open buttons
+mockDocument.querySelectorAll(".arch-act-verify")[0].click();
+mockDocument.querySelectorAll(".arch-act-open")[0].click();
+await new Promise((r) => setTimeout(r, 20));
+assert.ok(archCalls.some((c) => Array.isArray(c) && c[0] === "start_verify" && c[1] === "D:\\Archives\\games_backup.prism"), "Verify button should call start_verify");
+assert.ok(archCalls.some((c) => Array.isArray(c) && c[0] === "open_entry_direct" && c[1] === "D:\\Archives\\games_backup.prism" && c[2] === "textures/hero.png"), "Open button should call open_entry_direct");
+
+// Trigger Rescan PC button
+mockDocument.getElementById("arch-rescan-btn").click();
+await new Promise((r) => setTimeout(r, 20));
+assert.ok(archCalls.some((c) => Array.isArray(c) && c[0] === "scan_prism_archives" && c[1] === true), "Rescan PC button should call scan_prism_archives(true)");
+
+// Verify Ctrl+K jumps to Archives & focuses #arch-search-input
+mockDocument.getElementById("view-explorer").classList.add("active");
+mockDocument.getElementById("view-archives").classList.remove("active");
+let archFocused = false;
+const archInp = mockDocument.getElementById("arch-search-input");
+const origArchFocus = archInp.focus;
+archInp.focus = () => { archFocused = true; };
+mockDocument.dispatchEvent({ type: "keydown", key: "k", ctrlKey: true, metaKey: false, altKey: false, preventDefault() {} });
+archInp.focus = origArchFocus;
+assert.ok(archFocused, "Ctrl+K must focus #arch-search-input");
+assert.ok(mockDocument.getElementById("view-archives").classList.contains("active"), "Ctrl+K must switch to Archives view");
+console.log("[PASS] 13.1 Archives Library tab, scan/search RPCs, engine badge, actions, and Ctrl+K shortcut work.");
+
+// 13.2 PRISM Shelf media modes, status badges, and pin/evict/sync RPC wiring
+const shelfModeSel = mockDocument.getElementById("vault-media-mode");
+assert.ok(shelfModeSel, "#vault-media-mode selector must exist");
+assert.ok(
+  html.includes('value="lossless"') &&
+  html.includes('value="hybrid"') &&
+  html.includes('value="max_space"'),
+  "PRISM Shelf must expose lossless, hybrid, and max_space media modes"
+);
+
+const shelfCalls = [];
+const mockShelfItems = [
+  {
+    id: "shelf-1",
+    name: "Photos2025",
+    original_path: "D:\\Photos2025",
+    is_dir: true,
+    orig_bytes: 2000,
+    comp_bytes: 800,
+    saved_bytes: 1200,
+    media_mode: "hybrid",
+    cached: true,
+    dirty: false,
+    pinned: true,
+    cache_bytes: 1500,
+    total_cache_bytes: 2500,
+    total_saved_bytes: 1700,
+  },
+  {
+    id: "shelf-2",
+    name: "Notes.txt",
+    original_path: "D:\\Notes.txt",
+    is_dir: false,
+    orig_bytes: 1000,
+    comp_bytes: 500,
+    saved_bytes: 500,
+    media_mode: "max_space",
+    cached: true,
+    dirty: true,
+    pinned: false,
+    cache_bytes: 1000,
+    total_cache_bytes: 2500,
+    total_saved_bytes: 1700,
+  },
+];
+
+sandbox.pywebview.api = new Proxy({}, {
+  get(_, prop) {
+    if (prop === "vault_list") return async () => mockShelfItems;
+    if (prop === "vault_pin_cache") return async (id, pinned) => { shelfCalls.push(["vault_pin_cache", id, pinned]); return { ok: true, id, pinned }; };
+    if (prop === "vault_evict_cache") return async (id) => { shelfCalls.push(["vault_evict_cache", id]); return { ok: true }; };
+    if (prop === "vault_sync_back") return async (id, lvl) => { shelfCalls.push(["vault_sync_back", id, lvl]); return { ok: true }; };
+    return realApi13[prop];
+  },
+});
+
+mockDocument.querySelectorAll(".nav-item").find((n) => n.dataset.view === "vault").click();
+await new Promise((r) => setTimeout(r, 30));
+
+const shelfHtml = mockDocument.getElementById("vault-tbody").innerHTML;
+assert.ok(shelfHtml.includes("Smart Hybrid") && shelfHtml.includes("Max Space"), "Shelf rows must show mode badges");
+assert.ok(shelfHtml.includes("Cached") && shelfHtml.includes("Instant"), "Shelf rows must show Cached · Instant badge");
+assert.ok(shelfHtml.includes("Pinned"), "Shelf rows must show Pinned badge");
+assert.ok(shelfHtml.includes("Modified"), "Shelf rows must show Modified badge when dirty");
+assert.ok(shelfHtml.includes("v-pin") && shelfHtml.includes("v-evict") && shelfHtml.includes("v-sync"), "Shelf rows must render Pin, Evict Cache, and Sync Back buttons");
+
+mockDocument.querySelectorAll(".v-pin")[0].click();
+mockDocument.querySelectorAll(".v-evict")[0].click();
+mockDocument.querySelectorAll(".v-sync")[0].click();
+mockDocument.getElementById("btn-vault-evict-all").click();
+await new Promise((r) => setTimeout(r, 30));
+
+assert.ok(shelfCalls.some((c) => c[0] === "vault_pin_cache" && c[1] === "shelf-1" && c[2] === false), "Pin button should toggle pinned via vault_pin_cache");
+assert.ok(shelfCalls.some((c) => c[0] === "vault_evict_cache" && c[1] === "shelf-1"), "Evict button should call vault_evict_cache(id)");
+assert.ok(shelfCalls.some((c) => c[0] === "vault_sync_back" && c[1] === "shelf-2"), "Sync Back button should call vault_sync_back(id, level)");
+assert.ok(shelfCalls.some((c) => c[0] === "vault_evict_cache" && c[1] === ""), "Clear Non-Pinned Cache button should call vault_evict_cache('')");
+console.log("[PASS] 13.2 PRISM Shelf media modes, status badges, summary bar, and pin/evict/sync RPC wiring work.");
+
+sandbox.pywebview.api = realApi13;
 console.log("ALL UI E2E TESTS PASSED!");
 process.exit(0);

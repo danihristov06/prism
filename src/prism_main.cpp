@@ -28,6 +28,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <io.h>
 #include <fcntl.h>
 #else
@@ -35,6 +36,7 @@
 #endif
 
 #include "prism_buf.hpp"
+#include "prism_gpu.hpp"
 #include "prism_precond.hpp"
 #include "prism_codecs.hpp"
 #include "prism_precond_formats.hpp"
@@ -114,28 +116,43 @@ inline FILE* prism_fopen(const fs::path& p, const char* mode) {
 #endif
 }
 
-inline std::string sanitize_rel_path(std::string rel) {
-    if (rel.find('\0') != std::string::npos) {
+inline std::string path_to_utf8(const fs::path& p) {
+#ifdef _WIN32
+    std::wstring ws = p.wstring();
+    if (ws.empty()) return {};
+    int need = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), out.data(), need, nullptr, nullptr);
+    return out;
+#else
+    return p.string();
+#endif
+}
+
+inline std::string sanitize_rel_path(std::string_view rel) {
+    if (rel.find('\0') != std::string_view::npos) {
         throw std::runtime_error("Invalid path in archive: contains NUL byte");
     }
     std::string out;
+    out.reserve(rel.size());
     size_t i = 0;
     while (i < rel.size()) {
         while (i < rel.size() && (rel[i] == '/' || rel[i] == '\\')) ++i;
         if (i >= rel.size()) break;
         size_t j = i;
         while (j < rel.size() && rel[j] != '/' && rel[j] != '\\') ++j;
-        std::string seg = rel.substr(i, j - i);
+        std::string_view seg = rel.substr(i, j - i);
         i = j;
         if (seg.empty() || seg == ".") continue;
         if (seg == "..") {
-            throw std::runtime_error("Unsafe path traversal in archive: " + rel);
+            throw std::runtime_error("Unsafe path traversal in archive: " + std::string(rel));
         }
-        if (seg.find(':') != std::string::npos) {
-            throw std::runtime_error("Unsafe drive/stream prefix in archive: " + rel);
+        if (seg.find(':') != std::string_view::npos) {
+            throw std::runtime_error("Unsafe drive/stream prefix in archive: " + std::string(rel));
         }
         if (!out.empty()) out.push_back('/');
-        out += seg;
+        out.append(seg.data(), seg.size());
     }
     if (out.empty()) {
         throw std::runtime_error("Invalid empty path in archive");
@@ -167,7 +184,7 @@ inline uint64_t prism_file_size(const fs::path& p) {
 #ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(win_long_path(p).wstring().c_str(), GetFileExInfoStandard, &fad)) {
-        throw std::runtime_error("Failed to stat file size: " + p.string());
+        throw std::runtime_error("Failed to stat file size: " + path_to_utf8(p));
     }
     return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
 #else
@@ -183,7 +200,7 @@ inline void prism_create_directories(const fs::path& p) {
     DWORD attr = GetFileAttributesW(ws.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES) {
         if (attr & FILE_ATTRIBUTE_DIRECTORY) return;
-        throw std::runtime_error("Path exists and is not a directory: " + p.string());
+        throw std::runtime_error("Path exists and is not a directory: " + path_to_utf8(p));
     }
     size_t start = 0;
     if (ws.rfind(L"\\\\?\\UNC\\", 0) == 0) {
@@ -208,11 +225,11 @@ inline void prism_create_directories(const fs::path& p) {
                     if (!CreateDirectoryW(sub.c_str(), nullptr)) {
                         DWORD err = GetLastError();
                         if (err != ERROR_ALREADY_EXISTS) {
-                            throw std::runtime_error("Failed to create directory: " + p.string());
+                            throw std::runtime_error("Failed to create directory: " + path_to_utf8(p));
                         }
                     }
                 } else if (!(sub_attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                    throw std::runtime_error("Path component is not a directory: " + p.string());
+                    throw std::runtime_error("Path component is not a directory: " + path_to_utf8(p));
                 }
             }
         }
@@ -253,12 +270,12 @@ inline void ensure_can_overwrite_list(const std::vector<fs::path>& targets) {
     if (existing.empty()) return;
 
     if (g_overwrite_mode == OverwriteMode::NoClobber) {
-        throw std::runtime_error("Refusing to overwrite existing file(s): " + existing.front().string());
+        throw std::runtime_error("Refusing to overwrite existing file(s): " + path_to_utf8(existing.front()));
     }
 
     if (is_stdin_tty()) {
         std::cerr << "[PRISM] Warning: " << existing.size()
-                  << " existing file(s) will be overwritten (e.g. " << existing.front().string()
+                  << " existing file(s) will be overwritten (e.g. " << path_to_utf8(existing.front())
                   << "). Overwrite? [y/N]: " << std::flush;
         std::string resp;
         if (!std::getline(std::cin, resp) || resp.empty() || (resp[0] != 'y' && resp[0] != 'Y')) {
@@ -269,6 +286,7 @@ inline void ensure_can_overwrite_list(const std::vector<fs::path>& targets) {
 
 const char* PRISM_MAGIC = "PRISM";
 const uint32_t PRISM_VERSION = 1;
+const char* PRISM_VERSION_STR = "2.2.0";
 
 struct ArchiveHeader {
     char magic[4];
@@ -290,12 +308,12 @@ inline RawBuf read_file_raw(const fs::path& path) {
     std::wstring ws = win_long_path(path, true).wstring();
     HANDLE h = CreateFileW(ws.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("Failed to open file for reading: " + path.string());
+        throw std::runtime_error("Failed to open file for reading: " + path_to_utf8(path));
     }
     LARGE_INTEGER li{};
     if (!GetFileSizeEx(h, &li) || li.QuadPart < 0) {
         CloseHandle(h);
-        throw std::runtime_error("Failed to stat file: " + path.string());
+        throw std::runtime_error("Failed to stat file: " + path_to_utf8(path));
     }
     RawBuf buf;
     buf.size = static_cast<size_t>(li.QuadPart);
@@ -307,7 +325,7 @@ inline RawBuf read_file_raw(const fs::path& path) {
             DWORD got = 0;
             if (!ReadFile(h, buf.ptr.get() + got_total, chunk, &got, nullptr) || got == 0) {
                 CloseHandle(h);
-                throw std::runtime_error("Failed to read file: " + path.string());
+                throw std::runtime_error("Failed to read file: " + path_to_utf8(path));
             }
             got_total += static_cast<size_t>(got);
         }
@@ -315,7 +333,7 @@ inline RawBuf read_file_raw(const fs::path& path) {
     CloseHandle(h);
     return buf;
 #else
-    std::string pstr = path.string();
+    std::string pstr = path_to_utf8(path);
     FILE* fp = prism_fopen(path, "rb");
     if (!fp) throw std::runtime_error("Failed to open file for reading: " + pstr);
     fseeko(fp, 0, SEEK_END);
@@ -337,7 +355,7 @@ inline RawBuf read_file_raw(const fs::path& path) {
 }
 
 inline ByteVec read_file_bytes(const fs::path& path) {
-    std::string pstr = path.string();
+    std::string pstr = path_to_utf8(path);
     FILE* fp = prism_fopen(path, "rb");
     if (!fp) throw std::runtime_error("Failed to open file for reading: " + pstr);
 #ifdef _WIN32
@@ -372,7 +390,7 @@ inline void win_write_file_direct(const fs::path& path, const uint8_t* data, siz
         nullptr
     );
     if (h == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("Failed to open file for writing: " + path.string());
+        throw std::runtime_error("Failed to open file for writing: " + path_to_utf8(path));
     }
     struct HandleGuard {
         HANDLE h;
@@ -386,14 +404,9 @@ inline void win_write_file_direct(const fs::path& path, const uint8_t* data, siz
 
     constexpr size_t MAX_CHUNK = 64ULL * 1024 * 1024;
     if (size >= 1ULL * 1024 * 1024) {
-        LARGE_INTEGER li_sz{};
-        li_sz.QuadPart = static_cast<LONGLONG>(size);
-        LARGE_INTEGER li_zero{};
-        li_zero.QuadPart = 0;
-        if (SetFilePointerEx(h, li_sz, nullptr, FILE_BEGIN)) {
-            SetEndOfFile(h);
-            SetFilePointerEx(h, li_zero, nullptr, FILE_BEGIN);
-        }
+        FILE_ALLOCATION_INFO fai{};
+        fai.AllocationSize.QuadPart = static_cast<LONGLONG>(size);
+        SetFileInformationByHandle(h, FileAllocationInfo, &fai, sizeof(fai));
     }
     size_t offset = 0;
     while (offset < size) {
@@ -401,14 +414,14 @@ inline void win_write_file_direct(const fs::path& path, const uint8_t* data, siz
         DWORD to_write = static_cast<DWORD>(std::min(remain, MAX_CHUNK));
         DWORD written = 0;
         if (!WriteFile(h, data + offset, to_write, &written, nullptr) || written == 0) {
-            throw std::runtime_error("Failed to write file: " + path.string());
+            throw std::runtime_error("Failed to write file: " + path_to_utf8(path));
         }
         offset += static_cast<size_t>(written);
     }
 
     guard.h = INVALID_HANDLE_VALUE;
     if (!CloseHandle(h)) {
-        throw std::runtime_error("Failed to close file after writing: " + path.string());
+        throw std::runtime_error("Failed to close file after writing: " + path_to_utf8(path));
     }
 }
 #endif
@@ -423,7 +436,7 @@ inline void write_file_bytes(const fs::path& path, const uint8_t* data, size_t s
 #ifdef _WIN32
     win_write_file_direct(path, data, size);
 #else
-    std::string pstr = path.string();
+    std::string pstr = path_to_utf8(path);
     FILE* fp = prism_fopen(path, "wb");
     if (!fp) throw std::runtime_error("Failed to open file for writing: " + pstr);
     if (size > 0 && std::fwrite(data, 1, size, fp) != size) {
@@ -516,7 +529,7 @@ inline ByteVec pack_directory(const fs::path& root_dir) {
         if (hFind == INVALID_HANDLE_VALUE) {
             DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) continue;
-            throw std::runtime_error("Failed to iterate directory: " + root_dir.string());
+            throw std::runtime_error("Failed to iterate directory: " + path_to_utf8(root_dir));
         }
         do {
             const wchar_t* name = fd.cFileName;
@@ -639,7 +652,7 @@ inline ByteVec pack_directory(const fs::path& root_dir) {
             continue;
         }
 #else
-        std::string pstr = entry.path.string();
+        std::string pstr = path_to_utf8(entry.path);
         FILE* fp = prism_fopen(entry.path, "rb");
         if (!fp) {
             #pragma omp critical
@@ -755,7 +768,7 @@ inline void write_entries_parallel(
 {
     int write_t = (max_write_threads > 0)
         ? std::min(codecs::global_thread_limit(), max_write_threads)
-        : std::min(codecs::worker_thread_limit(), 8);
+        : std::min(codecs::worker_thread_limit(), (items.size() >= 1000) ? 12 : 8);
     if (write_t < 1) write_t = 1;
 
     if (!skip_dir_prep) {
@@ -842,7 +855,7 @@ inline void write_entries_parallel(
             #pragma omp critical
             {
                 if (!has_err.exchange(true)) {
-                    err_msg = "Failed to write file: " + item.target_path.string();
+                    err_msg = "Failed to write file: " + path_to_utf8(item.target_path);
                 }
             }
         }
@@ -853,7 +866,7 @@ inline void write_entries_parallel(
     for (int oi = 0; oi < (int)order.size(); ++oi) {
         if (has_err.load(std::memory_order_relaxed)) continue;
         const auto& item = items[order[static_cast<size_t>(oi)]];
-        std::string pstr = item.target_path.string();
+        std::string pstr = path_to_utf8(item.target_path);
         FILE* fp = prism_fopen(item.target_path, "wb");
         if (!fp) {
             #pragma omp critical
@@ -970,7 +983,7 @@ struct BucketPayload {
 };
 
 // Unified Segmented Bucket Payload Compression (zero-copy assembly + eager release_src)
-inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len, uint8_t bucket_id, bool enable_cdc, ByteVec* release_src = nullptr, bool allow_store_passthrough = false) {
+inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len, uint8_t bucket_id, bool enable_cdc, ByteVec* release_src = nullptr, bool allow_store_passthrough = false, bool png_psfp_dominant = false) {
     BucketPayload out;
     if (len == 0) return out;
 
@@ -1084,6 +1097,13 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
         return out;
     }
 
+    const int bsc_coder = g_fast_mode ? LIBBSC_CODER_QLFC_FAST : 3;
+    const int bsc_lzp_hash = g_fast_mode ? 14 : 15;
+    const int bsc_lzp_min = g_fast_mode ? 64 : 72;
+    const int fast_dict_mb = (codecs::g_comp_level <= 1) ? 2 : 4;
+    const int fast_mc = (codecs::g_comp_level <= 1) ? 4 : 8;
+    const int fast_lvl = (codecs::g_comp_level <= 1) ? 1 : 3;
+
     switch (bucket_id) {
         case precond::BUCKET_TEXT: {
             if (!g_fast_mode && target_len >= 1024) {
@@ -1093,13 +1113,22 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
                     sub_codec_id = 12;
                     uint64_t tr_orig = static_cast<uint64_t>(sfp.data.size());
                     double sscale = sfp.data.empty() ? 1.0 : (static_cast<double>(target_len) / static_cast<double>(sfp.data.size()));
-                    out.body = (sfp.inner_codec == 0)
+                    bool sfp_use_lz = (sfp.inner_codec != 0) ||
+                        (!g_fast_mode && codecs::should_use_lzma2_for_text(sfp.data.data(), sfp.data.size()));
+                    if (sfp_use_lz && sfp.inner_codec == 0) {
+                        sfp.inner_codec = 1;
+                    }
+                    out.body = (!sfp_use_lz)
                         ? ((sfp.data.size() >= 4ULL * 1024 * 1024)
                             ? codecs::lrm_bsc_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale, &sfp.data)
                             : codecs::bsc_parallel_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale))
                         : codecs::lrm_lzma2_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24,
-                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0 : 3, 0,
-                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0 : 2, 6, sscale, &sfp.data);
+                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0
+                                : ((sfp.fmt_id == precond_fmt::FMT_PE_SPLIT) ? 3 : 4),
+                            0,
+                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0
+                                : ((sfp.fmt_id == precond_fmt::FMT_PE_SPLIT) ? 2 : 0),
+                            6, sscale, &sfp.data);
                     ByteVec().swap(sfp.data);
                     append_cdc_header(out.prefix);
                     out.prefix.push_back(sub_codec_id);
@@ -1124,9 +1153,11 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
                     double bscale = final_vec.empty()
                         ? 1.0
                         : (static_cast<double>(target_len) / static_cast<double>(final_vec.size()));
-                    out.body = (final_vec.size() >= 4ULL * 1024 * 1024)
-                        ? codecs::lrm_bsc_compress(final_vec.data(), final_vec.size(), 3, 15, 72, 0, bscale, &final_vec)
-                        : codecs::bsc_parallel_compress(final_vec.data(), final_vec.size(), 3, 15, 72, 0, bscale);
+                    out.body = (!g_fast_mode && codecs::should_use_lzma2_for_text(final_vec.data(), final_vec.size()))
+                        ? codecs::lrm_lzma2_compress(final_vec.data(), final_vec.size(), 16, 64, 24, 3, 0, 2, 6, bscale, &final_vec)
+                        : ((final_vec.size() >= 4ULL * 1024 * 1024)
+                            ? codecs::lrm_bsc_compress(final_vec.data(), final_vec.size(), 3, 15, 72, 0, bscale, &final_vec)
+                            : codecs::bsc_parallel_compress(final_vec.data(), final_vec.size(), 3, 15, 72, 0, bscale));
                     ByteVec().swap(final_vec);
                     uint8_t pflags = (b64_res.applied ? 1 : 0) | (jsn_res.applied ? 2 : 0);
                     ByteVec b64_comp, jsn_comp;
@@ -1164,18 +1195,26 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
                     return out;
                 }
             }
-            if (!g_fast_mode && target_len >= 4ULL * 1024 * 1024) {
+            if (!g_fast_mode && codecs::should_use_lzma2_for_text(target_ptr, target_len)) {
+                sub_codec_id = 5;
+                out.body = codecs::lrm_lzma2_compress(target_ptr, target_len, 16, 64, 24, 3, 0, 2, 6, 1.0, rel_ptr);
+                release_now();
+            } else if (!g_fast_mode && target_len >= 4ULL * 1024 * 1024) {
                 out.body = codecs::lrm_bsc_compress(target_ptr, target_len, 3, 15, 72, 0, 1.0, rel_ptr);
                 release_now();
                 sub_codec_id = (out.body.size() >= 4 && std::memcmp(out.body.data(), "PLRM", 4) == 0) ? 5 : 0;
             } else {
-                if (!g_fast_mode && !is_predominantly_text(target_ptr, target_len)) {
+                if (g_fast_mode) {
+                    sub_codec_id = 0;
+                    out.body = codecs::bsc_parallel_compress(target_ptr, target_len, bsc_coder, bsc_lzp_hash, bsc_lzp_min, 0);
+                    release_now();
+                } else if (!is_predominantly_text(target_ptr, target_len)) {
                     sub_codec_id = 5;
                     out.body = codecs::lrm_lzma2_compress(target_ptr, target_len, 16, 64, 24, 3, 0, 2, 6, 1.0, rel_ptr);
                     release_now();
                 } else {
                     sub_codec_id = 0;
-                    out.body = codecs::bsc_parallel_compress(target_ptr, target_len, 3, 15, 72, 0);
+                    out.body = codecs::bsc_parallel_compress(target_ptr, target_len, bsc_coder, bsc_lzp_hash, bsc_lzp_min, 0);
                     release_now();
                 }
             }
@@ -1192,15 +1231,22 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
                 sub_codec_id = (out.body.size() >= 4 && std::memcmp(out.body.data(), "PLRM", 4) == 0) ? 5 : 0;
             } else {
                 sub_codec_id = 0;
-                out.body = codecs::bsc_parallel_compress(target_ptr, target_len, 3, 15, 72, 0);
+                out.body = codecs::bsc_parallel_compress(target_ptr, target_len, bsc_coder, bsc_lzp_hash, bsc_lzp_min, 0);
                 release_now();
             }
             break;
         }
         case precond::BUCKET_BINARY: {
+            if (png_psfp_dominant && !g_fast_mode) {
+                sub_codec_id = 5;
+                out.body = codecs::lrm_lzma2_compress(target_ptr, target_len, 64, 128, 32, 3, 0, 2, 9, 1.0, rel_ptr, false, true);
+                release_now();
+                break;
+            }
             if (!g_fast_mode && target_len >= 1024) {
                 bool sfp_magic =
                     (target_len >= 128 + 256 * 8 && std::memcmp(target_ptr, "DDS ", 4) == 0) ||
+                    (target_len >= 32768 && target_ptr[0] == 'M' && target_ptr[1] == 'Z') ||
                     (target_len >= 112 && std::memcmp(target_ptr, "dex\n03", 6) == 0) ||
                     ((target_ptr[0] == 0x00 && target_ptr[1] == 0x01 && target_ptr[2] == 0x00 && target_ptr[3] == 0x00) ||
                      std::memcmp(target_ptr, "OTTO", 4) == 0) ||
@@ -1247,7 +1293,7 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
                 }
             } else {
                 sub_codec_id = 0;
-                out.body = codecs::bsc_parallel_compress(target_ptr, target_len, 3, 15, 72, 0);
+                out.body = codecs::bsc_parallel_compress(target_ptr, target_len, bsc_coder, bsc_lzp_hash, bsc_lzp_min, 0);
                 release_now();
             }
             break;
@@ -1260,13 +1306,22 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
                     sub_codec_id = 12;
                     uint64_t tr_orig = static_cast<uint64_t>(sfp.data.size());
                     double sscale = sfp.data.empty() ? 1.0 : (static_cast<double>(target_len) / static_cast<double>(sfp.data.size()));
-                    out.body = (sfp.inner_codec == 0)
+                    bool sfp_use_lz = (sfp.inner_codec != 0) ||
+                        (!g_fast_mode && codecs::should_use_lzma2_for_text(sfp.data.data(), sfp.data.size()));
+                    if (sfp_use_lz && sfp.inner_codec == 0) {
+                        sfp.inner_codec = 1;
+                    }
+                    out.body = (!sfp_use_lz)
                         ? ((sfp.data.size() >= 4ULL * 1024 * 1024)
                             ? codecs::lrm_bsc_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale, &sfp.data)
                             : codecs::bsc_parallel_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale))
                         : codecs::lrm_lzma2_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24,
-                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0 : 3, 0,
-                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0 : 2, 6, sscale, &sfp.data);
+                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0
+                                : ((sfp.fmt_id == precond_fmt::FMT_PE_SPLIT) ? 3 : 4),
+                            0,
+                            (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D) ? 0
+                                : ((sfp.fmt_id == precond_fmt::FMT_PE_SPLIT) ? 2 : 0),
+                            6, sscale, &sfp.data);
                     ByteVec().swap(sfp.data);
                     append_cdc_header(out.prefix);
                     out.prefix.push_back(sub_codec_id);
@@ -1280,9 +1335,10 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
             if (stride_res.applied) {
                 release_now();
                 sub_codec_id = 1;
+                const bool s_al4 = (stride_res.stride > 0 && (stride_res.stride % 4) == 0);
                 out.body = g_fast_mode
-                    ? codecs::lzma_parallel_compress(stride_res.data.data(), stride_res.data.size(), 8, 64, 16, 6, 3, 0, 0, 5)
-                    : codecs::lzma2_parallel_compress(stride_res.data.data(), stride_res.data.size(), 16, 64, 24, 0, 3, 0, 0, 6);
+                    ? codecs::lzma2_parallel_compress(stride_res.data.data(), stride_res.data.size(), fast_dict_mb, 16, fast_mc, 0, s_al4 ? 0 : 3, s_al4 ? 2 : 0, s_al4 ? 2 : 0, fast_lvl)
+                    : codecs::lzma2_parallel_compress(stride_res.data.data(), stride_res.data.size(), 16, 64, 24, 0, s_al4 ? 0 : 3, s_al4 ? 2 : 0, s_al4 ? 2 : 0, 6);
                 ByteVec().swap(stride_res.data);
                 append_cdc_header(out.prefix);
                 out.prefix.push_back(sub_codec_id);
@@ -1397,9 +1453,38 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
             } else {
                 ByteVec().swap(zip_res.transformed);
                 ByteVec().swap(zip_res.patch_meta);
-                if (!g_fast_mode && !is_predominantly_text(target_ptr, target_len)) {
+                if (g_fast_mode) {
                     sub_codec_id = 5;
-                    out.body = codecs::lrm_lzma2_compress(target_ptr, target_len, 16, 64, 24, 3, 0, 2, 6, 1.0, rel_ptr);
+                    out.body = codecs::lzma2_parallel_compress(target_ptr, target_len, fast_dict_mb, 16, fast_mc, 0, 3, 0, 2, fast_lvl);
+                    release_now();
+                } else if (!is_predominantly_text(target_ptr, target_len)) {
+                    bool hi_ent_media = false;
+                    if (codecs::g_comp_level < 9 && target_len >= (4ULL << 20)) {
+                        constexpr size_t ESL = 4096;
+                        const size_t eoffs[3] = { target_len * 20 / 100, target_len * 50 / 100, target_len * 80 / 100 };
+                        int hi_slices = 0;
+                        for (int es = 0; es < 3; ++es) {
+                            size_t eo = std::min(eoffs[es], target_len - ESL);
+                            uint32_t freq[256] = {0};
+                            const uint8_t* ep = target_ptr + eo;
+                            for (size_t k = 0; k < ESL; ++k) ++freq[ep[k]];
+                            int uniq = 0;
+                            double ent = 0.0;
+                            for (int b = 0; b < 256; ++b) {
+                                if (freq[b]) {
+                                    ++uniq;
+                                    double p = static_cast<double>(freq[b]) * (1.0 / static_cast<double>(ESL));
+                                    ent -= p * std::log2(p);
+                                }
+                            }
+                            if (uniq >= 253 && ent > 7.94) ++hi_slices;
+                        }
+                        hi_ent_media = (hi_slices == 3);
+                    }
+                    sub_codec_id = 5;
+                    out.body = hi_ent_media
+                        ? codecs::lzma2_media_compress(target_ptr, target_len, false)
+                        : codecs::lrm_lzma2_compress(target_ptr, target_len, 16, 64, 24, 3, 0, 2, 6, 1.0, rel_ptr);
                     release_now();
                 } else {
                     sub_codec_id = 0;
@@ -1417,7 +1502,7 @@ inline BucketPayload compress_bucket_payload_seg(const uint8_t* ptr, size_t len,
         }
         default: {
             sub_codec_id = 0;
-            out.body = codecs::bsc_parallel_compress(target_ptr, target_len, 3, 15, 72, 0);
+            out.body = codecs::bsc_parallel_compress(target_ptr, target_len, bsc_coder, bsc_lzp_hash, bsc_lzp_min, 0);
             release_now();
             break;
         }
@@ -1647,13 +1732,32 @@ inline void compress_tar_demux_core(
     }
 
     static const bool g_prof = (std::getenv("PRISM_PROFILE") != nullptr);
+    struct ScopedBucketWorker {
+        bool tracked;
+        bool tiny;
+        int prev_dt;
+        ScopedBucketWorker(bool is_large, bool is_tiny) : tracked(is_large), tiny(is_tiny), prev_dt(codecs::g_tl_decode_threads) {
+            if (tracked) codecs::g_active_bucket_workers.fetch_add(1, std::memory_order_acq_rel);
+            if (tiny) codecs::g_tl_decode_threads = 1;
+        }
+        ~ScopedBucketWorker() {
+            if (tiny) codecs::g_tl_decode_threads = prev_dt;
+            if (tracked) codecs::g_active_bucket_workers.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
     auto run_item = [&](int tag) {
         auto t_item0 = g_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         uint64_t raw_sz = (tag == -1) ? tar_res.meta_stream.size() : bucket_orig_sizes[tag];
+        const bool is_tiny = (raw_sz < LARGE_THRESH);
+        ScopedBucketWorker sbw(!is_tiny, is_tiny);
         uint64_t out_sz = 0;
         if (tag == -1) {
             codecs::SuppressProgress sp;
-            meta_comp = codecs::bsc_parallel_compress(tar_res.meta_stream.data(), tar_res.meta_stream.size(), 3, 15, 72, 0);
+            meta_comp = codecs::bsc_parallel_compress(
+                tar_res.meta_stream.data(), tar_res.meta_stream.size(),
+                g_fast_mode ? LIBBSC_CODER_QLFC_FAST : 3,
+                g_fast_mode ? 14 : 15,
+                g_fast_mode ? 64 : 72, 0);
             out_sz = meta_comp.size();
             ByteVec().swap(tar_res.meta_stream);
         } else {
@@ -1664,7 +1768,8 @@ inline void compress_tar_demux_core(
                 static_cast<uint8_t>(tag),
                 enable_cdc,
                 &tar_res.buckets[tag],
-                want_pt);
+                want_pt,
+                tar_res.png_psfp_dominant);
             out_sz = comp_buckets[tag].prefix.size() + comp_buckets[tag].body.size();
             if (comp_buckets[tag].passthrough_store) {
                 store_passthrough_out = true;
@@ -1674,7 +1779,7 @@ inline void compress_tar_demux_core(
         }
         if (g_prof) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_item0).count();
-            static const char* kNames[9] = {"TEXT", "EXEC_X86", "EXEC_SPARC", "BINARY", "STRIDE", "TAR_ARCHIVE", "STORE", "BINARY_BWT", "UNKNOWN"};
+            static const char* kNames[9] = {"TEXT", "STRIDE", "EXEC_X86", "EXEC_SPARC", "BINARY", "TAR_ARCHIVE", "STORE", "BINARY_BWT", "UNKNOWN"};
             const char* nm = (tag == -1) ? "META" : ((tag >= 0 && tag < 8) ? kNames[tag] : "OTHER");
             std::fprintf(stderr, "[PROF] %-12s %8.2f MB -> %8.2f MB | %8.1f ms\n",
                          nm, raw_sz / 1048576.0, out_sz / 1048576.0, ms);
@@ -1692,11 +1797,21 @@ inline void compress_tar_demux_core(
         };
         auto item_weight = [&](int tag) -> uint64_t {
             uint64_t s = item_sz(tag);
-            if (tag == precond::BUCKET_TAR_ARCHIVE) return s * 8ULL;
-            return is_bsc_item(tag) ? s : (s * 3ULL);
+            if (tag == precond::BUCKET_STORE) return std::max<uint64_t>(1ULL, s / 2ULL);
+            if (tag == precond::BUCKET_EXEC_SPARC || tag == precond::BUCKET_EXEC_X86) return s * 9ULL;
+            if (tag == precond::BUCKET_STRIDE) return s * 5ULL;
+            if (tag == precond::BUCKET_BINARY_BWT) return s * 3ULL;
+            if (tag == precond::BUCKET_TAR_ARCHIVE) return s * 3ULL;
+            return s;
         };
         auto est_ram = [&](int tag) -> uint64_t {
             uint64_t s = item_sz(tag);
+            if (tag == precond::BUCKET_STORE) {
+                return s + (32ULL << 20);
+            }
+            if (g_fast_mode) {
+                return s + (64ULL << 20);
+            }
             if (is_bsc_item(tag)) {
                 return std::min<uint64_t>(s, 64ULL << 20) * 5ULL + s;
             }
@@ -1959,7 +2074,9 @@ inline void decode_tar_demux_parts(const uint8_t* data, size_t len, ByteVec& met
 
     for (int b = 0; b < precond::BUCKET_COUNT; ++b) {
         if (bdesc[b].b_sz == 0 || bdesc[b].b_orig == 0) continue;
-        if (bdesc[b].b_orig >= LARGE_THRESH) {
+        // Treat independent PSFP (sub_codec_id == 12) buckets as concurrent-eligible
+        const bool is_psfp = (bdesc[b].b_sz >= 2 && bdesc[b].b_ptr[0] == 0 && bdesc[b].b_ptr[1] == 12);
+        if (bdesc[b].b_orig >= LARGE_THRESH || (is_psfp && bdesc[b].b_orig >= 65536ULL)) {
             large_items.push_back(b);
         } else {
             small_items.push_back(b);
@@ -2139,6 +2256,8 @@ inline void emit_raw_op(ByteVec& meta, const uint8_t* ptr, size_t len) {
     meta.insert(meta.end(), ptr, ptr + len);
 }
 
+constexpr uint8_t ENTRY_PSFP_BIT = 0x80u;
+
 struct DirectFileKey {
 #ifdef _WIN32
     std::wstring win_path;
@@ -2154,12 +2273,16 @@ struct DirectFileKey {
     size_t bucket_off = 0;
     uint64_t src_offset = 0;
     bool is_virtual = false;
+    bool is_psfp = false;
+    ByteVec psfp_data;
     std::vector<uint8_t> cached_data;
     bool is_zip_entry = false;
     uint16_t zip_method = 0;
     uint64_t zip_data_off = 0;
     uint64_t zip_comp_size = 0;
     uint32_t zip_crc32 = 0;
+    uint64_t simhash = 0;
+    bool has_simhash = false;
 };
 
 inline void sort_direct_file_keys(std::vector<DirectFileKey>& files) {
@@ -2170,6 +2293,13 @@ inline void sort_direct_file_keys(std::vector<DirectFileKey>& files) {
         size_t end = (dot != std::string::npos && dot > start) ? dot : rel.size();
         return std::string_view(rel.data() + start, end - start);
     };
+    auto dirname_tail = [](const std::string& rel) -> std::string_view {
+        size_t slash = rel.find_last_of("/\\");
+        if (slash == std::string::npos || slash == 0) return std::string_view();
+        size_t prev = rel.find_last_of("/\\", slash - 1);
+        size_t start = (prev == std::string::npos) ? 0 : prev + 1;
+        return std::string_view(rel.data() + start, slash - start);
+    };
     std::sort(files.begin(), files.end(), [&](const DirectFileKey& a, const DirectFileKey& b) {
         if (a.ext_rank != b.ext_rank) return a.ext_rank < b.ext_rank;
         if (a.lower_ext != b.lower_ext) return a.lower_ext < b.lower_ext;
@@ -2177,6 +2307,9 @@ inline void sort_direct_file_keys(std::vector<DirectFileKey>& files) {
         std::string_view sb = basename_stem(b.rel_str);
         if (sa != sb) return sa < sb;
         if (a.fsize != b.fsize) return a.fsize < b.fsize;
+        std::string_view da = dirname_tail(a.rel_str);
+        std::string_view db = dirname_tail(b.rel_str);
+        if (da != db) return da < db;
         return a.rel_str < b.rel_str;
     });
 
@@ -2342,6 +2475,11 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                      (fdata[0] == 'R' && fdata[1] == 'a' && fdata[2] == 'r' && fdata[3] == '!') ||
                      (fdata[0] == 0x28 && fdata[1] == 0xB5 && fdata[2] == 0x2F && fdata[3] == 0xFD) ||
                      (fdata[0] == 0xFD && fdata[1] == '7' && fdata[2] == 'z' && fdata[3] == 'X' && fdata[4] == 'Z') ||
+                     (fdata[0] == 'w' && fdata[1] == 'O' && fdata[2] == 'F' && fdata[3] == '2') ||
+                     (fdata[0] == 'w' && fdata[1] == 'O' && fdata[2] == 'F' && fdata[3] == 'F') ||
+                     (fdata[0] == 'B' && fdata[1] == 'Z' && fdata[2] == 'h') ||
+                     (fdata[0] == 0x04 && fdata[1] == 0x22 && fdata[2] == 0x4D && fdata[3] == 0x18) ||
+                     (std::memcmp(fdata, "\xABKTX 20", 7) == 0) ||
                      (fdata[4] == 'f' && fdata[5] == 't' && fdata[6] == 'y' && fdata[7] == 'p') ||
                      (fdata[0] == 'R' && fdata[1] == 'I' && fdata[2] == 'F' && fdata[3] == 'F' && fdata[8] == 'W' && fdata[9] == 'E' && fdata[10] == 'B' && fdata[11] == 'P'))) {
                     out_id = precond::BUCKET_STORE;
@@ -2468,7 +2606,7 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
             }
             if (!decided) {
                 const uint8_t* fdata = probe.data();
-                const size_t plen = got_total;
+                const size_t plen = std::min(got_total, full_probe_cap);
                 const uint64_t fsize = fk.fsize;
 
                 auto exec_t = precond::detect_executable(fdata, plen);
@@ -2497,7 +2635,11 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                     } else if (!g_fast_mode && fsize >= 262144 &&
                                !(plen >= 4 && ((fdata[0] == 0 && fdata[1] == 1 && fdata[2] == 0 && fdata[3] == 0) ||
                                                std::memcmp(fdata, "OTTO", 4) == 0 ||
-                                               std::memcmp(fdata, "ttcf", 4) == 0)) &&
+                                               std::memcmp(fdata, "ttcf", 4) == 0 ||
+                                               std::memcmp(fdata, "DDS ", 4) == 0 ||
+                                               std::memcmp(fdata, "dex\n", 4) == 0 ||
+                                               std::memcmp(fdata, "PAR1", 4) == 0)) &&
+                               !(plen >= 16 && std::memcmp(fdata, "SQLite format 3", 16) == 0) &&
                                !codecs::should_use_lzma2_for_binary(fdata, plen)) {
                         b_id = precond::BUCKET_BINARY_BWT;
                     } else {
@@ -2506,6 +2648,28 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
                 }
             }
             fk.b_id = b_id;
+            if (b_id != precond::BUCKET_STORE && got_total >= 256) {
+                int acc[64] = {0};
+                const size_t cap = std::min<size_t>(got_total, 65536);
+                const uint8_t* pdata = probe.data();
+                for (size_t i = 0; i + 4 <= cap; i += 8) {
+                    uint32_t v;
+                    std::memcpy(&v, pdata + i, 4);
+                    uint64_t h = static_cast<uint64_t>(v) * 0x9E3779B97F4A7C15ULL;
+                    h ^= h >> 30;
+                    h *= 0xBF58476D1CE4E5B9ULL;
+                    h ^= h >> 27;
+                    for (int b = 0; b < 64; ++b) {
+                        acc[b] += ((h >> b) & 1ULL) ? 1 : -1;
+                    }
+                }
+                uint64_t sh = 0;
+                for (int b = 0; b < 64; ++b) {
+                    if (acc[b] > 0) sh |= (1ULL << b);
+                }
+                fk.simhash = sh;
+                fk.has_simhash = true;
+            }
             if (full_zip_cached) {
                 fk.cached_data = std::move(probe);
             } else if (!fk.is_virtual && !fk.is_zip_entry && got_total > 0 && got_total <= fk.fsize) {
@@ -2520,6 +2684,143 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
         if (pass1_err.load(std::memory_order_relaxed)) {
             throw std::runtime_error(pass1_err_msg);
         }
+        if (n_files > 1) {
+            auto basename_stem = [](const std::string& rel) -> std::string_view {
+                size_t slash = rel.find_last_of("/\\");
+                size_t start = (slash == std::string::npos) ? 0 : slash + 1;
+                size_t dot = rel.find_last_of('.');
+                size_t end = (dot != std::string::npos && dot > start) ? dot : rel.size();
+                return std::string_view(rel.data() + start, end - start);
+            };
+            auto dirname_tail = [](const std::string& rel) -> std::string_view {
+                size_t slash = rel.find_last_of("/\\");
+                if (slash == std::string::npos || slash == 0) return {};
+                size_t prev = rel.find_last_of("/\\", slash - 1);
+                size_t start = (prev == std::string::npos) ? 0 : prev + 1;
+                return std::string_view(rel.data() + start, slash - start);
+            };
+            std::stable_sort(files.begin() + static_cast<std::ptrdiff_t>(s_idx),
+                             files.begin() + static_cast<std::ptrdiff_t>(e_idx),
+                             [&](const DirectFileKey& a, const DirectFileKey& b) {
+                if (a.ext_rank != b.ext_rank) return a.ext_rank < b.ext_rank;
+                if (a.lower_ext != b.lower_ext) return a.lower_ext < b.lower_ext;
+                std::string_view sa = basename_stem(a.rel_str);
+                std::string_view sb = basename_stem(b.rel_str);
+                if (sa != sb) return sa < sb;
+                if (a.fsize != b.fsize) return a.fsize < b.fsize;
+                if (a.has_simhash != b.has_simhash) return a.has_simhash > b.has_simhash;
+                if (a.has_simhash && a.simhash != b.simhash) return a.simhash < b.simhash;
+                std::string_view da = dirname_tail(a.rel_str);
+                std::string_view db = dirname_tail(b.rel_str);
+                if (da != db) return da < db;
+                return a.rel_str < b.rel_str;
+            });
+        }
+    }
+
+    // Pass 1b: parallel per-file PSFP preconditioning in directory archives (L5+, non-fast)
+    if (!g_fast_mode && codecs::g_comp_level >= 5) {
+        std::vector<size_t> psfp_candidates;
+        for (size_t i = s_idx; i < e_idx; ++i) {
+            const auto& fk = files[i];
+            if (fk.is_virtual || fk.fsize == 0) continue;
+            const bool is_png = (codecs::g_comp_level >= 7 && fk.lower_ext == ".png" &&
+                                 fk.fsize >= 65536 && fk.fsize <= (32ULL << 20));
+            const bool is_pe  = ((fk.lower_ext == ".dll" || fk.lower_ext == ".exe" || fk.lower_ext == ".node") &&
+                                 fk.fsize >= 32768 && fk.fsize <= (4ULL << 20));
+            if (is_png || is_pe) {
+                psfp_candidates.push_back(i);
+            }
+        }
+        if (!psfp_candidates.empty()) {
+            std::sort(psfp_candidates.begin(), psfp_candidates.end(), [&](size_t a, size_t b) {
+                return files[a].fsize > files[b].fsize;
+            });
+            codecs::ThreadBorrow tb(std::max(1, codecs::worker_thread_limit()));
+            #pragma omp parallel for num_threads(tb.total()) schedule(dynamic, 1) if(tb.total() > 1 && psfp_candidates.size() > 1)
+            for (int ci = 0; ci < static_cast<int>(psfp_candidates.size()); ++ci) {
+                auto& fk = files[psfp_candidates[static_cast<size_t>(ci)]];
+                const size_t want = static_cast<size_t>(fk.fsize);
+                std::vector<uint8_t> raw_buf;
+                const uint8_t* raw_ptr = nullptr;
+                if (fk.cached_data.size() == want) {
+                    raw_ptr = fk.cached_data.data();
+                } else {
+                    raw_buf.resize(want);
+                    bool read_ok = true;
+                    if (fk.is_zip_entry && zip_mmap_base != nullptr) {
+                        size_t got_total = 0;
+                        std::string zerr;
+                        read_ok = (fk.zip_data_off <= zip_mmap_size && fk.zip_comp_size <= zip_mmap_size - fk.zip_data_off) &&
+                                  repack::zip_inflate_entry(
+                                      zip_mmap_base + fk.zip_data_off, fk.zip_comp_size, fk.zip_method,
+                                      raw_buf.data(), want, got_total, true, fk.zip_crc32, fk.fsize, zerr);
+                        if (got_total != want) read_ok = false;
+                    } else {
+#ifdef _WIN32
+                        HANDLE h = CreateFileW(fk.win_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                        if (h == INVALID_HANDLE_VALUE) {
+                            read_ok = false;
+                        } else {
+                            if (fk.src_offset > 0) {
+                                LARGE_INTEGER li;
+                                li.QuadPart = static_cast<LONGLONG>(fk.src_offset);
+                                if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) read_ok = false;
+                            }
+                            size_t got_total = 0;
+                            while (read_ok && got_total < want) {
+                                DWORD chunk = static_cast<DWORD>(std::min<size_t>(want - got_total, 64ULL * 1024 * 1024));
+                                DWORD got = 0;
+                                if (!ReadFile(h, raw_buf.data() + got_total, chunk, &got, nullptr) || got == 0) {
+                                    read_ok = false;
+                                    break;
+                                }
+                                got_total += static_cast<size_t>(got);
+                            }
+                            CloseHandle(h);
+                        }
+#else
+                        FILE* fp = prism_fopen(fk.fpath, "rb");
+                        if (!fp) {
+                            read_ok = false;
+                        } else {
+                            if (fk.src_offset > 0) fseeko(fp, static_cast<off_t>(fk.src_offset), SEEK_SET);
+                            size_t got = std::fread(raw_buf.data(), 1, want, fp);
+                            read_ok = (got == want);
+                            std::fclose(fp);
+                        }
+#endif
+                    }
+                    if (!read_ok) continue;
+                    raw_ptr = raw_buf.data();
+                }
+
+                precond_fmt::SfpResult sfp;
+                precond::TarBucketId target_b = fk.b_id;
+                if (fk.lower_ext == ".png") {
+                    if (want >= 65536 && std::memcmp(raw_ptr, "\x89PNG\r\n\x1a\n", 8) == 0) {
+                        sfp = precond_fmt::encode_png_preflate(raw_ptr, want);
+                        target_b = precond::BUCKET_BINARY;
+                    }
+                } else {
+                    if (want >= 32768 && raw_ptr[0] == 'M' && raw_ptr[1] == 'Z') {
+                        sfp = precond_fmt::encode_pe_split(raw_ptr, want, false);
+                        target_b = precond::BUCKET_BINARY;
+                    }
+                }
+
+                if (sfp.applied && !sfp.data.empty()) {
+                    fk.psfp_data.clear();
+                    fk.psfp_data.reserve(1 + sfp.data.size());
+                    fk.psfp_data.push_back(sfp.fmt_id);
+                    fk.psfp_data.insert(fk.psfp_data.end(), sfp.data.begin(), sfp.data.end());
+                    ByteVec().swap(sfp.data);
+                    std::vector<uint8_t>().swap(fk.cached_data);
+                    fk.is_psfp = true;
+                    fk.b_id = target_b;
+                }
+            }
+        }
     }
 
     precond::TarDemuxResult res;
@@ -2527,11 +2828,17 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
     res.orig_size = total_size;
 
     size_t bucket_totals[precond::BUCKET_COUNT] = {0};
+    uint64_t png_psfp_bytes = 0;
     for (size_t i = s_idx; i < e_idx; ++i) {
         auto& fk = files[i];
+        const uint64_t stored_sz = fk.is_psfp ? static_cast<uint64_t>(fk.psfp_data.size()) : fk.fsize;
+        if (fk.is_psfp && fk.b_id == precond::BUCKET_BINARY && !fk.psfp_data.empty() && fk.psfp_data[0] == precond_fmt::FMT_PNG_PREFLATE) {
+            png_psfp_bytes += stored_sz;
+        }
         fk.bucket_off = bucket_totals[fk.b_id];
-        bucket_totals[fk.b_id] += static_cast<size_t>(fk.fsize);
+        bucket_totals[fk.b_id] += static_cast<size_t>(stored_sz);
     }
+    res.png_psfp_dominant = (bucket_totals[precond::BUCKET_BINARY] > 0 && png_psfp_bytes * 100ULL >= bucket_totals[precond::BUCKET_BINARY] * 85ULL);
     for (int b = 0; b < precond::BUCKET_COUNT; ++b) {
         if (bucket_totals[b] > 0) res.buckets[b].resize(bucket_totals[b]);
     }
@@ -2540,9 +2847,10 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
     size_t meta_total = 13;
     for (size_t i = s_idx; i < e_idx; ++i) {
         const auto& fk = files[i];
+        const uint64_t stored_sz = fk.is_psfp ? static_cast<uint64_t>(fk.psfp_data.size()) : fk.fsize;
         size_t hlen = 2 + fk.rel_str.size() + 8;
         meta_total += 5 + hlen;
-        size_t n_ops = (fk.fsize == 0) ? 1 : static_cast<size_t>((fk.fsize + MAX_BUCKET_OP - 1) / MAX_BUCKET_OP);
+        size_t n_ops = (stored_sz == 0) ? 1 : static_cast<size_t>((stored_sz + MAX_BUCKET_OP - 1) / MAX_BUCKET_OP);
         meta_total += 6 * n_ops;
     }
     res.meta_stream.reserve(meta_total);
@@ -2557,6 +2865,8 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
 
     for (size_t i = s_idx; i < e_idx; ++i) {
         const auto& fk = files[i];
+        const uint64_t stored_sz = fk.is_psfp ? static_cast<uint64_t>(fk.psfp_data.size()) : fk.fsize;
+        const uint8_t raw_b_id = static_cast<uint8_t>(fk.b_id) | (fk.is_psfp ? ENTRY_PSFP_BIT : 0u);
         uint32_t hlen = static_cast<uint32_t>(2 + fk.rel_str.size() + 8);
         res.meta_stream.push_back(precond::OP_RAW_CHUNK);
         res.meta_stream.insert(res.meta_stream.end(), reinterpret_cast<const uint8_t*>(&hlen), reinterpret_cast<const uint8_t*>(&hlen) + 4);
@@ -2567,11 +2877,11 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
         }
         res.meta_stream.insert(res.meta_stream.end(), reinterpret_cast<const uint8_t*>(&fk.fsize), reinterpret_cast<const uint8_t*>(&fk.fsize) + 8);
 
-        uint64_t rem = fk.fsize;
+        uint64_t rem = stored_sz;
         do {
             uint32_t flen32 = static_cast<uint32_t>(std::min<uint64_t>(rem, MAX_BUCKET_OP));
             res.meta_stream.push_back(precond::OP_BUCKET_ENTRY);
-            res.meta_stream.push_back(static_cast<uint8_t>(fk.b_id));
+            res.meta_stream.push_back(raw_b_id);
             res.meta_stream.insert(res.meta_stream.end(), reinterpret_cast<const uint8_t*>(&flen32), reinterpret_cast<const uint8_t*>(&flen32) + 4);
             rem -= flen32;
         } while (rem > 0);
@@ -2593,6 +2903,30 @@ inline precond::TarDemuxResult pack_files_slice_to_tar_demux(
             if (has_err.load(std::memory_order_relaxed)) continue;
             auto& fk = files[s_idx + static_cast<size_t>(k)];
             if (fk.fsize == 0) continue;
+            if (fk.is_psfp) {
+                uint8_t* dst_ptr = res.buckets[fk.b_id].data() + fk.bucket_off;
+                if (!fk.psfp_data.empty()) {
+                    std::memcpy(dst_ptr, fk.psfp_data.data(), fk.psfp_data.size());
+                    ByteVec().swap(fk.psfp_data);
+                }
+                if (emit_prog) {
+                    uint64_t done = global_packed_bytes.fetch_add(fk.fsize, std::memory_order_relaxed) + fk.fsize;
+                    uint64_t clamped = std::min(done, prog_den);
+                    int pct = 5 + static_cast<int>((clamped * 14ULL) / prog_den);
+                    if (pct > 19) pct = 19;
+                    int prev = last_pack_pct.load(std::memory_order_relaxed);
+                    uint64_t prev_b = last_emit_bytes.load(std::memory_order_relaxed);
+                    bool want_emit = (pct > prev && last_pack_pct.compare_exchange_strong(prev, pct, std::memory_order_relaxed)) ||
+                                     (clamped >= prev_b + prog_step && last_emit_bytes.compare_exchange_strong(prev_b, clamped, std::memory_order_relaxed));
+                    if (want_emit) {
+                        #pragma omp critical(prism_pack_prog)
+                        {
+                            std::cout << "[PROGRESS] " << pct << " Packing " << clamped << " " << prog_den << "\n" << std::flush;
+                        }
+                    }
+                }
+                continue;
+            }
             uint8_t* dst_ptr = res.buckets[fk.b_id].data() + fk.bucket_off;
             size_t want = static_cast<size_t>(fk.fsize);
             size_t pre = std::min(fk.cached_data.size(), want);
@@ -2850,6 +3184,23 @@ inline ByteVec compress_stream(const uint8_t* data, size_t len, uint32_t& flags)
         }
     }
 
+    if (g_fast_mode) {
+        if (precond::is_incompressible_file(data, len)) {
+            flags |= (1u << 12);
+            return ByteVec(data, data + len);
+        }
+        codecs::reset_payload_progress(static_cast<uint64_t>(len));
+        const bool fast_looks_text = (len >= 64) && is_predominantly_text(data, std::min<size_t>(len, 8192));
+        if (fast_looks_text) {
+            return codecs::bsc_parallel_compress(data, len, LIBBSC_CODER_QLFC_FAST, 14, 64, 0);
+        }
+        flags |= (1u << 8);
+        const int fd = (codecs::g_comp_level <= 1) ? 2 : 4;
+        const int fm = (codecs::g_comp_level <= 1) ? 4 : 8;
+        const int fl = (codecs::g_comp_level <= 1) ? 1 : 3;
+        return codecs::lzma2_parallel_compress(data, len, fd, 16, fm, 0, 3, 0, 2, fl);
+    }
+
     auto exec_type = precond::detect_executable(data, len);
     if (exec_type == precond::EXEC_X86) {
         flags |= (1 << 3);
@@ -2872,11 +3223,14 @@ inline ByteVec compress_stream(const uint8_t* data, size_t len, uint32_t& flags)
             codecs::reset_payload_progress(static_cast<uint64_t>(len));
             double sscale = sfp.data.empty() ? 1.0 : (static_cast<double>(len) / static_cast<double>(sfp.data.size()));
             const bool sfp_zero_ctx = (sfp.fmt_id == precond_fmt::FMT_FLOAT_BP || sfp.fmt_id == precond_fmt::FMT_MESH_3D);
+            const bool sfp_is_png = (sfp.fmt_id == precond_fmt::FMT_PNG_PREFLATE);
             ByteVec inner = (sfp.inner_codec == 0)
                 ? codecs::bsc_parallel_compress(sfp.data.data(), sfp.data.size(), 3, 15, 72, 0, sscale)
-                : codecs::lrm_lzma2_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24,
-                    sfp_zero_ctx ? 0 : 3, 0,
-                    sfp_zero_ctx ? 0 : 2, 6, sscale, &sfp.data);
+                : (sfp_is_png
+                    ? codecs::lzma2_parallel_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24, 6, 0, 2, 2, 6, sscale)
+                    : codecs::lrm_lzma2_compress(sfp.data.data(), sfp.data.size(), 16, 64, 24,
+                        sfp_zero_ctx ? 0 : 3, 0,
+                        sfp_zero_ctx ? 0 : 2, 6, sscale, &sfp.data));
             uint64_t tr_orig = static_cast<uint64_t>(sfp.data.size());
             ByteVec().swap(sfp.data);
             ByteVec container;
@@ -2979,6 +3333,11 @@ inline ByteVec compress_stream(const uint8_t* data, size_t len, uint32_t& flags)
     return codecs::bsc_parallel_compress(data, len, 3, 15, 72, 0);
 }
 
+inline bool tar_demux_decode_with_psfp(
+    const uint8_t* meta, size_t meta_len,
+    const ByteVec buckets[precond::BUCKET_COUNT],
+    uint64_t orig_size, ByteVec& out);
+
 inline ByteVec decompress_stream(const uint8_t* data, size_t len, uint64_t orig_size, uint32_t flags) {
     if (flags & (1 << 1)) {
         ByteVec meta_stream;
@@ -2986,7 +3345,7 @@ inline ByteVec decompress_stream(const uint8_t* data, size_t len, uint64_t orig_
         decode_tar_demux_parts(data, len, meta_stream, buckets);
 
         ByteVec out;
-        bool ok = precond::tar_demux_decode(meta_stream.data(), meta_stream.size(), buckets, orig_size, out);
+        bool ok = tar_demux_decode_with_psfp(meta_stream.data(), meta_stream.size(), buckets, orig_size, out);
         if (!ok) throw std::runtime_error("tar_demux_decode failed");
         return out;
     }
@@ -3082,6 +3441,150 @@ inline ByteVec decompress_stream(const uint8_t* data, size_t len, uint64_t orig_
     return codecs::bsc_parallel_decompress(data, len);
 }
 
+inline bool tar_demux_decode_with_psfp(
+    const uint8_t* meta, size_t meta_len,
+    const ByteVec buckets[precond::BUCKET_COUNT],
+    uint64_t orig_size, ByteVec& out)
+{
+    bool has_psfp = false;
+    {
+        size_t pos = 0;
+        while (pos < meta_len) {
+            uint8_t op = meta[pos++];
+            if (op == precond::OP_RAW_CHUNK) {
+                if (pos + 4 > meta_len) return false;
+                uint32_t clen = 0;
+                std::memcpy(&clen, meta + pos, 4);
+                pos += 4;
+                if (pos + clen > meta_len) return false;
+                pos += clen;
+            } else if (op == precond::OP_BUCKET_ENTRY) {
+                if (pos + 5 > meta_len) return false;
+                if (meta[pos] & ENTRY_PSFP_BIT) { has_psfp = true; break; }
+                pos += 5;
+            } else {
+                return false;
+            }
+        }
+    }
+    if (!has_psfp) {
+        return precond::tar_demux_decode(meta, meta_len, buckets, orig_size, out);
+    }
+
+    struct DecodeTask {
+        bool is_psfp = false;
+        const uint8_t* src = nullptr;
+        size_t src_len = 0;
+        size_t dst_off = 0;
+        size_t dst_len = 0;
+    };
+    std::vector<DecodeTask> tasks;
+    out.clear();
+    out.resize(static_cast<size_t>(orig_size));
+
+    size_t bucket_cursors[precond::BUCKET_COUNT] = {0};
+    size_t meta_cursor = 0;
+    size_t out_cursor = 0;
+    uint64_t last_fsize = 0;
+    bool have_last_fsize = false;
+
+    while (meta_cursor < meta_len) {
+        uint8_t op = meta[meta_cursor++];
+        if (op == precond::OP_RAW_CHUNK) {
+            if (meta_cursor + 4 > meta_len) return false;
+            uint32_t clen = 0;
+            std::memcpy(&clen, meta + meta_cursor, 4);
+            meta_cursor += 4;
+            if (meta_cursor + clen > meta_len || out_cursor + clen > orig_size) return false;
+            if (clen > 0) std::memcpy(out.data() + out_cursor, meta + meta_cursor, clen);
+            if (clen >= 10) {
+                uint16_t plen = 0;
+                std::memcpy(&plen, meta + meta_cursor, 2);
+                if (clen == static_cast<uint32_t>(2 + plen + 8)) {
+                    std::memcpy(&last_fsize, meta + meta_cursor + 2 + plen, 8);
+                    have_last_fsize = true;
+                }
+            }
+            meta_cursor += clen;
+            out_cursor += clen;
+        } else if (op == precond::OP_BUCKET_ENTRY) {
+            if (meta_cursor + 5 > meta_len) return false;
+            uint8_t raw_b_id = meta[meta_cursor++];
+            uint32_t entry_len = 0;
+            std::memcpy(&entry_len, meta + meta_cursor, 4);
+            meta_cursor += 4;
+            const bool is_psfp = (raw_b_id & ENTRY_PSFP_BIT) != 0;
+            const uint8_t b_id = raw_b_id & 0x7Fu;
+            if (b_id >= precond::BUCKET_COUNT) return false;
+            if (bucket_cursors[b_id] + entry_len > buckets[b_id].size()) return false;
+            if (is_psfp) {
+                if (!have_last_fsize || out_cursor + last_fsize > orig_size) return false;
+                size_t src_off = bucket_cursors[b_id];
+                uint64_t total_stored = entry_len;
+                bucket_cursors[b_id] += entry_len;
+                while (meta_cursor + 6 <= meta_len && meta[meta_cursor] == precond::OP_BUCKET_ENTRY &&
+                       meta[meta_cursor + 1] == raw_b_id) {
+                    uint32_t next_len = 0;
+                    std::memcpy(&next_len, meta + meta_cursor + 2, 4);
+                    meta_cursor += 6;
+                    if (bucket_cursors[b_id] + next_len > buckets[b_id].size()) return false;
+                    bucket_cursors[b_id] += next_len;
+                    total_stored += next_len;
+                }
+                tasks.push_back(DecodeTask{true, buckets[b_id].data() + src_off, static_cast<size_t>(total_stored), out_cursor, static_cast<size_t>(last_fsize)});
+                out_cursor += static_cast<size_t>(last_fsize);
+                have_last_fsize = false;
+            } else {
+                if (out_cursor + entry_len > orig_size) return false;
+                if (entry_len > 0) {
+                    tasks.push_back(DecodeTask{false, buckets[b_id].data() + bucket_cursors[b_id], entry_len, out_cursor, entry_len});
+                }
+                bucket_cursors[b_id] += entry_len;
+                out_cursor += entry_len;
+                have_last_fsize = false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (out_cursor != orig_size) return false;
+
+    std::vector<size_t> order(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (tasks[a].is_psfp != tasks[b].is_psfp) return tasks[a].is_psfp > tasks[b].is_psfp;
+        if (tasks[a].is_psfp) return tasks[a].src_len > tasks[b].src_len;
+        return a < b;
+    });
+
+    std::atomic<bool> ok{true};
+    uint8_t* out_ptr = out.data();
+    codecs::ThreadBorrow tb(std::max(1, codecs::worker_thread_limit()));
+    const int n_thr = std::max(1, tb.total());
+    std::vector<ByteVec> per_thread_decoded(static_cast<size_t>(n_thr));
+    #pragma omp parallel for num_threads(n_thr) schedule(dynamic, 1) if(n_thr > 1 && tasks.size() > 1)
+    for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+        if (!ok.load(std::memory_order_relaxed)) continue;
+        const auto& t = tasks[order[static_cast<size_t>(i)]];
+        if (t.is_psfp) {
+            if (t.src_len < 2) { ok.store(false, std::memory_order_relaxed); continue; }
+            int tid = omp_get_thread_num();
+            ByteVec local_fallback;
+            ByteVec& tl_decoded = (tid >= 0 && tid < n_thr) ? per_thread_decoded[static_cast<size_t>(tid)] : local_fallback;
+            tl_decoded.clear();
+            if (!precond_fmt::sfp_decode(t.src[0], t.src + 1, t.src_len - 1, static_cast<uint64_t>(t.dst_len), tl_decoded) ||
+                tl_decoded.size() != t.dst_len) {
+                ok.store(false, std::memory_order_relaxed);
+                continue;
+            }
+            if (t.dst_len > 0) std::memcpy(out_ptr + t.dst_off, tl_decoded.data(), t.dst_len);
+        } else {
+            if (t.dst_len > 0) std::memcpy(out_ptr + t.dst_off, t.src, t.dst_len);
+        }
+    }
+    return ok.load(std::memory_order_relaxed);
+}
+
 inline void decompress_tar_demux_to_file(const uint8_t* data, size_t len, uint64_t orig_size, const fs::path& output_path) {
     ByteVec meta_stream;
     ByteVec buckets[precond::BUCKET_COUNT];
@@ -3093,7 +3596,7 @@ inline void decompress_tar_demux_to_file(const uint8_t* data, size_t len, uint64
             prism_create_directories(parent);
         }
     }
-    std::string pstr = output_path.string();
+    std::string pstr = path_to_utf8(output_path);
     FILE* fp = prism_fopen(output_path, "wb");
     if (!fp) throw std::runtime_error("Failed to open file for writing: " + pstr);
     std::setvbuf(fp, nullptr, _IOFBF, 4 * 1024 * 1024);
@@ -3117,11 +3620,13 @@ inline void decompress_tar_demux_to_file(const uint8_t* data, size_t len, uint64
             out_cursor += clen;
         } else if (op == precond::OP_BUCKET_ENTRY) {
             if (meta_cursor + 5 > meta_len) { std::fclose(fp); throw std::runtime_error("tar_demux_decode failed"); }
-            uint8_t b_id = meta[meta_cursor++];
+            uint8_t raw_b_id = meta[meta_cursor++];
             uint32_t entry_len = 0;
             std::memcpy(&entry_len, meta + meta_cursor, 4);
             meta_cursor += 4;
-            if (b_id >= precond::BUCKET_COUNT || bucket_cursors[b_id] + entry_len > buckets[b_id].size() || out_cursor + entry_len > orig_size) {
+            uint8_t b_id = raw_b_id & 0x7Fu;
+            if (b_id >= precond::BUCKET_COUNT || (raw_b_id & ENTRY_PSFP_BIT) != 0 ||
+                bucket_cursors[b_id] + entry_len > buckets[b_id].size() || out_cursor + entry_len > orig_size) {
                 std::fclose(fp);
                 throw std::runtime_error("tar_demux_decode failed");
             }
@@ -3205,7 +3710,12 @@ inline bool prepare_tar_demux_directory_items(
                         fast_ok = false;
                         break;
                     }
-                    uint8_t b_id = meta[meta_cursor + 1];
+                    uint8_t raw_b_id = meta[meta_cursor + 1];
+                    if ((raw_b_id & ENTRY_PSFP_BIT) != 0) {
+                        fast_ok = false;
+                        break;
+                    }
+                    uint8_t b_id = raw_b_id & 0x7Fu;
                     if (b_id >= precond::BUCKET_COUNT) {
                         fast_ok = false;
                         break;
@@ -3307,6 +3817,8 @@ inline void decompress_tar_demux_to_directory(
             fs::path target_path;
             size_t bucket_off;
             size_t fsize;
+            size_t stored_size;
+            bool is_psfp;
         };
         std::vector<BucketFileSpec> per_bucket[precond::BUCKET_COUNT];
         bool fast_ok = false;
@@ -3347,34 +3859,42 @@ inline void decompress_tar_demux_to_directory(
                         if (meta_cursor + 6 > meta_len || meta[meta_cursor] != precond::OP_BUCKET_ENTRY) {
                             fast_ok = false; break;
                         }
-                        uint8_t b_id = meta[meta_cursor + 1];
+                        uint8_t raw_b_id = meta[meta_cursor + 1];
+                        const bool is_psfp = (raw_b_id & ENTRY_PSFP_BIT) != 0;
+                        uint8_t b_id = raw_b_id & 0x7Fu;
                         if (b_id >= precond::BUCKET_COUNT) {
                             fast_ok = false; break;
                         }
                         size_t start_off = static_cast<size_t>(bucket_cursors[b_id]);
                         uint64_t acc = 0;
                         while (meta_cursor + 6 <= meta_len && meta[meta_cursor] == precond::OP_BUCKET_ENTRY) {
-                            if (meta[meta_cursor + 1] != b_id) break;
+                            if (meta[meta_cursor + 1] != raw_b_id) break;
                             uint32_t entry_len = 0;
                             std::memcpy(&entry_len, meta + meta_cursor + 2, 4);
                             meta_cursor += 6;
                             if (bucket_cursors[b_id] + entry_len > bdesc[b_id].b_orig ||
-                                out_cursor + entry_len > orig_size ||
-                                static_cast<uint64_t>(entry_len) > fsize - acc) {
+                                (!is_psfp && (out_cursor + entry_len > orig_size || static_cast<uint64_t>(entry_len) > fsize - acc))) {
                                 fast_ok = false; break;
                             }
                             bucket_cursors[b_id] += entry_len;
-                            out_cursor += entry_len;
+                            if (!is_psfp) out_cursor += entry_len;
                             acc += entry_len;
-                            if (acc == fsize) break;
+                            if (!is_psfp && acc == fsize) break;
                         }
-                        if (!fast_ok || acc != fsize) {
+                        if (is_psfp) {
+                            if (!fast_ok || acc < 2 || out_cursor + fsize > orig_size) {
+                                fast_ok = false; break;
+                            }
+                            out_cursor += fsize;
+                        } else if (!fast_ok || acc != fsize) {
                             fast_ok = false; break;
                         }
                         per_bucket[b_id].push_back(BucketFileSpec{
                             out_dir / fs::u8path(sanitize_rel_path(rel_path)),
                             start_off,
-                            static_cast<size_t>(fsize)
+                            static_cast<size_t>(fsize),
+                            static_cast<size_t>(acc),
+                            is_psfp
                         });
                         total_file_bytes += fsize;
                     }
@@ -3424,7 +3944,8 @@ inline void decompress_tar_demux_to_directory(
                     for (const auto& s : per_bucket[b]) {
                         zitems.push_back(WriteEntry{s.target_path, nullptr, 0});
                     }
-                    write_entries_parallel(out_dir, zitems, eff_total, written_ptr, 4, true);
+                    const int zwt = std::min<int>(8, std::max<int>(4, static_cast<int>(std::thread::hardware_concurrency())));
+                    write_entries_parallel(out_dir, zitems, eff_total, written_ptr, zwt, true);
                     per_bucket[b].clear();
                 }
             }
@@ -3446,10 +3967,47 @@ inline void decompress_tar_demux_to_directory(
                     throw std::runtime_error("Decoded bucket size mismatch");
                 }
                 if (!per_bucket[b].empty()) {
+                    const auto& specs = per_bucket[b];
+                    std::vector<size_t> psfp_indices;
+                    for (size_t si = 0; si < specs.size(); ++si) {
+                        if (specs[si].is_psfp) psfp_indices.push_back(si);
+                    }
+                    std::vector<ByteVec> psfp_decoded;
+                    if (!psfp_indices.empty()) {
+                        std::sort(psfp_indices.begin(), psfp_indices.end(), [&](size_t a, size_t b) {
+                            return specs[a].stored_size > specs[b].stored_size;
+                        });
+                        psfp_decoded.resize(specs.size());
+                        std::atomic<bool> dec_err{false};
+                        std::string dec_err_msg;
+                        codecs::ThreadBorrow tb(std::max(1, codecs::worker_thread_limit()));
+                        #pragma omp parallel for num_threads(tb.total()) schedule(dynamic, 1) if(tb.total() > 1 && psfp_indices.size() > 1)
+                        for (int pi = 0; pi < static_cast<int>(psfp_indices.size()); ++pi) {
+                            if (dec_err.load(std::memory_order_relaxed)) continue;
+                            const size_t si = psfp_indices[static_cast<size_t>(pi)];
+                            const auto& s = specs[si];
+                            const uint8_t* src = buf.data() + s.bucket_off;
+                            if (s.stored_size < 2 ||
+                                !precond_fmt::sfp_decode(src[0], src + 1, s.stored_size - 1, static_cast<uint64_t>(s.fsize), psfp_decoded[si]) ||
+                                psfp_decoded[si].size() != s.fsize) {
+                                #pragma omp critical
+                                {
+                                    if (!dec_err.exchange(true)) {
+                                        dec_err_msg = "Per-file PSFP decode failed for " + path_to_utf8(s.target_path);
+                                    }
+                                }
+                            }
+                        }
+                        if (dec_err.load(std::memory_order_relaxed)) {
+                            throw std::runtime_error(dec_err_msg);
+                        }
+                    }
                     std::vector<WriteEntry> witems;
-                    witems.reserve(per_bucket[b].size());
-                    for (const auto& s : per_bucket[b]) {
-                        const uint8_t* ptr = (s.fsize > 0) ? (buf.data() + s.bucket_off) : nullptr;
+                    witems.reserve(specs.size());
+                    for (size_t si = 0; si < specs.size(); ++si) {
+                        const auto& s = specs[si];
+                        const uint8_t* ptr = (s.fsize == 0) ? nullptr
+                            : (s.is_psfp ? psfp_decoded[si].data() : (buf.data() + s.bucket_off));
                         witems.push_back(WriteEntry{s.target_path, ptr, s.fsize});
                     }
                     write_entries_parallel(out_dir, witems, eff_total, written_ptr, wt, true);
@@ -3468,7 +4026,12 @@ inline void decompress_tar_demux_to_directory(
                 size_t max_conc = 0;
                 uint64_t est_used = 0;
                 for (size_t i = 0; i < cap_conc; ++i) {
-                    uint64_t r = bdesc[work_b[i]].b_orig + (128ULL << 20);
+                    const int b_idx = work_b[i];
+                    const uint64_t b_orig = bdesc[b_idx].b_orig;
+                    const uint64_t overhead = (b_orig < (4ULL << 20) || b_idx == precond::BUCKET_STORE)
+                        ? (16ULL << 20)
+                        : (128ULL << 20);
+                    uint64_t r = b_orig + overhead;
                     if (max_conc > 0 && est_used + r > dec_budget) break;
                     est_used += r;
                     ++max_conc;
@@ -3518,7 +4081,7 @@ inline void decompress_tar_demux_to_directory(
 
     // Clean fallback for legacy or split-op meta_streams
     ByteVec out;
-    if (!precond::tar_demux_decode(meta_stream.data(), meta_stream.size(), buckets, orig_size, out)) {
+    if (!tar_demux_decode_with_psfp(meta_stream.data(), meta_stream.size(), buckets, orig_size, out)) {
         throw std::runtime_error("tar_demux_decode failed");
     }
     unpack_directory(out.data(), out.size(), out_dir, global_total_bytes, global_written_bytes);
@@ -3814,8 +4377,8 @@ static void write_stdout_all(const uint8_t* data, size_t len) {
 }
 
 void cmd_compress(const fs::path& input_path, const fs::path& output_path) {
-    bool in_stdin = (input_path.string() == "-");
-    bool out_stdout = (output_path.string() == "-");
+    bool in_stdin = (path_to_utf8(input_path) == "-");
+    bool out_stdout = (path_to_utf8(output_path) == "-");
     if (!out_stdout) {
         ensure_can_overwrite_list({output_path});
     }
@@ -3928,7 +4491,7 @@ void cmd_compress(const fs::path& input_path, const fs::path& output_path) {
                     fs::path parent = output_path.parent_path();
                     if (!parent.empty() && !prism_exists(parent)) prism_create_directories(parent);
                 }
-                std::string out_pstr = output_path.string();
+                std::string out_pstr = path_to_utf8(output_path);
                 FILE* fp = prism_fopen(output_path, "wb");
                 if (!fp) throw std::runtime_error("Failed to open file for writing: " + out_pstr);
                 std::setvbuf(fp, nullptr, _IOFBF, 4 * 1024 * 1024);
@@ -4100,8 +4663,18 @@ void cmd_compress(const fs::path& input_path, const fs::path& output_path) {
                 uint32_t sub_flags = 0;
                 std::cout << "[PROGRESS] 20 Compressing 0 " << prism::codecs::g_prog_total_bytes.load(std::memory_order_relaxed) << " 0\n" << std::flush;
                 codecs::reset_payload_progress(static_cast<uint64_t>(cdc_res.unique_payload.size()));
-                sub_flags |= (1 << 8);
-                ByteVec payload_comp = codecs::lrm_bsc_compress(cdc_res.unique_payload.data(), cdc_res.unique_payload.size(), 3, 12, 96, 0);
+                const bool cdc_is_text = (cdc_res.unique_payload.size() >= 64) &&
+                    is_predominantly_text(cdc_res.unique_payload.data(), std::min<size_t>(cdc_res.unique_payload.size(), 8192));
+                ByteVec payload_comp;
+                if (cdc_is_text) {
+                    payload_comp = codecs::bsc_parallel_compress(cdc_res.unique_payload.data(), cdc_res.unique_payload.size(), LIBBSC_CODER_QLFC_FAST, 14, 64, 0);
+                } else {
+                    sub_flags |= (1u << 8);
+                    const int fd = (codecs::g_comp_level <= 1) ? 2 : 4;
+                    const int fm = (codecs::g_comp_level <= 1) ? 4 : 8;
+                    const int fl = (codecs::g_comp_level <= 1) ? 1 : 3;
+                    payload_comp = codecs::lzma2_parallel_compress(cdc_res.unique_payload.data(), cdc_res.unique_payload.size(), fd, 16, fm, 0, 3, 0, 2, fl);
+                }
                 flags |= sub_flags;
 
                 uint64_t up_orig_size = (uint64_t)cdc_res.unique_payload.size();
@@ -4188,7 +4761,7 @@ void cmd_compress(const fs::path& input_path, const fs::path& output_path) {
         }
     }
 
-    std::string out_pstr = output_path.string();
+    std::string out_pstr = path_to_utf8(output_path);
     FILE* fp = prism_fopen(output_path, "wb");
     if (!fp) {
         codecs::reset_payload_progress(0);
@@ -4331,7 +4904,7 @@ void cmd_repack(const fs::path& input_path, const fs::path& output_path) {
     } progress_guard;
     codecs::reset_payload_progress(0);
 
-    std::cout << "[PRISM] Streaming repack " << input_path << " -> " << output_path
+    std::cout << "[PRISM] Streaming repack " << path_to_utf8(input_path) << " -> " << path_to_utf8(output_path)
               << (g_fast_mode ? " [--fast]" : (codecs::g_ultra_mode ? " [--ultra]" : "")) << " ...\n";
     auto start_time = std::chrono::high_resolution_clock::now();
 
@@ -4346,7 +4919,13 @@ void cmd_repack(const fs::path& input_path, const fs::path& output_path) {
         throw repack::RepackExitCode(3, "Archive is empty");
     }
 
-    std::string lext = lower_ext_of(input_path.string());
+    std::string input_utf8 =
+#ifdef _WIN32
+        win_wide_to_utf8(input_path.wstring().c_str());
+#else
+        input_path.string();
+#endif
+    std::string lext = lower_ext_of(input_utf8);
     const bool looks_zip = (msize >= 4 && ((mdata[0] == 'P' && mdata[1] == 'K' && mdata[2] == 3 && mdata[3] == 4) ||
                                            (mdata[0] == 'P' && mdata[1] == 'K' && mdata[2] == 5 && mdata[3] == 6))) ||
                            (lext == ".zip" || lext == ".jar" || lext == ".whl" || lext == ".apk" || lext == ".docx" || lext == ".xlsx" || lext == ".pptx");
@@ -4418,7 +4997,7 @@ void cmd_repack(const fs::path& input_path, const fs::path& output_path) {
             }
             std::vector<uint8_t>().swap(inflated);
         } else {
-            std::string inner_name = input_path.filename().string();
+            std::string inner_name = path_to_utf8(input_path.filename());
             if (lext == ".gz" && inner_name.size() > 3) {
                 inner_name.resize(inner_name.size() - 3);
             } else if (lext == ".tgz" && inner_name.size() > 4) {
@@ -4473,7 +5052,7 @@ void cmd_repack(const fs::path& input_path, const fs::path& output_path) {
         }
     }
 
-    std::string out_pstr = output_path.string();
+    std::string out_pstr = path_to_utf8(output_path);
     FILE* fp = prism_fopen(output_path, "wb");
     if (!fp) {
         throw std::runtime_error("Failed to open file for writing: " + out_pstr);
@@ -4549,6 +5128,7 @@ void cmd_repack(const fs::path& input_path, const fs::path& output_path) {
             _fseeki64(fp, 0, SEEK_SET);
             std::fwrite(hdr, 1, 28, fp);
             _fseeki64(fp, 0, SEEK_END);
+            flags = outer_flags;
             real_orig_size = outer_orig_size;
             comp_size = outer_comp_size;
             total_archive_size = 28 + outer_comp_size;
@@ -4581,6 +5161,79 @@ void cmd_repack(const fs::path& input_path, const fs::path& output_path) {
             }
             _fseeki64(fp, end_pos, SEEK_SET);
             total_archive_size = 28 + comp_size;
+        }
+        auto end_time_pmet = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::milli> elapsed_pmet = end_time_pmet - start_time;
+        if (g_embed_meta) {
+            std::string raw_src = input_utf8;
+            while (raw_src.size() > 1 && (raw_src.back() == '/' || raw_src.back() == '\\')) {
+                if (raw_src.size() == 3 && raw_src[1] == ':') break;
+                raw_src.pop_back();
+            }
+            size_t last_sep = raw_src.find_last_of("/\\");
+            std::string source_name = (last_sep == std::string::npos) ? raw_src : raw_src.substr(last_sep + 1);
+            if (source_name.empty()) source_name = raw_src;
+
+            std::time_t now_t = std::time(nullptr);
+            std::tm utc_tm = {};
+#ifdef _WIN32
+            gmtime_s(&utc_tm, &now_t);
+#else
+            gmtime_r(&now_t, &utc_tm);
+#endif
+            char utc_buf[32] = {0};
+            std::strftime(utc_buf, sizeof(utc_buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+
+            const std::string alg_esc = json_escape(describe_algorithm(flags));
+            const std::string src_esc = json_escape(source_name);
+            const double enc_ms = elapsed_pmet.count();
+            const int threads = codecs::global_thread_limit();
+            const uint64_t base_archive_size = total_archive_size;
+            const bool is_dir_flag = (flags & (1u << 6)) != 0;
+
+            auto build_pmet_json = [&](uint64_t cand_archive_bytes) -> std::string {
+                double cand_ratio = real_orig_size > 0
+                    ? (static_cast<double>(cand_archive_bytes) / static_cast<double>(real_orig_size)) * 100.0
+                    : 0.0;
+                double cand_savings = real_orig_size > 0 ? (100.0 - cand_ratio) : 0.0;
+                std::ostringstream oss;
+                oss << "{\"prism_version\":" << PRISM_VERSION
+                    << ",\"preset\":\"" << (g_fast_mode ? "Fast" : (codecs::g_ultra_mode ? "Ultra" : (codecs::g_comp_level == 5 ? "Normal" : ("Level " + std::to_string(codecs::g_comp_level))))) << "\""
+                    << ",\"algorithm\":\"" << alg_esc << "\""
+                    << ",\"flags\":" << flags
+                    << ",\"orig_bytes\":" << real_orig_size
+                    << ",\"payload_bytes\":" << comp_size
+                    << ",\"archive_bytes\":" << cand_archive_bytes
+                    << ",\"ratio_pct\":" << std::fixed << std::setprecision(4) << cand_ratio
+                    << ",\"savings_pct\":" << std::fixed << std::setprecision(4) << cand_savings
+                    << ",\"enc_ms\":" << std::fixed << std::setprecision(2) << enc_ms
+                    << ",\"threads\":" << threads
+                    << ",\"is_dir\":" << (is_dir_flag ? "true" : "false")
+                    << ",\"source_name\":\"" << src_esc << "\""
+                    << ",\"created_utc\":\"" << utc_buf << "\"}";
+                return oss.str();
+            };
+
+            uint64_t est_archive_bytes = base_archive_size;
+            uint64_t next_archive_bytes = base_archive_size;
+            std::string pmet_json;
+            for (int iter = 0; iter < 5; ++iter) {
+                pmet_json = build_pmet_json(est_archive_bytes);
+                next_archive_bytes = base_archive_size + static_cast<uint64_t>(pmet_json.size()) + 16ULL;
+                if (next_archive_bytes == est_archive_bytes) {
+                    break;
+                }
+                est_archive_bytes = next_archive_bytes;
+            }
+            if (next_archive_bytes != est_archive_bytes) {
+                uint64_t target_bytes = std::max(est_archive_bytes, next_archive_bytes);
+                pmet_json = build_pmet_json(target_bytes);
+                uint64_t actual = base_archive_size + static_cast<uint64_t>(pmet_json.size()) + 16ULL;
+                if (actual < target_bytes && !pmet_json.empty() && pmet_json.back() == '}') {
+                    pmet_json.insert(pmet_json.size() - 1, static_cast<size_t>(target_bytes - actual), ' ');
+                }
+            }
+            total_archive_size += static_cast<uint64_t>(write_pmet_footer(fp, total_archive_size, pmet_json));
         }
     } catch (...) {
         codecs::reset_payload_progress(0);
@@ -4644,8 +5297,8 @@ inline void for_each_multipart_entry(FILE* fp, uint64_t comp_size, Fn&& fn) {
 }
 
 void cmd_decompress(const fs::path& input_prism, const fs::path& output_path) {
-    bool in_stdin = (input_prism.string() == "-");
-    bool out_stdout = (output_path.string() == "-");
+    bool in_stdin = (path_to_utf8(input_prism) == "-");
+    bool out_stdout = (path_to_utf8(output_path) == "-");
     struct ExtractProgressGuard {
         explicit ExtractProgressGuard(bool enable) { codecs::g_emit_progress.store(enable, std::memory_order_relaxed); }
         ~ExtractProgressGuard() { codecs::g_emit_progress.store(false, std::memory_order_relaxed); }
@@ -4659,7 +5312,7 @@ void cmd_decompress(const fs::path& input_prism, const fs::path& output_path) {
 
     if (!in_stdin) {
         FILE* fp_chk = prism_fopen(input_prism, "rb");
-        if (!fp_chk) throw std::runtime_error("Failed to open archive: " + input_prism.string());
+        if (!fp_chk) throw std::runtime_error("Failed to open archive: " + path_to_utf8(input_prism));
         uint8_t hdr_chk[28];
         bool ok_hdr = (std::fread(hdr_chk, 1, 28, fp_chk) == 28 && std::memcmp(hdr_chk, PRISM_MAGIC, 4) == 0);
         if (ok_hdr) {
@@ -4709,17 +5362,18 @@ void cmd_decompress(const fs::path& input_prism, const fs::path& output_path) {
                                 if (fast_ok) {
                                     uint64_t avail_r = 0, total_r = 0;
                                     codecs::available_ram_bytes(avail_r, total_r);
-                                    const bool can_async = (pi + 1 < part_count) && (avail_r > p_orig * 4ULL + (2048ULL << 20));
+                                    const bool can_async = (pi + 1 < part_count) && (avail_r > p_orig * 2ULL + (1024ULL << 20));
                                     if (can_async) {
-                                        pending_write_fut = std::async(std::launch::async, [pw, orig_chk, &mp_written_bytes]() {
-                                            write_entries_parallel(pw->out_dir, pw->items, orig_chk, &mp_written_bytes, 4);
+                                        int async_wt = std::min(codecs::worker_thread_limit(), 8);
+                                        pending_write_fut = std::async(std::launch::async, [pw, orig_chk, &mp_written_bytes, async_wt]() {
+                                            write_entries_parallel(pw->out_dir, pw->items, orig_chk, &mp_written_bytes, async_wt);
                                         });
                                     } else {
                                         write_entries_parallel(pw->out_dir, pw->items, orig_chk, &mp_written_bytes);
                                     }
                                 } else {
                                     ByteVec out;
-                                    if (!precond::tar_demux_decode(pw->meta_stream.data(), pw->meta_stream.size(), pw->buckets, p_orig, out)) {
+                                    if (!tar_demux_decode_with_psfp(pw->meta_stream.data(), pw->meta_stream.size(), pw->buckets, p_orig, out)) {
                                         throw std::runtime_error("tar_demux_decode failed");
                                     }
                                     unpack_directory(out.data(), out.size(), pw->out_dir, orig_chk, &mp_written_bytes);
@@ -4815,7 +5469,7 @@ void cmd_decompress(const fs::path& input_prism, const fs::path& output_path) {
                                 FILE* ch_fp = prism_fopen(ch_p, "rb");
                                 if (!ch_fp) {
                                     std::fclose(out_fp);
-                                    throw std::runtime_error("Missing split chunk: " + ch_p.string());
+                                    throw std::runtime_error("Missing split chunk: " + path_to_utf8(ch_p));
                                 }
                                 size_t nread = 0;
                                 while ((nread = std::fread(io_buf.data(), 1, io_buf.size(), ch_fp)) > 0) {
@@ -4930,7 +5584,7 @@ void cmd_update(const fs::path& archive_path, const std::vector<fs::path>& add_p
     }
     for (const auto& src : add_paths) {
         if (!prism_exists(src)) {
-            throw std::runtime_error("Input path does not exist: " + src.string());
+            throw std::runtime_error("Input path does not exist: " + path_to_utf8(src));
         }
     }
 
@@ -4947,7 +5601,7 @@ void cmd_update(const fs::path& archive_path, const std::vector<fs::path>& add_p
     std::error_code ec;
     fs::create_directories(stage_dir, ec);
     if (ec) {
-        throw std::runtime_error("Failed to create staging directory: " + stage_dir.string());
+        throw std::runtime_error("Failed to create staging directory: " + path_to_utf8(stage_dir));
     }
 
     const OverwriteMode prev_ow = g_overwrite_mode;
@@ -4955,11 +5609,11 @@ void cmd_update(const fs::path& archive_path, const std::vector<fs::path>& add_p
     try {
         if (prism_exists(archive_path)) {
             FILE* fp = prism_fopen(archive_path, "rb");
-            if (!fp) throw std::runtime_error("Failed to open archive for update: " + archive_path.string());
+            if (!fp) throw std::runtime_error("Failed to open archive for update: " + path_to_utf8(archive_path));
             uint8_t hdr[28];
             bool ok = (std::fread(hdr, 1, 28, fp) == 28 && std::memcmp(hdr, PRISM_MAGIC, 4) == 0);
             std::fclose(fp);
-            if (!ok) throw std::runtime_error("Invalid PRISM archive: " + archive_path.string());
+            if (!ok) throw std::runtime_error("Invalid PRISM archive: " + path_to_utf8(archive_path));
             uint32_t flags = 0;
             std::memcpy(&flags, hdr + 8, 4);
             if ((flags & (1 << 6)) == 0) {
@@ -4977,10 +5631,10 @@ void cmd_update(const fs::path& archive_path, const std::vector<fs::path>& add_p
             if (prism_is_directory(src)) {
                 fs::create_directories(dst, ec);
                 fs::copy(src, dst, fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
-                if (ec) throw std::runtime_error("Failed copying directory to staging: " + src.string());
+                if (ec) throw std::runtime_error("Failed copying directory to staging: " + path_to_utf8(src));
             } else {
                 fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
-                if (ec) throw std::runtime_error("Failed copying file to staging: " + src.string());
+                if (ec) throw std::runtime_error("Failed copying file to staging: " + path_to_utf8(src));
             }
         }
 
@@ -4993,14 +5647,14 @@ void cmd_update(const fs::path& archive_path, const std::vector<fs::path>& add_p
         }
         fs::rename(tmp_out, archive_path, ec);
         if (ec) {
-            throw std::runtime_error("Failed replacing updated archive: " + archive_path.string());
+            throw std::runtime_error("Failed replacing updated archive: " + path_to_utf8(archive_path));
         }
     } catch (...) {
         g_overwrite_mode = prev_ow;
         throw;
     }
     g_overwrite_mode = prev_ow;
-    std::cout << "[PRISM] Archive updated: " << archive_path << "\n";
+    std::cout << "[PRISM] Archive updated: " << path_to_utf8(archive_path) << "\n";
 }
 
 class Sha256 {
@@ -5291,6 +5945,8 @@ void cmd_verify(const fs::path& input_prism) {
             uint16_t len;
             uint64_t fsize;
             const uint8_t* data;
+            size_t stored_size;
+            bool is_psfp;
         };
         std::vector<VerifyEntry> entries;
         bool fast_ok = false;
@@ -5337,28 +5993,34 @@ void cmd_verify(const fs::path& input_prism) {
                         if (meta_cursor + 6 > meta_len || meta[meta_cursor] != precond::OP_BUCKET_ENTRY) {
                             fast_ok = false; break;
                         }
-                        uint8_t b_id = meta[meta_cursor + 1];
+                        uint8_t raw_b_id = meta[meta_cursor + 1];
+                        const bool is_psfp = (raw_b_id & ENTRY_PSFP_BIT) != 0;
+                        uint8_t b_id = raw_b_id & 0x7Fu;
                         if (b_id >= precond::BUCKET_COUNT) {
                             fast_ok = false; break;
                         }
-                        const uint8_t* fdata = (fsize > 0) ? (buckets[b_id].data() + bucket_cursors[b_id]) : nullptr;
+                        const uint8_t* fdata = (fsize > 0 || is_psfp) ? (buckets[b_id].data() + bucket_cursors[b_id]) : nullptr;
                         uint64_t acc = 0;
                         while (meta_cursor + 6 <= meta_len && meta[meta_cursor] == precond::OP_BUCKET_ENTRY) {
-                            if (meta[meta_cursor + 1] != b_id) break;
+                            if (meta[meta_cursor + 1] != raw_b_id) break;
                             uint32_t entry_len = 0;
                             std::memcpy(&entry_len, meta + meta_cursor + 2, 4);
                             meta_cursor += 6;
                             if (bucket_cursors[b_id] + entry_len > buckets[b_id].size() ||
-                                out_cursor + entry_len > orig_size ||
-                                static_cast<uint64_t>(entry_len) > fsize - acc) {
+                                (!is_psfp && (out_cursor + entry_len > orig_size || static_cast<uint64_t>(entry_len) > fsize - acc))) {
                                 fast_ok = false; break;
                             }
                             bucket_cursors[b_id] += entry_len;
-                            out_cursor += entry_len;
+                            if (!is_psfp) out_cursor += entry_len;
                             acc += entry_len;
-                            if (acc == fsize) break;
+                            if (!is_psfp && acc == fsize) break;
                         }
-                        if (!fast_ok || acc != fsize) {
+                        if (is_psfp) {
+                            if (!fast_ok || acc < 2 || out_cursor + fsize > orig_size) {
+                                fast_ok = false; break;
+                            }
+                            out_cursor += fsize;
+                        } else if (!fast_ok || acc != fsize) {
                             fast_ok = false; break;
                         }
                         if (already_sorted && !entries.empty()) {
@@ -5369,7 +6031,7 @@ void cmd_verify(const fs::path& input_prism) {
                                 already_sorted = false;
                             }
                         }
-                        entries.push_back(VerifyEntry{rel_ptr, path_len, fsize, fdata});
+                        entries.push_back(VerifyEntry{rel_ptr, path_len, fsize, fdata, static_cast<size_t>(acc), is_psfp});
                     }
                     if (fast_ok && (meta_cursor != meta_len || out_cursor != orig_size)) {
                         fast_ok = false;
@@ -5379,6 +6041,35 @@ void cmd_verify(const fs::path& input_prism) {
         }
 
         if (fast_ok) {
+            std::vector<size_t> psfp_indices;
+            for (size_t ei = 0; ei < entries.size(); ++ei) {
+                if (entries[ei].is_psfp) psfp_indices.push_back(ei);
+            }
+            std::vector<ByteVec> psfp_decoded;
+            if (!psfp_indices.empty()) {
+                std::sort(psfp_indices.begin(), psfp_indices.end(), [&](size_t a, size_t b) {
+                    return entries[a].stored_size > entries[b].stored_size;
+                });
+                psfp_decoded.resize(psfp_indices.size());
+                std::atomic<bool> dec_err{false};
+                codecs::ThreadBorrow tb(std::max(1, codecs::worker_thread_limit()));
+                #pragma omp parallel for num_threads(tb.total()) schedule(dynamic, 1) if(tb.total() > 1 && psfp_indices.size() > 1)
+                for (int pi = 0; pi < static_cast<int>(psfp_indices.size()); ++pi) {
+                    if (dec_err.load(std::memory_order_relaxed)) continue;
+                    const size_t ei = psfp_indices[static_cast<size_t>(pi)];
+                    auto& e = entries[ei];
+                    if (e.stored_size < 2 ||
+                        !precond_fmt::sfp_decode(e.data[0], e.data + 1, e.stored_size - 1, e.fsize, psfp_decoded[static_cast<size_t>(pi)]) ||
+                        psfp_decoded[static_cast<size_t>(pi)].size() != e.fsize) {
+                        dec_err.store(true, std::memory_order_relaxed);
+                    } else {
+                        e.data = psfp_decoded[static_cast<size_t>(pi)].data();
+                    }
+                }
+                if (dec_err.load(std::memory_order_relaxed)) {
+                    throw std::runtime_error("Per-file PSFP decode failed during verify");
+                }
+            }
             auto end = std::chrono::high_resolution_clock::now();
             std::chrono::duration<double, std::milli> ms = end - start;
             std::cout << "[PRISM] Verify OK! (" << orig_size << " bytes, " << ms.count() << " ms)\n";
@@ -5421,7 +6112,7 @@ void cmd_verify(const fs::path& input_prism) {
             return;
         }
 
-        if (!precond::tar_demux_decode(meta_stream.data(), meta_stream.size(), buckets, orig_size, decomp)) {
+        if (!tar_demux_decode_with_psfp(meta_stream.data(), meta_stream.size(), buckets, orig_size, decomp)) {
             throw std::runtime_error("tar_demux_decode failed");
         }
     } else {
@@ -5636,7 +6327,7 @@ inline bool try_list_demux_meta_only(FILE* fp, long long base_off, uint64_t comp
 }
 
 void cmd_list(const fs::path& input_prism) {
-    std::string pstr = input_prism.string();
+    std::string pstr = path_to_utf8(input_prism);
     FILE* fp = prism_fopen(input_prism, "rb");
     if (!fp) throw std::runtime_error("Failed to open archive for listing: " + pstr);
 
@@ -5808,7 +6499,7 @@ void cmd_extract_one(const fs::path& input_prism, const std::string& entry_path,
                 uint32_t fl_chk = 0; std::memcpy(&fl_chk, hdr_chk + 8, 4);
                 uint64_t cs_chk = 0; std::memcpy(&cs_chk, hdr_chk + 20, 8);
                 if (fl_chk & FLAG_MULTI_PART) {
-                    std::string want_norm = fs::path(entry_path).generic_string();
+                    std::string want_norm = fs::u8path(entry_path).generic_u8string();
                     bool found = false;
                     for_each_multipart_entry(fp_chk, cs_chk, [&](uint32_t, uint32_t, const std::string& prefix, long long part_off, uint64_t part_len) {
                         if (found) return;
@@ -5828,9 +6519,9 @@ void cmd_extract_one(const fs::path& input_prism, const std::string& entry_path,
                                 uint64_t fsz = 0; std::memcpy(&fsz, decomp.data() + off, 8); off += 8;
                                 const uint8_t* fdata = decomp.data() + off;
                                 off += static_cast<size_t>(fsz);
-                                if (rpath == sub_want || fs::path(rpath).generic_string() == sub_want) {
+                                if (rpath == sub_want || fs::u8path(rpath).generic_u8string() == sub_want) {
                                     write_file_bytes(output_file, fdata, static_cast<size_t>(fsz));
-                                    std::cout << "[PRISM] Extracted " << entry_path << " -> " << output_file << " (" << fsz << " bytes)\n";
+                                    std::cout << "[PRISM] Extracted " << entry_path << " -> " << path_to_utf8(output_file) << " (" << fsz << " bytes)\n";
                                     found = true;
                                     return;
                                 }
@@ -5870,9 +6561,9 @@ void cmd_extract_one(const fs::path& input_prism, const std::string& entry_path,
                 if (fsize > decomp.size() - offset) throw std::runtime_error("PDIR truncated at file payload");
                 const uint8_t* fdata = decomp.data() + offset;
                 offset += (size_t)fsize;
-                if (rpath == entry_path || fs::path(rpath).generic_string() == fs::path(entry_path).generic_string()) {
+                if (rpath == entry_path || fs::u8path(rpath).generic_u8string() == fs::u8path(entry_path).generic_u8string()) {
                     write_file_bytes(output_file, fdata, (size_t)fsize);
-                    std::cout << "[PRISM] Extracted " << entry_path << " -> " << output_file << " (" << fsize << " bytes)\n";
+                    std::cout << "[PRISM] Extracted " << entry_path << " -> " << path_to_utf8(output_file) << " (" << fsize << " bytes)\n";
                     return;
                 }
             }
@@ -5895,9 +6586,9 @@ void cmd_extract_one(const fs::path& input_prism, const std::string& entry_path,
             if (t_fsize > decomp.size() - t_offset) throw std::runtime_error("TAR truncated at file payload");
             const uint8_t* fdata = decomp.data() + t_offset;
             if (typeflag == '0' || typeflag == '\0' || typeflag == '5') {
-                if (name == entry_path || fs::path(name).generic_string() == fs::path(entry_path).generic_string()) {
+                if (name == entry_path || fs::u8path(name).generic_u8string() == fs::u8path(entry_path).generic_u8string()) {
                     write_file_bytes(output_file, fdata, (size_t)t_fsize);
-                    std::cout << "[PRISM] Extracted " << entry_path << " -> " << output_file << " (" << t_fsize << " bytes)\n";
+                    std::cout << "[PRISM] Extracted " << entry_path << " -> " << path_to_utf8(output_file) << " (" << t_fsize << " bytes)\n";
                     return;
                 }
             }
@@ -5908,7 +6599,7 @@ void cmd_extract_one(const fs::path& input_prism, const std::string& entry_path,
         throw std::runtime_error("Entry not found in tar: " + entry_path);
     } else {
         write_file_bytes(output_file, decomp.data(), decomp.size());
-        std::cout << "[PRISM] Extracted single file -> " << output_file << " (" << decomp.size() << " bytes)\n";
+        std::cout << "[PRISM] Extracted single file -> " << path_to_utf8(output_file) << " (" << decomp.size() << " bytes)\n";
     }
 }
 
@@ -5919,7 +6610,7 @@ void cmd_extract_many(const fs::path& input_prism, const fs::path& out_dir, cons
     wanted.reserve(entries.size() * 2);
     for (const auto& e : entries) {
         wanted.insert(e);
-        wanted.insert(fs::path(e).generic_string());
+        wanted.insert(fs::u8path(e).generic_u8string());
     }
 
     {
@@ -5954,7 +6645,7 @@ void cmd_extract_many(const fs::path& input_prism, const fs::path& out_dir, cons
                                 const uint8_t* fdata = decomp.data() + off;
                                 off += static_cast<size_t>(fsz);
                                 std::string full_rel = prefix + rpath;
-                                if (wanted.count(full_rel) || wanted.count(fs::path(full_rel).generic_string())) {
+                                if (wanted.count(full_rel) || wanted.count(fs::u8path(full_rel).generic_u8string())) {
                                     write_file_bytes(out_dir / fs::u8path(sanitize_rel_path(full_rel)), fdata, static_cast<size_t>(fsz));
                                     ++extracted_cnt;
                                 }
@@ -5962,7 +6653,7 @@ void cmd_extract_many(const fs::path& input_prism, const fs::path& out_dir, cons
                         }
                     });
                     std::fclose(fp_chk);
-                    std::cout << "[PRISM] Extracted " << extracted_cnt << " entries -> " << out_dir << "\n";
+                    std::cout << "[PRISM] Extracted " << extracted_cnt << " entries -> " << path_to_utf8(out_dir) << "\n";
                     return;
                 }
             }
@@ -5998,7 +6689,7 @@ void cmd_extract_many(const fs::path& input_prism, const fs::path& out_dir, cons
                 const uint8_t* fdata = decomp.data() + offset;
                 offset += (size_t)fsize;
 
-                if (wanted.count(rpath) || wanted.count(fs::path(rpath).generic_string())) {
+                if (wanted.count(rpath) || wanted.count(fs::u8path(rpath).generic_u8string())) {
                     items.push_back({out_dir / fs::u8path(sanitize_rel_path(rpath)), fdata, (size_t)fsize});
                 }
             }
@@ -6020,7 +6711,7 @@ void cmd_extract_many(const fs::path& input_prism, const fs::path& out_dir, cons
             if (t_fsize > decomp.size() - t_offset) throw std::runtime_error("TAR truncated at file payload");
             const uint8_t* fdata = decomp.data() + t_offset;
             if (typeflag == '0' || typeflag == '\0' || typeflag == '5') {
-                if (!name.empty() && (wanted.count(name) || wanted.count(fs::path(name).generic_string()))) {
+                if (!name.empty() && (wanted.count(name) || wanted.count(fs::u8path(name).generic_u8string()))) {
                     std::string clean_name = sanitize_rel_path(name);
                     if (typeflag == '5' || name.back() == '/') {
                         empty_dirs.push_back(out_dir / fs::u8path(clean_name));
@@ -6049,7 +6740,7 @@ void cmd_extract_many(const fs::path& input_prism, const fs::path& out_dir, cons
     for (const auto& d : empty_dirs) {
         prism_create_directories(d);
     }
-    std::cout << "[PRISM] Extracted " << (items.size() + empty_dirs.size()) << " entries -> " << out_dir << "\n";
+    std::cout << "[PRISM] Extracted " << (items.size() + empty_dirs.size()) << " entries -> " << path_to_utf8(out_dir) << "\n";
 }
 
 struct ArchiveHeaderInfo {
@@ -6063,7 +6754,7 @@ struct ArchiveHeaderInfo {
 };
 
 inline ArchiveHeaderInfo read_archive_header_and_pmet(const fs::path& input_prism) {
-    std::string pstr = input_prism.string();
+    std::string pstr = path_to_utf8(input_prism);
     FILE* fp = prism_fopen(input_prism, "rb");
     if (!fp) throw std::runtime_error("Failed to open PRISM archive: " + pstr);
 
@@ -6187,14 +6878,15 @@ void cmd_meta(const fs::path& input_prism) {
 } // namespace prism
 
 void print_usage() {
-    std::cout << "PRISM High-Performance Compressor v2.0\n"
+    std::cout << "PRISM High-Performance Compressor v" << prism::PRISM_VERSION_STR << "\n"
               << "Usage:\n"
-              << "  prism c <input_path|-> <output.prism|-> [--fast|-f] [--ultra|-u] [--level N] [--meta|-m] [-y|--yes|--force] [-n|--no-overwrite]\n"
-              << "  prism r <archive> <output.prism> [--fast|-f] [--ultra|-u] [--level N] [--threads T] [-y|--yes|--force]\n"
-              << "  prism d <input.prism|-> <output_path|-> [-y|--yes|--force] [-n|--no-overwrite]\n"
-              << "  prism u <archive.prism> <path1> [path2 ...] [--level N] [--meta|-m]\n"
+              << "  prism c <input_path|-> <output.prism|-> [--fast|-f] [--ultra|-u] [--level|-l N] [--device cpu|gpu|auto] [--meta|-m] [-y|--yes|--force] [-n|--no-overwrite]\n"
+              << "  prism r <archive> <output.prism> [--fast|-f] [--ultra|-u] [--level|-l N] [--threads T] [--device cpu|gpu|auto] [--meta|-m] [-y|--yes|--force]\n"
+              << "  prism d <input.prism|-> <output_path|-> [--device cpu|gpu|auto] [-y|--yes|--force] [-n|--no-overwrite]\n"
+              << "  prism u <archive.prism> <path1> [path2 ...] [--level|-l N] [--meta|-m]\n"
               << "  prism i <input.prism>\n"
               << "  prism meta <input.prism>\n"
+              << "  prism gpu-info\n"
               << "  prism t <input.prism> [--sha256]\n"
               << "  prism l <input.prism>\n"
               << "  prism x1 <input.prism> <entry_path> <output_file> [-y|--yes|--force] [-n|--no-overwrite]\n"
@@ -6231,13 +6923,43 @@ int main(int argc, char* argv[]) {
         prism::g_overwrite_mode = prism::OverwriteMode::AskInteractive;
         prism::g_embed_meta = false;
         prism::g_verify_sha256 = false;
+        prism::gpu::g_compute_device = prism::gpu::ComputeDevice::Cpu;
+
+        std::vector<std::string> args;
+#ifdef _WIN32
+        {
+            int wargc = 0;
+            LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+            if (wargv && wargc > 0) {
+                args.reserve(static_cast<size_t>(wargc));
+                for (int i = 0; i < wargc; ++i) {
+                    int need = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                    if (need > 1) {
+                        std::string s(static_cast<size_t>(need - 1), '\0');
+                        WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), need, nullptr, nullptr);
+                        args.push_back(std::move(s));
+                    } else {
+                        args.emplace_back();
+                    }
+                }
+                LocalFree(wargv);
+            }
+        }
+#endif
+        if (args.empty()) {
+            args.reserve(static_cast<size_t>(argc));
+            for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+        }
 
         std::vector<std::string> pos;
-        pos.reserve((size_t)argc);
+        pos.reserve(args.size());
         int requested_threads = 0;
-        for (int i = 1; i < argc; ++i) {
-            std::string arg = argv[i];
-            if (arg == "--fast" || arg == "-f") {
+        for (size_t i = 1; i < args.size(); ++i) {
+            std::string arg = args[i];
+            if (arg == "--help" || arg == "-h") {
+                print_usage();
+                return 0;
+            } else if (arg == "--fast" || arg == "-f") {
                 prism::g_fast_mode = true;
                 prism::codecs::g_ultra_mode = false;
                 prism::codecs::g_comp_level = 1;
@@ -6249,13 +6971,33 @@ int main(int argc, char* argv[]) {
                 prism::g_fast_mode = false;
                 prism::codecs::g_ultra_mode = true;
                 prism::codecs::g_comp_level = 9;
-            } else if (arg == "--level" && i + 1 < argc) {
-                int lvl = std::clamp(std::atoi(argv[++i]), 1, 9);
+            } else if (arg == "--level" || arg == "-l") {
+                if (i + 1 >= args.size()) {
+                    std::cerr << "[PRISM ERROR] Missing value for " << arg << ". Expected 1..9.\n";
+                    return 1;
+                }
+                int lvl = std::clamp(std::atoi(args[++i].c_str()), 1, 9);
                 prism::codecs::g_comp_level = lvl;
                 prism::g_fast_mode = (lvl <= 2);
                 prism::codecs::g_ultra_mode = (lvl >= 9);
-            } else if (arg == "--threads" && i + 1 < argc) {
-                requested_threads = std::clamp(std::atoi(argv[++i]), 1, 64);
+            } else if (arg == "--threads" && i + 1 < args.size()) {
+                requested_threads = std::clamp(std::atoi(args[++i].c_str()), 1, 64);
+            } else if (arg == "--device") {
+                if (i + 1 >= args.size()) {
+                    std::cerr << "[PRISM ERROR] Missing value for --device. Expected cpu, gpu, or auto.\n";
+                    return 1;
+                }
+                std::string dv = args[++i];
+                for (char& ch : dv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (dv == "gpu") prism::gpu::g_compute_device = prism::gpu::ComputeDevice::Gpu;
+                else if (dv == "auto") prism::gpu::g_compute_device = prism::gpu::ComputeDevice::Auto;
+                else if (dv == "cpu") prism::gpu::g_compute_device = prism::gpu::ComputeDevice::Cpu;
+                else {
+                    std::cerr << "[PRISM ERROR] Invalid --device value '" << dv << "'. Expected cpu, gpu, or auto.\n";
+                    return 1;
+                }
+            } else if (arg == "--gpu-info") {
+                pos.emplace_back("gpu-info");
             } else if (arg.size() == 2 && arg[0] == '-' && arg[1] >= '1' && arg[1] <= '9') {
                 int lvl = arg[1] - '0';
                 prism::codecs::g_comp_level = lvl;
@@ -6292,6 +7034,11 @@ int main(int argc, char* argv[]) {
         setenv("OMP_NUM_THREADS", std::to_string(requested_threads).c_str(), 1);
 #endif
 
+        if (!pos.empty() && pos[0] == "gpu-info") {
+            std::cout << prism::gpu::gpu_info_json() << "\n" << std::flush;
+            return 0;
+        }
+
         if (pos.size() < 2) {
             print_usage();
             return 1;
@@ -6300,41 +7047,41 @@ int main(int argc, char* argv[]) {
         std::string cmd = pos[0];
         if (cmd == "c" || cmd == "a") {
             if (pos.size() < 3) throw std::runtime_error("Missing input or output archive path for compression");
-            fs::path in = pos[1];
-            fs::path out = pos[2];
+            fs::path in = fs::u8path(pos[1]);
+            fs::path out = fs::u8path(pos[2]);
             prism::cmd_compress(in, out);
         } else if (cmd == "r" || cmd == "repack") {
             if (pos.size() < 3) throw std::runtime_error("Missing input archive or output path for repack");
-            fs::path in = pos[1];
-            fs::path out = pos[2];
+            fs::path in = fs::u8path(pos[1]);
+            fs::path out = fs::u8path(pos[2]);
             prism::cmd_repack(in, out);
         } else if (cmd == "d" || cmd == "x") {
             if (pos.size() < 3) throw std::runtime_error("Missing output path for decompression");
-            fs::path in = pos[1];
-            fs::path out = pos[2];
+            fs::path in = fs::u8path(pos[1]);
+            fs::path out = fs::u8path(pos[2]);
             prism::cmd_decompress(in, out);
         } else if (cmd == "i") {
-            fs::path in = pos[1];
+            fs::path in = fs::u8path(pos[1]);
             prism::cmd_info(in);
         } else if (cmd == "meta") {
-            fs::path in = pos[1];
+            fs::path in = fs::u8path(pos[1]);
             prism::cmd_meta(in);
         } else if (cmd == "t") {
-            fs::path in = pos[1];
+            fs::path in = fs::u8path(pos[1]);
             prism::cmd_verify(in);
         } else if (cmd == "l") {
-            fs::path in = pos[1];
+            fs::path in = fs::u8path(pos[1]);
             prism::cmd_list(in);
         } else if (cmd == "x1") {
             if (pos.size() < 4) throw std::runtime_error("Missing entry path or output file for x1");
-            fs::path in = pos[1];
+            fs::path in = fs::u8path(pos[1]);
             std::string entry = pos[2];
-            fs::path out = pos[3];
+            fs::path out = fs::u8path(pos[3]);
             prism::cmd_extract_one(in, entry, out);
         } else if (cmd == "xm") {
             if (pos.size() < 4) throw std::runtime_error("Missing out_dir or entries for xm");
-            fs::path in = pos[1];
-            fs::path out_dir = pos[2];
+            fs::path in = fs::u8path(pos[1]);
+            fs::path out_dir = fs::u8path(pos[2]);
             std::vector<std::string> entries;
             entries.reserve(pos.size() - 3);
             for (size_t i = 3; i < pos.size(); ++i) {
@@ -6343,11 +7090,11 @@ int main(int argc, char* argv[]) {
             prism::cmd_extract_many(in, out_dir, entries);
         } else if (cmd == "u" || cmd == "update") {
             if (pos.size() < 3) throw std::runtime_error("Missing archive or input paths for update");
-            fs::path arc = pos[1];
+            fs::path arc = fs::u8path(pos[1]);
             std::vector<fs::path> add_paths;
             add_paths.reserve(pos.size() - 2);
             for (size_t i = 2; i < pos.size(); ++i) {
-                add_paths.emplace_back(pos[i]);
+                add_paths.emplace_back(fs::u8path(pos[i]));
             }
             prism::cmd_update(arc, add_paths);
         } else {
