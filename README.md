@@ -1,6 +1,6 @@
 # PRISM
 
-[![Release](https://img.shields.io/badge/release-v2.2.1-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v2.2.1)
+[![Release](https://img.shields.io/badge/release-v3.0.0-3fb950?style=flat-square)](https://github.com/danihristov06/prism/releases/tag/v3.0.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-58a6ff?style=flat-square)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue?style=flat-square)](#building-from-source)
 [![Rust](https://img.shields.io/badge/Studio-Rust%20%2B%20WebView2-orange?style=flat-square)](#prism-studio--python-api)
@@ -8,12 +8,16 @@
 
 PRISM is a multi-threaded C++17 solid file and directory archiver with multi-vendor OpenCL GPU acceleration and a native Rust/WebView2 desktop app (**PRISM Studio**). It achieves smaller archives than `lzma2` (7-Zip `-mx=9`) while encoding and decoding significantly faster, backed by Format v2 per-bucket integrity checksums and FIPS 180-4 hardware SHA-NI verification.
 
-> **Format v2 Breaking Change (`v2.2.1+`, saving `v3.0.0` for the next major speed leap):** PRISM `v2.2.1` introduces **Format v2** and drops legacy Format v1 archive reading (v1 archives are cleanly rejected). Extract any older v1 `.prism` archives with `v2.2.0` before re-archiving them with `v2.2.1`.
+> **Format v2 Compatibility (`v2.2.1+` / `v3.0.0`):** PRISM `v3.0.0` stays **100% Format v2 compatible** with `v2.2.1` and `v2.3.0` archives (including bidirectional read/write with `PREFLATE_FILTERED` `extVer=1`). Legacy Format v1 archives are cleanly rejected — extract any older v1 `.prism` archives with `v2.2.0` before re-archiving.
 
 ---
 
 ## How It Works
 
+- **PRISM `v3.0.0` Speed & Compression Engine**:
+  - **Parallel multi-block `preflate` + `PREFLATE_FILTERED` (`Z_FILTERED`, `extVer=1`)**: Unlocks lossless reconstruction on filtered PNG/deflate streams while staying `v2.3.0`-compatible, paired with 65k-bucket `hash6`, fused `hash3+hash6` inserts, packed LUT reencoder (`_lenPack`/`_distPack256`), zero-copy slice decode, lazy `PreflateSeqChain`, and out-of-line `ArithmeticDecoder::_normalize()`.
+  - **SIMD-accelerated `zlib-1.4`**: SSSE3 `adler32_z`, SSE4.1/PCLMULQDQ `crc32_z`, and 64-bit `uint64_t hold` `inflate_fast` with wide 8B & `dist==1` copies.
+  - **OpenCL `k_lrm_tile_hits` & Solo L9 Parallelism**: GPU/OpenMP LRM tile-hit offload, solo L9 multi-block parallelism (`>= 72 MiB`), and raised iGPU crossover floor (`16 MiB` / `64 MiB`).
 - **PRISM Format v2 (`v2.2.1+`)**:
   - **36-byte container header** with independent `header_crc32` and `payload_crc32`.
   - **24-byte seekable `BucketEntryV2` table** with per-bucket CRC32 covering both compressed and uncompressed (`BUCKET_STORE`) payloads — closing raw bit-flip gaps.
@@ -37,29 +41,28 @@ PRISM is a multi-threaded C++17 solid file and directory archiver with multi-ven
 
 ## Benchmarks
 
-> File sizes in the `v2.2.1` table use decimal **MB** (`bytes / 1,000,000`). Historical `lzma2` charts below use binary **MiB** (`bytes / 1,048,576`).
+> File sizes in the `v3.0.0` tables use decimal **MB** (`bytes / 1,000,000`). Historical `lzma2` charts below use binary **MiB** (`bytes / 1,048,576`).
 
-### 1. `v2.2.1` Real-World 7-Spec Suite (`--threads 10`, SHA-256 Verified)
+### 1. `v3.0.0` Real-World 11-Corpus Suite vs `7-Zip LZMA2` & `v2.3.0` (`--threads 10`, `--device auto`)
 
-Paired benchmark of promoted **`v2.2.1`** (`prism.exe`, `3,899,406 B`) across CPU, GPU, and Auto hybrid modes on real developer repos and Steam games:
+| Archiver / Version | Compressed Size | vs `7-Zip LZMA2` | Encode Time | Decode + Verify |
+| :--- | :---: | :---: | :---: | :---: |
+| **7-Zip `lzma2` (`-mx=9`)** | `1,004.60 MB` | Baseline | `476.53s` | `35.51s` |
+| **PRISM `v2.3.0`** | `930.26 MB` | `-7.40%` (`-74.3 MB`) | `479.03s` | `61.65s` |
+| **PRISM `v3.0.0`** | **`926.68 MB`** | **`-7.76%` (`-77.9 MB`, `-3.59 MB` vs `v2.3.0`)** | **`~327.1s` (`-31.4%` vs 7-Zip, `-31.7%` vs `v2.3.0`)** | **`~42.0s` (`-31.9%` vs `v2.3.0`)** |
 
-| Case | Preset | Device | Compressed Size | Encode Time | Decode + SHA-256 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `codePack` | Normal (`L5`) | `auto` | `1.53 MB` (`1,528,788 B`) | `1.52s` | `0.40s` |
-| `Spendy` | Normal (`L5`) | `cpu` | `63.85 MB` (`63,854,279 B`) | `11.91s` | `2.59s` |
-| `Spendy` | Normal (`L5`) | `gpu` | `63.85 MB` (`63,853,409 B`) | `11.92s` | `2.69s` |
-| `Spendy` | Normal (`L5`) | `auto` | `63.86 MB` (`63,855,317 B`) | `11.87s` | `2.68s` |
-| `Awaria` | Ultra (`L9`) | `auto` | `128.85 MB` (`128,853,725 B`) | `46.61s` | `2.48s` |
-| `SteamWorldHeist` | Ultra (`L9`) | `auto` | `163.91 MB` (`163,910,366 B`) | `68.83s` | `15.71s` |
-| `GeometryDash` | Ultra (`L9`) | `auto` | `222.81 MB` (`222,812,250 B`) | `112.32s` | `23.88s` |
-| **TOTAL (7-spec)** | **L5–L9** | **all** | **`708.67 MB`** (`708,668,134 B`) | **`264.98s`** | **`50.42s`** |
+*Per-corpus `v3.0.0` (`--device auto`) compressed sizes (from `ab_v3_iter15.json`):*
+- `codePack` (`L5`): `1.53 MB` · `Spendy` (`L5`): `63.85 MB` · `Awaria` (`L9`): `128.97 MB` · `SteamWorldHeist` (`L9`): `163.73 MB` · `GeometryDash` (`L9`): `218.99 MB`
+- `UploadLabs` (`L9`): `80.66 MB` · `Terraformental` (`L9`): `149.62 MB` · `PeerMesh` (`L9`): `11.54 MB` · `elektro` (`L9`): `16.27 MB` · `xflr5_zip` (`L9`): `19.06 MB` · `randomStiff` (`L9`): `72.47 MB`
+- **`yt-autostudio.prism` decode:** `v2.2.1` `27.37s` &rarr; `v3.0.0` **`15.95s`–`20.59s`** (`core 15,078.5 ms`)
 
-#### `v2.2.1` vs `v2.2.0` Real-World Operations (`Spendy L5`, 33,000+ entries)
+#### `v3.0.0` Paired 13-Spec A/B vs `v3.0.0-iter9` (warm host clock)
 
-| Operation | `v2.2.0` (Format v1) | `v2.2.1` (Format v2) | Delta |
+| Suite | Size Delta | Encode Time | Decode Time |
 | :--- | :---: | :---: | :---: |
-| `prism l` (median of 5, columnar `PDR2`) | `136.9 ms` | `129.3 ms` | **`-5.6%` faster** |
-| `prism x` (median of 3, `UnifiedDecodePool` + overlapped mkdir) | `85.39s` | `74.65s` | **`-12.6%` faster** (`-10.73s`) |
+| Core 7-spec | `704.77 MB` (`-0.001%`) | `287.60s` &rarr; `282.41s` (**`-1.8%`**) | `50.27s` &rarr; `45.62s` (**`-9.2%`**) |
+| Expanded 6-spec | `349.61 MB` (`-0.001%`) | `158.83s` &rarr; `151.59s` (**`-4.6%`**) | `11.11s` &rarr; `11.17s` (`+0.6%`) |
+| **Combined 13-spec** | **`1,054.38 MB` (`-0.001%`)** | **`446.43s` &rarr; `434.00s` (`-2.8%`)** | **`61.37s` &rarr; `56.79s` (`-7.5%`)** |
 
 ---
 
@@ -152,7 +155,7 @@ prism xm <input.prism> <out_dir> <entry1> [entry2 ...] [-y|-n]
 
 **PRISM Studio** (`prism-studio.exe`) is a native **Rust + WebView2** desktop application with Dark/Light themes, Step/Total ETA progress, Archives Library search (`Ctrl+K`), PRISM Shelf (direct-use vault with pin/evict/sync & media modes), Storage Optimizer (calibrated confidence, tri-state act/delete marks, streaming archive repacking), Benchmarks, Smart Media Optimization, Compute Device selector (`CPU` / `GPU` / `Auto`), and `.prism` file association.
 
-- **Standalone Windows x64**: Download `prism-studio-v2.2.1-windows-x64.zip` from Releases and run `prism-studio.exe` (includes `prism.exe` and `WebView2Loader.dll`; no Python required).
+- **Standalone Windows x64**: Download `prism-studio-v3.0.0-windows-x64.zip` from Releases and run `prism-studio.exe` (includes `prism.exe` and `WebView2Loader.dll`; no Python required).
 
 ```python
 import prism
@@ -197,18 +200,31 @@ python -B tools/full_tests.py
 cargo test --release --manifest-path studio-rs/Cargo.toml -- --test-threads=1
 
 # Package/publish release using prebuilt binaries
-python -B tools/release.py --version 2.2.1 --skip-build --skip-tests --message "v2.2.1: Format v2 & UnifiedDecodePool"
+python -B tools/release.py --version 3.0.0 --skip-build --skip-tests --message "v3.0.0: Parallel preflate, Z_FILTERED, SIMD zlib-1.4 & OpenCL LRM offload"
 ```
 
 ---
 
 ## Prebuilt Release
 
-Windows x64 builds (`prism-studio-v2.2.1-windows-x64.zip`, `prism-cli-v2.2.1-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are published on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
+Windows x64 builds (`prism-studio-v3.0.0-windows-x64.zip`, `prism-cli-v3.0.0-windows-x64.zip`, `prism.exe`, and `SHA256SUMS.txt`) are published on the [GitHub Releases](https://github.com/danihristov06/prism/releases) page.
 
 ---
 
 ## Changelog
+
+### v3.0.0 (Parallel `preflate`, `Z_FILTERED`, SIMD `zlib-1.4` & OpenCL LRM Offload)
+
+- **Native `PREFLATE_FILTERED` (`Z_FILTERED`, `extVer=1`, `v2.3.0`-compatible)**: Unlocks filtered DEFLATE stream reconstruction (PNG-heavy games/assets) with `< 4.5x` low-expansion gating (`> 2 MiB`), 16-bit `hash6` (`65,536` buckets, `>> 48`), `chainDepth16`, `_skipPrev`, fused `hash3+hash6` insert, and AVX2 32B `PreflateSeqChain::_build`.
+- **Faster `preflate` Encode & Decode Pipeline**: Parallel `PreflateBlockReencoder` inside worker threads (`decodeAndRepredict(false)` on sync single-metaBlock path), zero-copy `preflate_reencode_mem()` / `endDecodingSlice()`, pointer+size slice constructors, lazy `PreflateSeqChain`, `decodeBlockPerfectZlib()` fused literal fast path, packed `_lenPack`/`_distPack256`/`_distTab` LUTs + single `ensureBits(48)`, and out-of-line `ArithmeticDecoder::_normalize()` with single-branch `fastFillCheck`.
+- **SIMD-Accelerated `zlib-1.4` (`build/libz.a`)**: SSSE3 `adler32_z`, SSE4.1/PCLMULQDQ `crc32_z`, and 64-bit `uint64_t hold` `inflate_fast` (`bits < 15` `REFILL32()`, wide 8B & `dist==1` copy) — all bit-exact unit tested.
+- **OpenCL `k_lrm_tile_hits` & Solo L9 Parallelism**: OpenCL 1.2 GPU / OpenMP CPU LRM tile-hit offload, solo L9 multi-block parallelism (`>= 72 MiB`, `min_blk = 36 MiB`), lazy uninitialized `tile_hits`, and raised iGPU crossover floor (`16 MiB` / `64 MiB`).
+- **Performance (11 Real-World Corpora, `--device auto`)**: **`926.68 MB`** (`-7.76%` / `-77.9 MB` vs 7-Zip LZMA2, `-3.59 MB` vs `v2.3.0`), **`~327.1s` clock-norm enc** (`-31.4%` vs 7-Zip, `-31.7%` vs `v2.3.0`), **`~42.0s` clock-norm dec** (`-31.9%` vs `v2.3.0`), and `yt-autostudio.prism` decode **`27.37s -> 15.95s–20.59s`**.
+- **Build & Compatibility**: 100% bidirectional Format v2 compatibility with `v2.2.1`/`v2.3.0`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills, 50/50 `Spendy_L5_auto` stress pass, 34/34 native + 34/34 discrete `full_tests.py`, 111/111 UI E2E, and 94/94 Rust tests.
+
+### v2.3.0
+
+- Parallel multi-block `preflate` reconstruction, **1.7x** faster `yt-autostudio.prism` decode, ZIP central-directory recovery, and `liblzma` prefetch/hoist optimizations.
 
 ### v2.2.1 (Format v2)
 

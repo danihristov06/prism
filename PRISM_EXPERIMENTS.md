@@ -1629,3 +1629,187 @@ PRISM is a high-ratio Windows archive & compression suite built around two parts
   - Highlights: `randomStiff_L9` enc **`99.14s -> 71.64s (-27.7%)`**, `SteamWorldHeist_L9` enc **`-5.9%`** / dec `-1.8%`, `GeometryDash_L9` enc **`-5.6%`**, `Spendy_L5_cpu` enc **`-6.0%`** / dec `-2.2%`, `Spendy_L5_auto` dec `-3.7%`, `xflr5_zip_L9` dec `-4.0%`.
 - **Paired `yt-autostudio.prism` decode vs `v2.2.1` (`ab_yt_dec_iter106.json`):** **`27.80s -> 17.77s (-36.1%, 1.56× faster wall / 15.38s core decode)`**.
 - **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.
+
+## v3.0.0-iter1 (Champion #1) — Non-Zlib `preflate` Estimator Fix + Tier A Spinlock Pools & AVX2 `reshift()`
+- **Date:** 2026-12-30
+- **Binary:** `prism_v3_iter1.exe` (`3,917,326 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills; `build/libpreflate.a` = `610,840 B`, `0 emutls`)
+- **Changes (`deps/preflate/`):**
+  - `preflate_complevel_estimator.cpp` (`recommend()`): when `!info.zlibCompatible && !info.unfoundReferences`, pick fast `L1/L2/L3` if reachable (`0xe` mask), else `compLevel = 4` (shallow lazy, keeping `log2OfMaxChainDepthM1` intact so `fail=0`). Fixes upstream mis-detection of `randomStiff`/`SteamWorldHeist` PNGs as `cl=9`!
+  - `preflate_decoder.cpp` & `preflate_reencoder.cpp`: guard `markProgress()` & `block_callback()` before mutex/call and pass empty `std::function<void(void)>()` when unused.
+  - `preflate_hash_chain.cpp` & `preflate_seq_chain.cpp`: replace `std::mutex` in `PreflateHashSlabPool`/`PreflateSeqSlabPool` with `std::atomic_flag` spinlock + `_mm_pause()`, and vectorize `PreflateHashChainExt::reshift()` with AVX2 `_mm256_subs_epu16`.
+  - `preflate_predictor_state.cpp`: 1-hop-ahead `__builtin_prefetch(winBase + nextPos, 0, 0)` in `match()` `bestLen >= 3` loop.
+- **Verification:** All 5/5 stages PASS in `332.3s` (`111/111` UI E2E, `34/34` native + `34/34` discrete `full_tests.py`, **50/50** `Spendy_L5_auto` decode stress, `94/94` Rust tests) + **100% cross-version compat (`v2.3.0` verified `randomStiff_i1.prism` & `PeerMesh_i1.prism` with `rc=0`)**.
+- **13-spec paired A/B vs `v2.3.0` (`ab_v3_iter1.json` — 3-WAY SWEEP!):**
+  - **TOTAL Core 7-spec:** `708,481,053 -> 707,988,771 B (-0.069%)` | enc **`298.95s -> 293.83s (-1.7%)`** | dec **`55.70s -> 50.92s (-8.6%)`**
+  - **TOTAL Expanded 6-spec:** `349,489,954 -> 349,355,743 B (-0.038%)` | enc **`206.12s -> 173.97s (-15.6%)`** | dec **`11.66s -> 10.76s (-7.7%)`**
+  - **TOTAL Combined 13-spec:** **`1,057,971,007 -> 1,057,344,514 B (-0.059%, -626 KB)`** | enc **`505.07s -> 467.81s (-7.4%)`** | dec **`67.37s -> 61.69s (-8.4%)`**
+  - Highlights: `SteamWorldHeist_L9` **`-0.34%` size (`-552 KB`) / `-16.5%` enc / `-28.4%` dec (`16.32s -> 11.69s`)**; `randomStiff_L9` **`-0.23%` size (`-169 KB`) / `-42.5%` enc (`69.85s -> 40.13s`)**; `xflr5_zip_L9` dec **`-14.9%`** / enc `-4.7%`; `GeometryDash_L9` dec **`-4.7%`**; `Terraformental_L9` dec **`-11.8%`** / enc `-5.2%`; `PeerMesh_L9` dec **`-5.0%`** / enc `-3.7%`.
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.
+
+## v3.0.0-iter2 (Champion #2) — GPU `k_lrm_tile_hits` + OpenMP LRM Modes 0–3 + Solo L9 Multi-Block Parallelism + iGPU Decode Floor
+- **Date:** 2026-12-30
+- **Binary:** `prism_v3_iter2.exe` (`3,926,030 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills)
+- **Changes:**
+  - `src/prism_gpu.hpp` & `src/prism_precond.hpp`: Added OpenCL 1.2 `k_lrm_tile_hits` kernel (`TILE=256`, `MAX_HITS=20`, packed 64-bit `(fp<<32)|(slot_idx<<8)|rel_pos`, `0xFF` overflow fallback) + identical OpenMP CPU tile scan for `lrm_encode` modes `0–3` (100% bit-exact!).
+  - `src/prism_gpu.hpp`: Raised unified iGPU `--device gpu` crossover thresholds (`16 MiB` ComputeHeavy / `64 MiB` memory-bound) to prevent `Spendy_L5_gpu` decode DDR4/TDP thrashing.
+  - `src/prism_codecs.hpp`: Enabled `allow_l9_chunk_2t` for `> 64 MiB` solo L9 chunks and RAM-budgeted 2–3 block threads (`min_blk = 36 MiB` on `>= 72 MiB` solo chunks, `dictSize <= blockSize`).
+- **Verification:** All 5/5 stages PASS in `370.9s` (`111/111` UI E2E, `34/34` native iGPU + `34/34` `PRISM_GPU_FORCE_DISCRETE=1` `full_tests.py`, **50/50** `Spendy_L5_auto` decode stress, `94/94` Rust tests).
+- **13-spec paired A/B vs `v3.0.0-iter1` (`ab_v3_iter2.json`):**
+  - **TOTAL Core 7-spec:** `707,998,495 -> 708,127,224 B (+0.018%)` | enc **`282.65s -> 280.81s (-0.7%)`** | dec **`55.36s -> 52.58s (-5.0%)`**
+  - **TOTAL Expanded 6-spec:** `349,353,502 -> 349,611,703 B (+0.074%)` | enc **`178.08s -> 158.05s (-11.2%)`** | dec **`11.35s -> 10.78s (-5.1%)`**
+  - **TOTAL Combined 13-spec:** `1,057,351,997 -> 1,057,738,927 B (+0.037%)` | enc **`460.73s -> 438.86s (-4.7%)`** | dec **`66.71s -> 63.35s (-5.0%)`**
+  - Highlights: `UploadLabs_L9` enc **`48.61s -> 29.60s (-39.1%)`** / dec **`-10.7%`** (`+0.32%` size); `Awaria_L9` enc **`52.98s -> 48.11s (-9.2%)`** (`+0.09%` size); `SteamWorldHeist_L9` enc **`-8.0%`** / dec **`12.68s -> 11.05s (-12.8%)`**; `GeometryDash_L9` dec **`-4.5%`**; `xflr5_zip_L9` dec **`-6.2%`**; `Spendy_L5_gpu` dec regression fixed (`+38.6% -> +0.9%`).
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.
+
+## v3.0.0-iter3 [Not Promoted vs Champion iter2] — 4× Unrolled `match()` + Lazy `tile_hits` + 3-Byte `seq.valid()` Guard
+- **Date:** 2026-12-30
+- **Binary:** `prism_v3_iter3.exe` (`3,926,030 B`, `0 __cxa_thread_atexit`, `0` AVX2 spills; 5/5 stages PASS in `383.8s`, 50/50 stress).
+- **13-spec paired A/B vs `v3.0.0-iter2` (`ab_v3_iter3.json`):**
+  - Core 7-spec: `-0.001%` size | enc `+5.9%` | dec `+2.9%` (`GD` `+7.5%/+3.1%`, `SWH` `+2.6%/+5.5%`)
+  - Expanded 6-spec: `-0.000%` size | enc **`-6.4%`** | dec `+0.7%` (`UploadLabs` `-14.3%`, `PeerMesh` `-15.2%`, `Terraformental` `-9.9%`, `Spendy_L5_auto` **`-14.4%` enc / `-7.5%` dec**, `randomStiff` dec **`-13.4%`**)
+  - Combined 13-spec: `-0.001%` size | enc `+1.3%` | dec `+2.5%`
+- **Lesson:** 4× speculative chain unrolling in `match()` adds serial dependent load latency and wastes reads on short PNG chains. Kept lazy uninitialized `tile_hits` (`will_offload_lrm_tile_hits`) and 3-byte `seq.valid()` guard for `iter4`; reverted 4× unroll. Restored Champion **`v3.0.0-iter2`**.
+
+## v3.0.0-iter4 [Not Promoted vs Champion iter2] — Remove 4× Unroll + `winQuadBase` Prefetch + `g_active_reenc` Cap
+- **Date:** 2026-12-30
+- **Binary:** `prism_v3_iter4.exe` (`3,925,518 B`, `0 __cxa_thread_atexit`, `0` AVX2 spills; 5/5 stages PASS in `371.7s`, 94/94 Rust tests).
+- **13-spec paired A/B vs `v3.0.0-iter2` (`ab_v3_iter4.json`):**
+  - Core 7-spec: `-0.001%` size | enc `296.92s -> 304.03s (+2.4%)` | dec `58.55s -> 66.25s (+13.1%)`
+  - Expanded 6-spec: `+0.000%` size | enc `164.73s -> 171.25s (+4.0%)` | dec `11.40s -> 13.26s (+16.3%)`
+  - Combined 13-spec: `-0.001%` size | enc `461.65s -> 475.28s (+3.0%)` | dec `69.95s -> 79.50s (+13.6%)`
+- **Split & Lesson:** Non-preflate workloads improved sharply (`Spendy_L5_cpu` enc `-10.6%`, `Spendy_L5_gpu` enc `-10.1%` / dec `-7.8%`, `Spendy_L5_auto` enc `-7.3%` / dec `-8.0%`, `randomStiff_L9` dec `-11.2%`, `codePack_L5` dec `-13.0%`). However, `g_active_reenc >= 3` forcing `queueLimit = 0` for the entire lifetime of a multi-metaBlock stream starved parallelism on `SteamWorldHeist_L9` (`+26.6%` dec), `GeometryDash_L9` (`+15.4%` dec), and `xflr5_zip_L9` (`+50.4%` dec). Reverted `g_active_reenc` and restored Champion **`v3.0.0-iter2`**.
+
+## v3.0.0-iter5 [Not Promoted — Intermediate] — Native `PREFLATE_FILTERED` (`Z_FILTERED`) + `bestLen=5` Fast-Path
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter5.exe` (`3,917,838 B`, `0 __cxa_thread_atexit`, `0` AVX2 spills; 5/5 stages PASS in `400.0s`, 94/94 Rust tests, `v2.3.0` compat PASS).
+- **13-spec paired A/B vs `v3.0.0-iter2` (`ab_v3_iter5.json`):**
+  - Core 7-spec: **`-0.880%` (`-6.23 MB`)** | enc `+18.5%` | dec `+8.5%`
+  - Expanded 6-spec: `-0.000%` | enc `+8.3%` | dec **`-6.0%`**
+  - Combined 13-spec: **`-0.589%` (`-6.23 MB`)** | enc `+15.0%` | dec `+6.1%`
+- **Lesson:** Adding `Z_FILTERED` (`extVer=1`, `v2.3.0`-compatible) unlocked **`-4.49 MB` (`-2.02%`)** on `GeometryDash_L9` (dec `-6.0%`) and **`-1.73 MB` (`-1.06%`)** on `SteamWorldHeist_L9` (newly admitted large PNGs raised SWH enc `+47.4%` / dec `+47.3%`). Built `hash6` in `iter6` to accelerate filtered chain walks.
+
+## v3.0.0-iter6 [Not Promoted — Intermediate] — `PREFLATE_FILTERED` + Bit-Exact `hash6` 6-Byte Chain Accelerator
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter6.exe` (`3,920,398 B`, `0 __cxa_thread_atexit`, `0` AVX2 spills; 5/5 stages PASS in `332.9s`, 94/94 Rust tests).
+- **13-spec paired A/B vs `v3.0.0-iter2` (`ab_v3_iter6.json`):**
+  - Core 7-spec: **`-0.880%` (`-6.23 MB`)** | enc `+4.2%` | dec **`-1.1%`** (`GD` dec **`-13.5%`**, `25.62s -> 22.16s`, `SWH` enc `+12.8%` / dec `+25.2%`)
+  - Expanded 6-spec: `+0.001%` | enc **`-1.9%`** | dec `+0.7%`
+  - Combined 13-spec: **`-0.589%` (`-6.23 MB`)** | enc `+2.1%` | dec **`-0.8%`**
+- **Lesson:** `hash6` slashed `iter5` encode overhead from `+15.0% -> +2.1%` and flipped decode to `-0.8%` while staying bit-exact (`GD` `218,281,842 B`, `SWH` `161,572,222 B`). Held back from promotion per user feedback due to remaining `SWH` enc `+12.8%` / dec `+25.2%` and `GD` enc `+6.4%`; proceeding to `iter7` (`chainDepth16` + `_skipPrev` + fused `hash3+hash6` + register-cached `_writeTokens`).
+
+## v3.0.0-iter7 [Not Promoted — Intermediate] — `chainDepth16` + `_skipPrev` + Fused `hash3+hash6` + `FastWriter`
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter7.exe` (`3,926,030 B`, `0 __cxa_thread_atexit`, `0` AVX2 spills; 5/5 stages PASS in **`298.6s`** — fastest yet, `full_tests.py` native `68.6s`, 94/94 Rust tests).
+- **13-spec paired A/B vs `v3.0.0-iter2` (`ab_v3_iter7.json`):**
+  - Core 7-spec: **`-0.881%` (`-6.24 MB`)** | enc `+15.5%` | dec **`-1.7%`** (**`GD` dec `23.90s -> 19.68s`, `-17.7%`, first time sub-20s!**)
+  - Expanded 6-spec: `-0.000%` | enc **`-0.7%`** | dec `+3.2%`
+  - Combined 13-spec: **`-0.590%` (`-6.24 MB`)** | enc `+9.4%` | dec **`-0.8%`**
+- **Root cause (`prof_swh_gd.py`):** Non-PNG workloads all improved on encode (`Spendy_L5` `-1.1%` to `-2.7%`, `Awaria` `-1.2%`, `Terraformental` `-2.7%`, `PeerMesh` `-1.9%`, `xflr5_zip` `-1.6%`). The entire encode regression is `SteamWorldHeist_L9` moving `9.69 MB` of marginal noisy PNGs from `TAR_ARCHIVE` into `BINARY` (`536 -> 566 MB` raw, `42.83 -> 50.66 MB` comp = `80.8%` ratio!), adding `+28.1s` `BINARY` LZMA2 encode + `+11.7s` `STORE` + `+3.2s` decode for only `1.73 MB` saved. Proceeding to `iter8`.
+
+## v3.0.0-iter8 [Not Promoted — Intermediate] — Estimator `skipPrev` + `slowHash` `chainDepth16` + `updateDepthOnly` + AVX2 `SeqChain::_build` + 15-bit `head6`
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter8.exe` (`3,926,030 B`, `0 __cxa_thread_atexit`, `0` AVX2 spills; 5/5 stages PASS in `300.4s`, `full_tests.py` native `69.5s`, 94/94 Rust tests).
+- **13-spec paired A/B vs `v3.0.0-iter2` (`ab_v3_iter8.json`):**
+  - Core 7-spec: **`-1.116%` (`-7.91 MB`)** | enc `+7.4%` | dec `+0.9%` (`GD` **`-2.64% / -5.87 MB`**, enc `+3.5%`, dec **`-10.3%`** `21.59s`; `SWH` **`-1.25% / -2.04 MB`**, enc `+24.2%`, dec `+35.4%`)
+  - Expanded 6-spec: `-0.001%` | enc `+2.6%` | dec `+1.4%`
+  - Combined 13-spec: **`-0.748%` (`-7.91 MB`)** | enc `+5.6%` | dec `+1.0%`
+- **Lesson:** Estimator `skipPrev` + `updateDepthOnly` + AVX2 `_build` cut `GD` enc `+10.9% -> +3.5%` and `SWH` enc `+45.9% -> +24.2%` while shrinking archives further (`-7.91 MB`), but shrinking `head6` to 15-bit doubled collisions (`GD` dec `19.68s -> 21.59s`). Proceeding to `iter9` (restore 16-bit `head6` + `Z_FILTERED` `< 4.5x` low-expansion gate).
+
+## v3.0.0-iter9 (Champion #3) — `PREFLATE_FILTERED` + 16-bit `hash6` + `chainDepth16` + `_skipPrev` + Estimator `updateDepthOnly` + AVX2 `SeqChain::_build` + `Z_FILTERED` Low-Expansion Gate
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter9.exe` (`3,926,542 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills)
+- **Changes:**
+  - `deps/preflate/`: `PREFLATE_FILTERED` (`extVer=1`, 100% `v2.3.0`-compatible), 16-bit `hash6` (`65,536` buckets), `chainDepth16` (`-128 KiB/thread`), `_skipPrev` (`-128 KiB/thread` on `filtered && perfectZlib` decode), fused `hash3+hash6` insert, `FastWriter` register-cached `BitOutputStream`, `PreflateCompLevelEstimatorState` `skipPrev` + `slowHash` `chainDepth16` + `updateDepthOnly16/32` + `!hashHead` guard, `seqMatch` `minMatchLenM1`, AVX2 32-byte `PreflateSeqChain::_build`, `Z_FILTERED` `< 4.5x` (`> 2 MiB`) low-expansion gate in `preflate_decoder.cpp`.
+  - `src/prism_gpu.hpp` & `src/prism_precond.hpp`: lazy uninitialized LRM `tile_hits` (`will_offload_lrm_tile_hits`).
+- **Verification:** All 5/5 stages PASS in **`297.1s`** (fastest ever; `full_tests.py` native `68.4s`, `94/94` Rust tests, **50/50** stress). `yt-autostudio.prism` decode vs `v2.2.1` (`ab_yt_v3_iter9.json`): **`26.45s -> 15.47s (-41.5%, core 13,006.7 ms)`**.
+- **13-spec paired A/B vs `v3.0.0-iter2` (`ab_v3_iter9.json`):**
+  - **TOTAL Core 7-spec:** `708,141,628 -> 704,784,379 B (-0.474%, -3.36 MB)` | enc **`224.70s -> 224.33s (-0.2%)`** | dec **`46.33s -> 41.00s (-11.5%)`**
+  - **TOTAL Expanded 6-spec:** `349,613,425 -> 349,610,358 B (-0.001%)` | enc `136.33s -> 137.48s (+0.8%)` | dec `10.28s -> 10.31s (+0.3%)`
+  - **TOTAL Combined 13-spec:** **`1,057,755,053 -> 1,054,394,737 B (-0.318%, -3.36 MB)`** | enc `361.03s -> 361.81s (+0.2%)` | dec **`56.61s -> 51.32s (-9.4%)`**
+  - Highlights: `SteamWorldHeist_L9` enc **`-15.6%`** (`56.33s -> 47.55s`) / dec **`-2.6%`** (`9.64s -> 9.39s`); `GeometryDash_L9` **`-1.70%` (`-3.78 MB`)** / dec **`-19.9%`** (`25.54s -> 20.46s`); `Awaria_L9` enc **`-2.9%`**; `xflr5_zip_L9` enc **`-2.7%`**; `randomStiff_L9` dec **`-2.7%`**; `PeerMesh_L9` enc **`-2.3%`**; `Spendy_L5_gpu` enc **`-2.1%`** / dec **`-1.4%`**.
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.
+
+## v3.0.0-iter10 [Not Promoted — Base for iter11] — Parallel `PreflateBlockReencoder` + `predictTokenFilteredPerfectZlib` + `decodeBlockPerfectZlib`
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter10.exe` (`3,923,982 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills; `build/libpreflate.a` = `616,810 B`, 30 unique members, 0 TLS/emutls)
+- **Changes (`deps/preflate/`):**
+  - `support/bitstream.h`: `extractPartial()` & `putUnalignedBytes()`.
+  - `preflate_reencoder.{h,cpp}`: parallelized `PreflateBlockReencoder` inside worker threads (`decodeAndRepredict()`), freeing `tokenData` + `uncompressedData` immediately on workers, with `STORED`-block safety fallback.
+  - `preflate_hash_chain.h`, `preflate_predictor_state.{h,cpp}`, `preflate_token_predictor.{h,cpp}`, `preflate_tree_predictor.{h,cpp}`: added `updateHash1FilteredD16SkipPrev()`, `matchHash6Depth16()`, `predictTokenFilteredPerfectZlib()`, `decodeBlockPerfectZlib()` (fused `Lcodes`/`Dcodes`), and `decodeBlockFromStats()`.
+- **Verification:** All 5/5 stages PASS in `295.4s` (`94/94` Rust tests, **50/50** stress).
+- **13-spec paired A/B vs Champion #3 `v3.0.0-iter9` (`ab_v3_iter10.json`):**
+  - Core 7-spec: `+0.001%` | enc **`-0.9%`** | dec `+0.9%` (`GD` `20.00s -> 20.44s`, `+2.2%`)
+  - Expanded 6-spec: `+0.000%` | enc `+0.0%` | dec **`-5.1%`** (`xflr5_zip` `-13.5%`, `Terraformental` `-2.2%`, `elektro` `-2.7%`)
+  - Combined 13-spec: `+0.001%` | enc **`-0.5%`** | dec **`-0.3%`**
+- **Decision:** Hold `v3.0.0-iter9` as live Champion #3 and stack `iter11` on top of `iter10`.
+
+## v3.0.0-iter11 [Not Promoted — Base for iter12] — Zero-Copy `PreflateInput` Slices + Lazy `PreflateSeqChain` + `decodeBlockPerfectZlib` `reserve()` + `MemStream::reserve()`
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter11.exe` (`3,942,926 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills; `build/libpreflate.a` = `656,694 B`, 30 unique members, 0 TLS/emutls)
+- **Changes (`deps/preflate/`):**
+  - `preflate_input.h`: non-owning pointer constructor `PreflateInput(const unsigned char*, size_t)`.
+  - `support/memstream.h`: `MemStream::reserve()`.
+  - `preflate_hash_chain.{h,cpp}`, `preflate_token_predictor.{h,cpp}`, `preflate_tree_predictor.{h,cpp}`, `preflate_block_reencoder.{h,cpp}`: pointer+size constructors and slice backing.
+  - `preflate_seq_chain.{h,cpp}`: lazy slab acquisition and `_build()` deferred until first 3-byte repeat hit (`_deferredPos`).
+  - `preflate_reencoder.{h,cpp}`: `preflate_reencode_mem()` zero-copy slicing for contiguous callers, `endDecodingSlice()`, and `localMem.reserve()`.
+  - `preflate_token_predictor.cpp`: `reserve(maxCap)` + `push_back()` in `decodeBlockPerfectZlib()`.
+- **Verification:** All 5/5 stages PASS in `298.7s` (`111/111` UI E2E, `34/34` native `68.9s` + `34/34` discrete `full_tests.py`, **50/50** stress, `94/94` Rust tests).
+- **13-spec paired A/B vs Champion #3 `v3.0.0-iter9` (`ab_v3_iter11.json`):**
+  - Core 7-spec: `-0.001%` | enc **`-1.2%`** (`228.68s -> 225.91s`) | dec `+1.1%` (`40.47s -> 40.93s`; `SWH` dec **`-6.7%`**, `Awaria` enc **`-5.8%`** / dec `-2.8%`, `GD` prof dec `19.15s`)
+  - Expanded 6-spec: `+0.000%` | enc **`-0.3%`** | dec **`-2.3%`** (`xflr5_zip` **`-5.1%`**, `PeerMesh` `-3.1%`, `UploadLabs` `-2.4%`)
+  - Combined 13-spec: `-0.001%` | enc **`-0.9%`** (`365.62s -> 362.48s`) | dec `+0.4%` (`50.88s -> 51.10s`)
+- **Decision:** Hold `v3.0.0-iter9` as live Champion #3 and stack `iter12` on top of `iter11`.
+
+## v3.0.0-iter12 [Not Promoted — Base for iter13] — Sync Direct-Write + Dynamic `head6` + Fused Literal Fast-Path + SSSE3 `adler32_z` + 64-bit `inflate_fast`
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter12.exe` (`3,948,046 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills; `build/libpreflate.a` = `661,456 B`, `build/libz.a` = `113,508 B`)
+- **Changes:**
+  - `deps/preflate/preflate_reencoder.{h,cpp}`: `decodeAndRepredict(bool allowPreEncode = true)` passing `false` on synchronous single-metaBlock path to avoid `preEncodedBytes` double-buffering.
+  - `deps/preflate/preflate_hash_chain.{h,cpp}` & `preflate_predictor_state.{h,cpp}`: dynamic `head6` sizing (`1024..65536` for `< 32 KiB`), `hash6At8()`, `kMaxSlabs = 64`, `matchHash6Depth16FromCur6()`.
+  - `deps/preflate/preflate_token_predictor.cpp`: fused literal lookup+update fast path inside `decodeBlockPerfectZlib()`.
+  - `deps/zlib_src/zlib-1.4/adler32.c` & `inffast.c`: SSSE3 `adler32_z` + 64-bit `uint64_t hold` `REFILL32()` & wide 8B/`dist==1` copy (both standalone C unit tests PASS).
+- **Verification:** All 5/5 stages PASS in `302.0s` (`111/111` UI E2E, `34/34` native `68.7s` + `34/34` discrete `full_tests.py`, **50/50** stress, `94/94` Rust tests).
+- **13-spec paired A/B vs Champion #3 `v3.0.0-iter9` (`ab_v3_iter12.json`):**
+  - Core 7-spec: `+0.001%` | enc `+0.1%` (`227.27s -> 227.57s`) | dec `+0.5%` (`40.44s -> 40.66s`; `GD` **`-1.5%` enc / `-1.8%` dec**, `Awaria` dec **`-2.0%`**, `SWH` dec `+4.9%`)
+  - Expanded 6-spec: `-0.001%` | enc `+0.7%` | dec `+0.1%` (`PeerMesh` `-0.03%` size / **`-2.0%`** dec, `randomStiff` dec **`-2.0%`**)
+  - Combined 13-spec: `+0.000%` | enc `+0.3%` | dec `+0.5%`
+- **Decision:** Hold `v3.0.0-iter9` as live Champion #3; restore constant `>> 48` `hash6` and `bits < 15` `inffast` refill and stack `iter13` on top of `iter12`.
+
+## v3.0.0-iter13 [Rejected — `xflr5_zip` `0xC0000005`] — Packed `_lenPack`/`_distPack256` LUTs + Single `ensureBits(48)` + Fused `!perfectZlib` Stats
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter13.exe` (`3,953,166 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills; `build/libpreflate.a` = `666,992 B`, `build/libz.a` = `113,444 B`)
+- **Verification:** 5/5 stages PASS in `300.3s`, **but `ab_expanded.py` caught `0xC0000005` crash on `xflr5_zip_L9_auto`** during `Compressing`. `gdb` pinpointed `block.treecodes._M_finish` corrupted to `0x0000000100000000` in the new `!params.perfectZlib` `decodeBlock(&pcodec, Lcodes, Dcodes)` -> `decodeBlockFromStats` path.
+- **Surviving 12/13 specs vs Champion #3 `v3.0.0-iter9` (`ab_v3_iter13.json`):**
+  - Core 7-spec: `+0.002%` | enc **`-1.3%`** (`227.98s -> 225.06s`) | dec **`-0.3%`** (`40.38s -> 40.26s`; `SWH` **`-14.2%` enc / `-4.2%` dec**, `Awaria` enc **`-4.8%`**, `Spendy_cpu` dec **`-7.4%`**)
+  - Expanded 5/6 (excl. `xflr5_zip`): `+0.001%` | enc `+0.5%` | dec **`-1.2%`** (`PeerMesh` **`-7.6%`**, `randomStiff` **`-3.2%`**, `Terraformental` **`-2.9%`**)
+- **Decision:** Rejected due to `xflr5_zip` crash; revert ONLY `!params.perfectZlib` fused stats in `iter14` while keeping `_lenPack`/`_distPack256` + `ensureBits(48)` + constant `>> 48` `hash6`.
+
+## v3.0.0-iter14 [Not Promoted — De-bloat in iter15] — Revert `!perfectZlib` Fused Stats + PCLMULQDQ `crc32_z` + Inline `ArithmeticDecoder::_normalize()`
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter14.exe` (`3,959,822 B`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills; `build/libpreflate.a` = `685,426 B`, `build/libz.a` = `114,030 B`)
+- **Changes:**
+  - Reverted `!params.perfectZlib` fused stats (`preflate_reencoder.cpp`, `preflate_token_predictor.{h,cpp}`) — fixed `xflr5_zip` `0xC0000005` crash completely.
+  - Added 128-bit XMM SSE4.1/PCLMULQDQ `crc32_z` in `deps/zlib_src/zlib-1.4/crc32.c` (all 3 C unit tests PASS: `adler32_z`, `crc32_z`, `inflate_fast`).
+  - Inlined `ArithmeticDecoder::_normalize()` with single-branch `fastFillCheck` (caused `+21 KB` bloat across 4 hot `libpreflate.a` `.o` files).
+- **Verification:** `smoke_xflr5.py` PASS (`19,058,512 B`, `34.76s` enc / `3.18s` dec); 5/5 stages PASS in `304.9s` (`94/94` Rust tests, **50/50** stress); bidirectional `v2.3.0 <-> iter14` compat PASS; `yt-autostudio.prism` decode vs `v2.2.1`: `29.03s -> 19.89s (-31.5%, core 15,979.8 ms)`.
+- **13-spec paired A/B vs Champion #3 `v3.0.0-iter9` (under ~25% slower host clock):**
+  - `ab_v3_iter14.json`: `-0.001%` size | `+4.6%` enc | **`-1.5%` dec** (`-5.3%` Expanded, `-18.3%` `xflr5_zip`, `-3.0%` `GD`)
+  - `ab_v3_iter14_clean.json`: `+0.001%` size | `+0.9%` enc | `+2.1%` dec
+- **Decision:** Hold `v3.0.0-iter9` as live Champion #3; move `ArithmeticDecoder::_normalize()` back out-of-line in `iter15` (keeping `fastFillCheck` + PCLMULQDQ `crc32_z` + `_lenPack`/`_distPack256`).
+
+## v3.0.0-iter15 (Champion #4) — Out-of-Line `ArithmeticDecoder::_normalize()` + Full `iter10..iter15` Stack + `libz.a` SIMD
+- **Date:** 2026-12-31
+- **Binary:** `prism_v3_iter15.exe` (`3,953,166 B`, `sha256=7f9bef0475ac138a...`, `0 __cxa_thread_atexit`, `0` aligned AVX2 `ymm` `rsp` spills; `build/libpreflate.a` = `666,702 B`, `build/libz.a` = `114,030 B`, `build/libbsc.a` intact `783,272 B`)
+- **Stacked Changes (`iter10..iter15` over Champion #3 `v3.0.0-iter9`):**
+  - `deps/preflate/preflate_reencoder.{h,cpp}`, `support/bitstream.h`, `support/memstream.h`: parallel `PreflateBlockReencoder` inside workers (`decodeAndRepredict(bool allowPreEncode)`, `false` on sync single-metaBlock path to skip double-buffering), zero-copy `preflate_reencode_mem()` / `endDecodingSlice()`, `MemStream::reserve()`.
+  - `deps/preflate/preflate_input.h`, `preflate_hash_chain.{h,cpp}`, `preflate_seq_chain.{h,cpp}`, `preflate_predictor_state.{h,cpp}`, `preflate_token_predictor.{h,cpp}`, `preflate_tree_predictor.{h,cpp}`: pointer+size slice constructors, lazy `PreflateSeqChain` (`_deferredPos`), `decodeBlockPerfectZlib()` with `reserve()+push_back()` + fused literal lookup/update (`matchHash6Depth16FromCur6`), `hash6At8()` with constant `>> 48` (`65,536` buckets), `kMaxSlabs = 64`.
+  - `deps/preflate/preflate_block_reencoder.{h,cpp}`: pre-packed `_lenPack[256]`, `_distPack256[256]`, `_distTab[30]` LUTs + single `ensureBits(48)`.
+  - `deps/preflate/support/arithmetic_coder.{h,cpp}`: out-of-line `ArithmeticDecoder::_normalize()` (`-18.7 KB` de-bloat vs `iter14`) keeping single-branch `fastFillCheck`.
+  - `deps/zlib_src/zlib-1.4/{adler32.c,crc32.c,inffast.c}`: SSSE3 `adler32_z`, SSE4.1/PCLMULQDQ `crc32_z`, 64-bit `uint64_t hold` `inflate_fast` (`bits < 15` `REFILL32()`, wide 8B & `dist==1` copy) — all 3 standalone bit-exact C unit tests PASS.
+- **Verification:** All 5/5 stages PASS in `345.1s` (`111/111` UI E2E, `34/34` native `75.9s` + `34/34` discrete `full_tests.py`, **50/50** `Spendy_L5_auto` decode stress, `94/94` Rust tests). Bidirectional `v2.3.0 <-> iter15` compat PASS (`PeerMesh` both directions + `yt-autostudio.prism` `15.95s`). `yt-autostudio.prism` decode A/B vs `v2.2.1` (`ab_yt_v3_iter15.json`): `27.37s -> 20.59s (-24.8% wall, dprof 17.56s / core 15,078.5 ms)`.
+- **13-spec paired A/B vs Champion #3 `v3.0.0-iter9` (`ab_v3_iter15.json` — 3-WAY SWEEP!):**
+  - **TOTAL Core 7-spec:** `704,775,684 -> 704,770,668 B (-0.001%)` | enc **`287.60s -> 282.41s (-1.8%)`** | dec **`50.27s -> 45.62s (-9.2%)`**
+  - **TOTAL Expanded 6-spec:** `349,613,342 -> 349,610,530 B (-0.001%)` | enc **`158.83s -> 151.59s (-4.6%)`** | dec `11.11s -> 11.17s (+0.6%)`
+  - **TOTAL Combined 13-spec:** **`1,054,389,026 -> 1,054,381,198 B (-0.001%)`** | enc **`446.43s -> 434.00s (-2.8%)`** | dec **`61.37s -> 56.79s (-7.5%)`**
+  - Highlights: `SteamWorldHeist_L9` enc **`-14.9%`** / dec **`-14.1%`**; `GeometryDash_L9` dec **`-11.0%`**; `randomStiff_L9` enc **`-9.9%`** / dec **`-9.3%`**; `Awaria_L9` enc **`-7.6%`**; `Spendy_L5_auto` enc `-1.5%` / dec **`-6.7%`**; `UploadLabs_L9` enc **`-4.4%`**; `elektro_L9` enc **`-4.4%`** / dec `-1.1%`; `Terraformental_L9` enc **`-3.2%`** / dec **`-3.7%`**; `PeerMesh_L9` size **`-0.02%`** / enc `-2.8%`; `xflr5_zip_L9` enc `-0.8%`.
+- **Promoted** to `C:\code\python\test\prism.exe` and `C:\code\python\test\studio-rs\target\release\prism.exe`.

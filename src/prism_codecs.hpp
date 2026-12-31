@@ -1519,7 +1519,7 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                     if (held) SharedChunkPool::instance().release_extra_slot();
                 }
             } extra_slot_guard;
-            const bool allow_l9_chunk_2t = (g_comp_level >= 9 && c_len <= (64ULL << 20));
+            const bool allow_l9_chunk_2t = (g_comp_level >= 9);
             const bool allow_chunk_2t = (!g_fast_mode && g_comp_level >= 9)
                 ? allow_l9_chunk_2t
                 : (dict_mb <= 32 || c_len <= (16ULL << 20));
@@ -1547,6 +1547,22 @@ inline ByteVec lzma2_parallel_compress(const uint8_t* src, size_t len, int dict_
                 props.blockSize = LZMA2_ENC_PROPS_BLOCK_SIZE_SOLID;
                 props.numBlockThreads_Max = 1;
                 props.numTotalThreads = chunk_threads;
+                if (g_comp_level >= 9 && !g_fast_mode && !nested && num_chunks <= 2 &&
+                    c_len >= (72ULL << 20) && target_t >= 4 && outer_threads * 2 < target_t) {
+                    int max_bt = (c_len >= (128ULL << 20)) ? 3 : 2;
+                    int bt = std::min(max_bt, std::max(1, target_t / (outer_threads * 2)));
+                    uint64_t blk_sz = std::max<uint64_t>(36ULL << 20, (c_len + static_cast<size_t>(bt) - 1) / static_cast<size_t>(bt));
+                    uint32_t blk_dict = std::min<uint32_t>(props.lzmaProps.dictSize, static_cast<uint32_t>(blk_sz));
+                    uint64_t est_bt = static_cast<uint64_t>(blk_dict) * 10ULL + 32ULL * 1024 * 1024;
+                    int ram_bt = std::max(1, static_cast<int>(compute_ram_budget() / std::max<uint64_t>(1ULL, est_bt)));
+                    bt = std::min(bt, ram_bt);
+                    if (bt >= 2 && blk_sz < c_len) {
+                        props.lzmaProps.dictSize = blk_dict;
+                        props.blockSize = blk_sz;
+                        props.numBlockThreads_Max = bt;
+                        props.numTotalThreads = std::min(target_t, bt * 2);
+                    }
+                }
                 if (Lzma2Enc_SetProps(enc, &props) == SZ_OK) {
                     Lzma2Enc_SetDataSize(enc, (UInt64)c_len);
                     prop_byte = Lzma2Enc_WriteProperties(enc);

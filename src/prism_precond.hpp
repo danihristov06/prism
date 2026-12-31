@@ -1167,118 +1167,237 @@ lrm4_match_done:
     size_t pos = 0;
     uint64_t h = 0;
 
-    // Warm up 32-byte rolling hash
-    for (size_t i = 0; i < 32 && i < len; ++i) {
-        h = (h << 1) + gear[data[i]];
-    }
-    pos = 32;
+    auto process_lrm_hit = [&](size_t hit_pos, size_t slot_idx, uint32_t cur_fp) -> size_t {
+        if (hit_pos + 8 > len) return 0;
+        uint64_t w8;
+        std::memcpy(&w8, data + hit_pos, 8);
+        LrmSlot& sl = ht[slot_idx];
+        uint32_t cands[4] = { sl.p[0], sl.p[1], sl.p[2], sl.p[3] };
+        uint32_t cfp[4]   = { sl.fp[0], sl.fp[1], sl.fp[2], sl.fp[3] };
+        sl.p[3] = sl.p[2]; sl.p[2] = sl.p[1]; sl.p[1] = sl.p[0]; sl.p[0] = static_cast<uint32_t>(hit_pos);
+        sl.fp[3] = sl.fp[2]; sl.fp[2] = sl.fp[1]; sl.fp[1] = sl.fp[0]; sl.fp[0] = cur_fp;
 
-    while (pos + MIN_MATCH <= len) {
-        h = (h << 1) + gear[data[pos]];
-        if ((h & SAMPLE_MASK) == 0) {
-            uint64_t w8;
-            std::memcpy(&w8, data + pos, 8);
-            uint32_t cur_fp = static_cast<uint32_t>((w8 * 0x9e3779b97f4a7c15ULL) >> 32);
+        size_t best_mlen = 0;
+        size_t best_m_start = 0, best_p_start = 0, best_m_end = 0;
 
-            size_t slot_idx = static_cast<size_t>((h >> 5) & HT_MASK);
-            LrmSlot& sl = ht[slot_idx];
-            uint32_t cands[4] = { sl.p[0], sl.p[1], sl.p[2], sl.p[3] };
-            uint32_t cfp[4]   = { sl.fp[0], sl.fp[1], sl.fp[2], sl.fp[3] };
-            sl.p[3] = sl.p[2]; sl.p[2] = sl.p[1]; sl.p[1] = sl.p[0]; sl.p[0] = static_cast<uint32_t>(pos);
-            sl.fp[3] = sl.fp[2]; sl.fp[2] = sl.fp[1]; sl.fp[1] = sl.fp[0]; sl.fp[0] = cur_fp;
-
-            size_t best_mlen = 0;
-            size_t best_m_start = 0, best_p_start = 0, best_m_end = 0;
-
-            const int max_ci = (mode >= 3) ? 4 : 2;
-            for (int ci = 0; ci < max_ci; ++ci) {
-                uint32_t prev_u32 = cands[ci];
-                if (prev_u32 == 0 || cfp[ci] != cur_fp) continue;
-                size_t prev = static_cast<size_t>(prev_u32);
-                size_t dist0 = pos - prev;
-                if (prev >= pos || dist0 < MIN_DIST || dist0 > MAX_DIST ||
-                    prev + 8 > len || pos + 8 > len) {
-                    continue;
-                }
-                uint64_t pw8;
-                std::memcpy(&pw8, data + prev, 8);
-                if (pw8 != w8) {
-                    continue;
-                }
-                size_t m_start = pos;
-                size_t p_start = prev;
-                while (m_start > anchor && p_start > 0 && data[m_start - 1] == data[p_start - 1]) {
-                    --m_start;
-                    --p_start;
-                }
-                size_t m_end = pos + 8;
-                size_t p_end = prev + 8;
-#ifdef __AVX2__
-                while (m_end + 32 <= len) {
-                    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + p_end));
-                    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + m_end));
-                    uint32_t eq = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)));
-                    if (eq != 0xFFFFFFFFu) {
-                        size_t adv = static_cast<size_t>(__builtin_ctz(~eq));
-                        m_end += adv;
-                        p_end += adv;
-                        goto match_done;
-                    }
-                    m_end += 32;
-                    p_end += 32;
-                }
-#endif
-                while (m_end + 8 <= len) {
-                    uint64_t a, b;
-                    std::memcpy(&a, data + p_end, 8);
-                    std::memcpy(&b, data + m_end, 8);
-                    if (a != b) {
-                        size_t adv = static_cast<size_t>(__builtin_ctzll(a ^ b) >> 3);
-                        m_end += adv;
-                        p_end += adv;
-                        break;
-                    }
-                    m_end += 8;
-                    p_end += 8;
-                }
-                while (m_end < len && data[p_end] == data[m_end]) {
-                    ++m_end;
-                    ++p_end;
-                }
-#ifdef __AVX2__
-                match_done:;
-#endif
-                size_t mlen = m_end - m_start;
-                size_t req = (dist0 >= FAR_DIST) ? MIN_MATCH_FAR : MIN_MATCH_LOCAL;
-                if (mlen >= req && mlen > best_mlen) {
-                    best_mlen = mlen;
-                    best_m_start = m_start;
-                    best_p_start = p_start;
-                    best_m_end = m_end;
-                }
-            }
-
-            if (best_mlen > 0) {
-                size_t lit_len = best_m_start - anchor;
-                size_t dist = best_m_start - best_p_start;
-                write_leb128(res.tokens, static_cast<uint64_t>(lit_len));
-                write_leb128(res.tokens, static_cast<uint64_t>(dist));
-                write_leb128(res.tokens, static_cast<uint64_t>(best_mlen));
-                if (lit_len > 0) {
-                    lit_spans.push_back(LitSpan{anchor, lit_len});
-                    total_lit_bytes += lit_len;
-                }
-                anchor = best_m_end;
-                pos = best_m_end;
-                h = 0;
-                size_t warm_start = (pos >= 32) ? (pos - 32) : 0;
-                for (size_t wi = warm_start; wi < pos; ++wi) {
-                    h = (h << 1) + gear[data[wi]];
-                }
+        const int max_ci = (mode >= 3) ? 4 : 2;
+        for (int ci = 0; ci < max_ci; ++ci) {
+            uint32_t prev_u32 = cands[ci];
+            if (prev_u32 == 0 || cfp[ci] != cur_fp) continue;
+            size_t prev = static_cast<size_t>(prev_u32);
+            size_t dist0 = hit_pos - prev;
+            if (prev >= hit_pos || dist0 < MIN_DIST || dist0 > MAX_DIST ||
+                prev + 8 > len || hit_pos + 8 > len) {
                 continue;
             }
+            uint64_t pw8;
+            std::memcpy(&pw8, data + prev, 8);
+            if (pw8 != w8) {
+                continue;
+            }
+            size_t m_start = hit_pos;
+            size_t p_start = prev;
+            while (m_start > anchor && p_start > 0 && data[m_start - 1] == data[p_start - 1]) {
+                --m_start;
+                --p_start;
+            }
+            size_t m_end = hit_pos + 8;
+            size_t p_end = prev + 8;
+#ifdef __AVX2__
+            while (m_end + 32 <= len) {
+                __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + p_end));
+                __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + m_end));
+                uint32_t eq = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)));
+                if (eq != 0xFFFFFFFFu) {
+                    size_t adv = static_cast<size_t>(__builtin_ctz(~eq));
+                    m_end += adv;
+                    p_end += adv;
+                    goto match_done;
+                }
+                m_end += 32;
+                p_end += 32;
+            }
+#endif
+            while (m_end + 8 <= len) {
+                uint64_t a, b;
+                std::memcpy(&a, data + p_end, 8);
+                std::memcpy(&b, data + m_end, 8);
+                if (a != b) {
+                    size_t adv = static_cast<size_t>(__builtin_ctzll(a ^ b) >> 3);
+                    m_end += adv;
+                    p_end += adv;
+                    break;
+                }
+                m_end += 8;
+                p_end += 8;
+            }
+            while (m_end < len && data[p_end] == data[m_end]) {
+                ++m_end;
+                ++p_end;
+            }
+#ifdef __AVX2__
+            match_done:;
+#endif
+            size_t mlen = m_end - m_start;
+            size_t req = (dist0 >= FAR_DIST) ? MIN_MATCH_FAR : MIN_MATCH_LOCAL;
+            if (mlen >= req && mlen > best_mlen) {
+                best_mlen = mlen;
+                best_m_start = m_start;
+                best_p_start = p_start;
+                best_m_end = m_end;
+            }
         }
-        ++pos;
+
+        if (best_mlen > 0) {
+            size_t lit_len = best_m_start - anchor;
+            size_t dist = best_m_start - best_p_start;
+            write_leb128(res.tokens, static_cast<uint64_t>(lit_len));
+            write_leb128(res.tokens, static_cast<uint64_t>(dist));
+            write_leb128(res.tokens, static_cast<uint64_t>(best_mlen));
+            if (lit_len > 0) {
+                lit_spans.push_back(LitSpan{anchor, lit_len});
+                total_lit_bytes += lit_len;
+            }
+            anchor = best_m_end;
+            return best_m_end;
+        }
+        return 0;
+    };
+
+    std::unique_ptr<uint64_t[]> tile_hits;
+    std::unique_ptr<uint8_t[]> tile_counts;
+    size_t num_tiles_alloc = 0;
+    bool use_tile_hits = false;
+    const size_t scan_limit = (len >= MIN_MATCH) ? (len - MIN_MATCH + 1) : 0;
+    if (len >= (8ULL << 20)) {
+        const bool want_gpu = prism::gpu::PrismGpu::instance().will_offload_lrm_tile_hits(len);
+        bool want_omp = false;
+#ifdef _OPENMP
+        want_omp = !want_gpu && !omp_in_parallel() && len >= (16ULL << 20);
+#endif
+        if (want_gpu || want_omp) {
+            const size_t num_tiles = (len + 255ULL) / 256ULL;
+            num_tiles_alloc = num_tiles;
+            tile_hits.reset(new uint64_t[num_tiles * 20ULL]);
+            tile_counts.reset(new uint8_t[num_tiles]);
+            if (want_gpu) {
+                use_tile_hits = prism::gpu::PrismGpu::instance().lrm_tile_hits(
+                    data, len, gear.data(), SAMPLE_MASK, HT_MASK, tile_hits.get(), tile_counts.get());
+            }
+#ifdef _OPENMP
+            if (!use_tile_hits && !omp_in_parallel() && len >= (16ULL << 20)) {
+                const uint64_t* gtbl = gear.data();
+                const int64_t nt_i64 = static_cast<int64_t>(num_tiles);
+                #pragma omp parallel for schedule(static)
+                for (int64_t tid = 0; tid < nt_i64; ++tid) {
+                    const size_t s = static_cast<size_t>(tid) << 8;
+                    const size_t end = std::min(s + 256ULL, len);
+                    if (s >= scan_limit) { tile_counts[static_cast<size_t>(tid)] = 0; continue; }
+                    const size_t w0 = (s >= 64) ? (s - 64) : 0;
+                    uint64_t hw = 0;
+                    for (size_t p = w0; p < s; ++p) hw = (hw << 1) + gtbl[data[p]];
+                    const size_t scan_end = std::min(end, scan_limit);
+                    uint32_t cnt = 0;
+                    const size_t base_out = static_cast<size_t>(tid) * 20ULL;
+                    for (size_t p = s; p < scan_end; ++p) {
+                        hw = (hw << 1) + gtbl[data[p]];
+                        if (p < 32) continue;
+                        if ((hw & SAMPLE_MASK) == 0) {
+                            if (cnt >= 20u) { cnt = 255u; break; }
+                            uint64_t w8;
+                            std::memcpy(&w8, data + p, 8);
+                            uint32_t fp = static_cast<uint32_t>((w8 * 0x9e3779b97f4a7c15ULL) >> 32);
+                            uint32_t slot_idx = static_cast<uint32_t>((hw >> 5) & HT_MASK);
+                            tile_hits[base_out + cnt] = (static_cast<uint64_t>(fp) << 32) |
+                                                        (static_cast<uint64_t>(slot_idx) << 8) |
+                                                        static_cast<uint64_t>(p - s);
+                            ++cnt;
+                        }
+                    }
+                    tile_counts[static_cast<size_t>(tid)] = static_cast<uint8_t>(cnt);
+                }
+                use_tile_hits = true;
+            }
+#endif
+        }
+    }
+
+    if (use_tile_hits) {
+        const size_t num_tiles = num_tiles_alloc;
+        size_t skip_until = 32;
+        for (size_t tid = 0; tid < num_tiles; ++tid) {
+            const size_t s = tid << 8;
+            if (s >= scan_limit) break;
+            if (s + 256 <= skip_until) continue;
+            const uint8_t cnt = tile_counts[tid];
+            if (cnt == 255u) {
+                const size_t scan_end = std::min(s + 256, scan_limit);
+                size_t p = std::max(s, skip_until);
+                uint64_t hw = 0;
+                const size_t w0 = (p >= 64) ? (p - 64) : 0;
+                for (size_t q = w0; q < p; ++q) hw = (hw << 1) + gear[data[q]];
+                while (p < scan_end) {
+                    hw = (hw << 1) + gear[data[p]];
+                    if ((hw & SAMPLE_MASK) == 0) {
+                        uint64_t w8;
+                        std::memcpy(&w8, data + p, 8);
+                        uint32_t fp = static_cast<uint32_t>((w8 * 0x9e3779b97f4a7c15ULL) >> 32);
+                        size_t slot_idx = static_cast<size_t>((hw >> 5) & HT_MASK);
+                        size_t jump_to = process_lrm_hit(p, slot_idx, fp);
+                        if (jump_to > 0) {
+                            skip_until = jump_to;
+                            p = jump_to;
+                            if (p >= scan_end) break;
+                            hw = 0;
+                            const size_t ws = (p >= 64) ? (p - 64) : 0;
+                            for (size_t q = ws; q < p; ++q) hw = (hw << 1) + gear[data[q]];
+                            continue;
+                        }
+                    }
+                    ++p;
+                }
+            } else {
+                const size_t base_out = tid * 20ULL;
+                for (uint8_t k = 0; k < cnt; ++k) {
+                    const uint64_t packed = tile_hits[base_out + k];
+                    const size_t hit_pos = s + static_cast<size_t>(packed & 0xFFULL);
+                    if (hit_pos < skip_until) continue;
+                    const size_t slot_idx = static_cast<size_t>((packed >> 8) & 0x1FFFFFULL);
+                    const uint32_t fp = static_cast<uint32_t>(packed >> 32);
+                    const size_t jump_to = process_lrm_hit(hit_pos, slot_idx, fp);
+                    if (jump_to > 0) {
+                        skip_until = jump_to;
+                    }
+                }
+            }
+        }
+    } else {
+        // Warm up 32-byte rolling hash
+        for (size_t i = 0; i < 32 && i < len; ++i) {
+            h = (h << 1) + gear[data[i]];
+        }
+        pos = 32;
+
+        while (pos + MIN_MATCH <= len) {
+            h = (h << 1) + gear[data[pos]];
+            if ((h & SAMPLE_MASK) == 0) {
+                uint64_t w8;
+                std::memcpy(&w8, data + pos, 8);
+                uint32_t cur_fp = static_cast<uint32_t>((w8 * 0x9e3779b97f4a7c15ULL) >> 32);
+                size_t slot_idx = static_cast<size_t>((h >> 5) & HT_MASK);
+                size_t jump_to = process_lrm_hit(pos, slot_idx, cur_fp);
+                if (jump_to > 0) {
+                    pos = jump_to;
+                    h = 0;
+                    size_t warm_start = (pos >= 32) ? (pos - 32) : 0;
+                    for (size_t wi = warm_start; wi < pos; ++wi) {
+                        h = (h << 1) + gear[data[wi]];
+                    }
+                    continue;
+                }
+            }
+            ++pos;
+        }
     }
 
     if (anchor < len) {

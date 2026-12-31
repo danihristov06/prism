@@ -288,7 +288,7 @@ inline void ensure_can_overwrite_list(const std::vector<fs::path>& targets) {
 
 const char* PRISM_MAGIC = "PRISM";
 const uint32_t PRISM_VERSION = 2;
-const char* PRISM_VERSION_STR = "2.3.0";
+const char* PRISM_VERSION_STR = "3.0.0";
 constexpr size_t PRISM_HEADER_LEN = 36;
 
 struct ArchiveHeader {

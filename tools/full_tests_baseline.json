@@ -1,106 +1,106 @@
 {
-  "total_ms": 82394.6,
+  "total_ms": 76163.8,
   "tests": {
     "edge_empty_file": {
       "ok": true,
       "orig_bytes": 0,
       "comp_bytes": 52,
-      "enc_ms": 72.9,
-      "dec_ms": 69.8
+      "enc_ms": 93.0,
+      "dec_ms": 74.5
     },
     "edge_one_byte": {
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 89,
-      "enc_ms": 67.3,
-      "dec_ms": 72.5
+      "enc_ms": 78.6,
+      "dec_ms": 74.1
     },
     "edge_unicode_dir": {
       "ok": true,
       "orig_bytes": 4200,
-      "comp_bytes": 851,
-      "enc_ms": 92.5,
-      "dec_ms": 81.2
+      "comp_bytes": 850,
+      "enc_ms": 81.0,
+      "dec_ms": 80.3
     },
     "codec_incompressible": {
       "ok": true,
       "orig_bytes": 524288,
       "comp_bytes": 524324,
       "ratio_pct": 100.01,
-      "enc_ms": 586.4,
-      "dec_ms": 222.4
-    },
-    "codec_ress_repeat": {
-      "ok": true,
-      "orig_bytes": 1024000,
-      "comp_bytes": 176,
-      "ratio_pct": 0.02,
-      "enc_ms": 607.6,
-      "dec_ms": 262.6
+      "enc_ms": 799.1,
+      "dec_ms": 126.3
     },
     "codec_zip_preflate": {
       "ok": true,
       "orig_bytes": 1020,
-      "comp_bytes": 806,
-      "ratio_pct": 79.02,
-      "enc_ms": 603.8,
-      "dec_ms": 267.3
+      "comp_bytes": 798,
+      "ratio_pct": 78.24,
+      "enc_ms": 852.5,
+      "dec_ms": 132.4
     },
     "codec_pcm16_wav": {
       "ok": true,
       "orig_bytes": 240044,
       "comp_bytes": 414,
       "ratio_pct": 0.17,
-      "enc_ms": 650.7,
-      "dec_ms": 235.6
+      "enc_ms": 935.4,
+      "dec_ms": 320.0
     },
     "codec_text": {
       "ok": true,
       "orig_bytes": 1525000,
       "comp_bytes": 298,
       "ratio_pct": 0.02,
-      "enc_ms": 862.5,
-      "dec_ms": 112.0
+      "enc_ms": 601.8,
+      "dec_ms": 373.1
+    },
+    "codec_ress_repeat": {
+      "ok": true,
+      "orig_bytes": 1024000,
+      "comp_bytes": 176,
+      "ratio_pct": 0.02,
+      "enc_ms": 948.4,
+      "dec_ms": 332.6
     },
     "codec_stride64": {
       "ok": true,
       "orig_bytes": 960000,
       "comp_bytes": 74205,
       "ratio_pct": 7.73,
-      "enc_ms": 1129.7,
-      "dec_ms": 101.3
+      "enc_ms": 1541.9,
+      "dec_ms": 95.3
     },
     "codec_exec_x86": {
       "ok": true,
-      "orig_bytes": 3918350,
-      "comp_bytes": 1299669,
-      "ratio_pct": 33.17,
-      "enc_ms": 2404.6,
-      "dec_ms": 219.7
+      "orig_bytes": 3953166,
+      "comp_bytes": 1307112,
+      "ratio_pct": 33.06,
+      "enc_ms": 3201.3,
+      "dec_ms": 238.7
     },
     "media_batch_img_native": {
       "ok": true,
       "orig_bytes": 414238,
       "comp_bytes": 378558,
-      "enc_ms": 917.2
+      "enc_ms": 1138.1
     },
     "media_batch_aud_lossless": {
       "ok": true,
       "orig_bytes": 1058664,
       "comp_bytes": 50568,
-      "enc_ms": 432.9
+      "enc_ms": 736.4
     },
     "media_batch_mixed": {
       "ok": true,
       "orig_bytes": 1472902,
       "comp_bytes": 429126,
-      "enc_ms": 1398.3
+      "enc_ms": 1906.3
     },
     "media_vid_lossless": {
       "ok": true,
       "orig_bytes": 545800,
       "comp_bytes": 475601,
-      "enc_ms": 835.0
+      "enc_ms": 907.8
     },
     "eta_dual_progress": {
       "ok": true,
@@ -118,93 +118,93 @@
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 1,
-      "enc_ms": 13802.0
+      "enc_ms": 15455.1
     },
     "test_prism_mcp": {
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 1,
-      "enc_ms": 3545.7
+      "enc_ms": 3058.6
     },
     "node_check_app_js": {
       "ok": true,
       "orig_bytes": 1,
       "comp_bytes": 1,
-      "enc_ms": 133.8
+      "enc_ms": 126.3
     },
     "telemetry_progress_contract": {
       "ok": true,
       "orig_bytes": 328000,
       "comp_bytes": 252,
-      "enc_ms": 100.6
+      "enc_ms": 105.0
     },
     "edge_corrupted_archive": {
       "ok": true,
       "orig_bytes": 252,
       "comp_bytes": 252,
-      "enc_ms": 167.0
+      "enc_ms": 155.4
     },
     "edge_deep_path": {
       "ok": true,
       "orig_bytes": 8400,
       "comp_bytes": 469,
-      "enc_ms": 205.9
+      "enc_ms": 207.4
     },
     "repack_zip_stream": {
       "ok": true,
       "orig_bytes": 51000,
       "comp_bytes": 691,
-      "enc_ms": 316.5
+      "enc_ms": 299.5
     },
     "repack_zip_bad_crc": {
       "ok": true,
       "orig_bytes": 131,
       "comp_bytes": 131,
-      "enc_ms": 114.9
+      "enc_ms": 124.8
     },
     "repack_tar_gz_stream": {
       "ok": true,
       "orig_bytes": 778,
       "comp_bytes": 590,
-      "enc_ms": 634.6
+      "enc_ms": 613.8
     },
     "fast_unified_l1_dir": {
       "ok": true,
       "orig_bytes": 11432288,
       "comp_bytes": 718181,
-      "enc_ms": 801.9
+      "enc_ms": 750.8
     },
     "fast_unified_l2_single_repack": {
       "ok": true,
       "orig_bytes": 10800000,
       "comp_bytes": 660,
-      "enc_ms": 2500.9
+      "enc_ms": 2492.9
     },
     "gpu_opencl_bitexact": {
       "ok": true,
       "orig_bytes": 45466496,
       "comp_bytes": 1725428,
-      "enc_ms": 36556.3
+      "enc_ms": 27179.7
     },
     "cli_qa_unicode_device_help": {
       "ok": true,
       "orig_bytes": 20584,
       "comp_bytes": 786,
-      "enc_ms": 700.0
+      "enc_ms": 664.7
     },
     "fmt_sourcemap_roundtrip": {
       "ok": true,
       "orig_bytes": 80458,
       "comp_bytes": 510,
       "ratio_pct": 0.63,
-      "enc_ms": 320.0
+      "enc_ms": 307.8
     },
     "fmt_pe_split_roundtrip": {
       "ok": true,
-      "orig_bytes": 3918350,
-      "comp_bytes": 1299669,
-      "ratio_pct": 33.17,
-      "enc_ms": 1923.6
+      "orig_bytes": 3953166,
+      "comp_bytes": 1307112,
+      "ratio_pct": 33.06,
+      "enc_ms": 1942.3
     },
     "fmt_png_preflate_roundtrip": {
       "ok": true,
@@ -212,15 +212,15 @@
       "comp_bytes": 144588,
       "comp_bytes_l5": 145212,
       "ratio_pct": 52.3,
-      "enc_ms": 2930.3
+      "enc_ms": 2905.0
     },
     "dir_per_file_psfp_roundtrip": {
       "ok": true,
-      "orig_bytes": 5984784,
-      "comp_bytes": 2773454,
-      "comp_bytes_l5": 3045968,
-      "ratio_pct": 46.34,
-      "enc_ms": 6962.9
+      "orig_bytes": 6019600,
+      "comp_bytes": 2781236,
+      "comp_bytes_l5": 3053870,
+      "ratio_pct": 46.2,
+      "enc_ms": 6965.1
     },
     "cli_short_level_alias": {
       "ok": true,
@@ -228,7 +228,7 @@
       "comp_bytes": 190,
       "comp_bytes_l1": 204,
       "comp_bytes_l9": 190,
-      "enc_ms": 535.6
+      "enc_ms": 514.6
     }
   }
 }

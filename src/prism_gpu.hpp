@@ -1194,6 +1194,58 @@ __kernel void k_gear_mask_scan(
     out_words[gid] = word;
 }
 
+__kernel void k_lrm_tile_hits(
+    __global const uchar* data,
+    ulong len,
+    __constant const ulong* gear,
+    ulong sample_mask,
+    ulong ht_mask,
+    __global ulong* out_hits,
+    __global uchar* out_counts,
+    ulong num_tiles)
+{
+    ulong tid = (ulong)get_global_id(0);
+    if (tid >= num_tiles) return;
+    ulong s = tid << 8;
+    ulong end = s + 256ul;
+    if (end > len) end = len;
+    ulong limit = (len >= 32ul) ? (len - 32ul + 1ul) : 0ul;
+    if (s >= limit) { out_counts[tid] = (uchar)0; return; }
+    ulong w0 = (s >= 64ul) ? (s - 64ul) : 0ul;
+    ulong h = 0ul;
+    for (ulong p = w0; p < s; ++p) {
+        h = (h << 1) + gear[(uint)data[p]];
+    }
+    ulong scan_end = (end < limit) ? end : limit;
+    uint n = (uint)(scan_end - s);
+    uint cnt = 0u;
+    ulong base_out = tid * 20ul;
+    for (uint k = 0u; k < n; ++k) {
+        ulong pos = s + (ulong)k;
+        h = (h << 1) + gear[(uint)data[pos]];
+        if (pos < 32ul) continue;
+        if ((h & sample_mask) == 0ul) {
+            if (cnt >= 20u) {
+                out_counts[tid] = (uchar)255;
+                return;
+            }
+            ulong w8 = ((ulong)data[pos])
+                     | ((ulong)data[pos + 1ul] << 8)
+                     | ((ulong)data[pos + 2ul] << 16)
+                     | ((ulong)data[pos + 3ul] << 24)
+                     | ((ulong)data[pos + 4ul] << 32)
+                     | ((ulong)data[pos + 5ul] << 40)
+                     | ((ulong)data[pos + 6ul] << 48)
+                     | ((ulong)data[pos + 7ul] << 56);
+            uint fp = (uint)((w8 * 0x9e3779b97f4a7c15ul) >> 32);
+            uint slot_idx = (uint)((h >> 5) & ht_mask);
+            out_hits[base_out + (ulong)cnt] = ((ulong)fp << 32) | ((ulong)slot_idx << 8) | (ulong)k;
+            ++cnt;
+        }
+    }
+    out_counts[tid] = (uchar)cnt;
+}
+
 __kernel void k_crc32_chunk(
     __global const uchar* data,
     ulong len,
@@ -1267,9 +1319,9 @@ public:
         // Explicit --device gpu on unified iGPU: calibrated per-kernel crossover thresholds.
         if (!available()) return false;
         if (kind == KernelKind::ComputeHeavy) {
-            return n_bytes >= (4ULL << 20);
+            return n_bytes >= (16ULL << 20);
         }
-        return n_bytes >= (32ULL << 20);
+        return n_bytes >= (64ULL << 20);
     }
 
     struct GpuFuture {
@@ -1821,6 +1873,85 @@ public:
         });
     }
 
+    bool will_offload_lrm_tile_hits(size_t len) {
+        if (len < 64) return false;
+        if (!should_offload_kind(len, KernelKind::ComputeHeavy)) return false;
+        if (info_.unified && !force_discrete_ && len < (16ULL << 20)) return false;
+        return true;
+    }
+
+    bool lrm_tile_hits(const uint8_t* data, size_t len, const uint64_t* gear_tbl,
+                       uint64_t sample_mask, uint64_t ht_mask,
+                       uint64_t* out_hits, uint8_t* out_counts) {
+        if (!data || !gear_tbl || !out_hits || !out_counts || len < 64) return false;
+        if (!should_offload_kind(len, KernelKind::ComputeHeavy)) return false;
+        if (info_.unified && !force_discrete_ && len < (16ULL << 20)) return false;
+        const size_t num_tiles = (len + 255ULL) / 256ULL;
+        const size_t hits_bytes = num_tiles * 20ULL * sizeof(uint64_t);
+        const size_t cnts_bytes = num_tiles * sizeof(uint8_t);
+        std::unique_lock<std::mutex> lk;
+        const int slot_idx = try_acquire_slot(lk);
+        if (slot_idx < 0) return false;
+        GpuSlot& slot = slots_[slot_idx];
+        if (!slot.k_lrm_tile_hits) return false;
+        if (!ensure_gear_tbl_locked(slot, gear_tbl)) return false;
+        const bool zero_copy = can_use_zero_copy(data, len, reinterpret_cast<uint8_t*>(out_hits), hits_bytes) &&
+                               can_use_zero_copy(data, len, out_counts, cnts_bytes);
+        const bool chain_ev = (!zero_copy && p_clReleaseEvent_ != nullptr);
+        cl_mem b_in = nullptr, b_hits = nullptr, b_cnts = nullptr;
+        bool release_io = false;
+        cl_event ev_in = nullptr;
+        if (!acquire_io_buffers(slot, data, len, reinterpret_cast<uint8_t*>(out_hits), hits_bytes, zero_copy, b_in, b_hits, release_io, chain_ev ? &ev_in : nullptr)) {
+            release_event(ev_in);
+            return false;
+        }
+        cl_int err_c = 0;
+        b_cnts = zero_copy
+            ? p_clCreateBuffer_(ctx_, PRISM_CL_MEM_WRITE_ONLY | PRISM_CL_MEM_USE_HOST_PTR, cnts_bytes, out_counts, &err_c)
+            : p_clCreateBuffer_(ctx_, PRISM_CL_MEM_WRITE_ONLY, cnts_bytes, nullptr, &err_c);
+        bool ok = false;
+        cl_event ev_k = nullptr;
+        if (b_cnts && err_c == PRISM_CL_SUCCESS) {
+            cl_mem b_gear = slot.gear_buf;
+            cl_ulong len64 = static_cast<cl_ulong>(len);
+            cl_ulong sm64 = static_cast<cl_ulong>(sample_mask);
+            cl_ulong hm64 = static_cast<cl_ulong>(ht_mask);
+            cl_ulong nt64 = static_cast<cl_ulong>(num_tiles);
+            cl_kernel k = slot.k_lrm_tile_hits;
+            if (p_clSetKernelArg_(k, 0, sizeof(cl_mem), &b_in) == PRISM_CL_SUCCESS &&
+                p_clSetKernelArg_(k, 1, sizeof(cl_ulong), &len64) == PRISM_CL_SUCCESS &&
+                p_clSetKernelArg_(k, 2, sizeof(cl_mem), &b_gear) == PRISM_CL_SUCCESS &&
+                p_clSetKernelArg_(k, 3, sizeof(cl_ulong), &sm64) == PRISM_CL_SUCCESS &&
+                p_clSetKernelArg_(k, 4, sizeof(cl_ulong), &hm64) == PRISM_CL_SUCCESS &&
+                p_clSetKernelArg_(k, 5, sizeof(cl_mem), &b_hits) == PRISM_CL_SUCCESS &&
+                p_clSetKernelArg_(k, 6, sizeof(cl_mem), &b_cnts) == PRISM_CL_SUCCESS &&
+                p_clSetKernelArg_(k, 7, sizeof(cl_ulong), &nt64) == PRISM_CL_SUCCESS) {
+                const size_t local_sz = clamped_local_sz();
+                const size_t global_sz = ((num_tiles + local_sz - 1) / local_sz) * local_sz;
+                cl_int kerr = p_clEnqueueNDRangeKernel_(slot.queue, k, 1, nullptr, &global_sz, &local_sz,
+                                                        ev_in ? 1u : 0u, ev_in ? &ev_in : nullptr, chain_ev ? &ev_k : nullptr);
+                if (kerr == PRISM_CL_INVALID_WORK_GROUP_SIZE) {
+                    release_event(ev_k);
+                    kerr = p_clEnqueueNDRangeKernel_(slot.queue, k, 1, nullptr, &num_tiles, nullptr,
+                                                     ev_in ? 1u : 0u, ev_in ? &ev_in : nullptr, chain_ev ? &ev_k : nullptr);
+                }
+                if (kerr == PRISM_CL_SUCCESS) {
+                    bool ok1 = readback_output(slot, b_hits, reinterpret_cast<uint8_t*>(out_hits), hits_bytes, zero_copy, ev_k);
+                    bool ok2 = readback_output(slot, b_cnts, out_counts, cnts_bytes, zero_copy, ev_k);
+                    ok = ok1 && ok2;
+                }
+            }
+        }
+        release_event(ev_k);
+        release_event(ev_in);
+        if (b_cnts && p_clReleaseMemObject_) p_clReleaseMemObject_(b_cnts);
+        if (release_io) {
+            p_clReleaseMemObject_(b_in);
+            p_clReleaseMemObject_(b_hits);
+        }
+        return ok;
+    }
+
     bool crc32_chunks(const uint8_t* data, size_t len, uint32_t* out_crcs, size_t block_size = 65536) {
         if (!data || !out_crcs || len == 0 || block_size == 0) return false;
         if (!should_offload_kind(len, KernelKind::ComputeHeavy)) return false;
@@ -1954,6 +2085,7 @@ private:
         cl_kernel k_sparc_bcj_enc = nullptr;
         cl_kernel k_sparc_bcj_dec = nullptr;
         cl_kernel k_gear_mask_scan = nullptr;
+        cl_kernel k_lrm_tile_hits = nullptr;
         cl_kernel k_crc32_chunk = nullptr;
         cl_mem gear_buf = nullptr;
         uint64_t gear_cache[256] = {0};
@@ -2046,6 +2178,7 @@ private:
         rel_k(slot.k_sparc_bcj_enc);
         rel_k(slot.k_sparc_bcj_dec);
         rel_k(slot.k_gear_mask_scan);
+        rel_k(slot.k_lrm_tile_hits);
         rel_k(slot.k_crc32_chunk);
         if (slot.gear_buf && p_clReleaseMemObject_) { p_clReleaseMemObject_(slot.gear_buf); slot.gear_buf = nullptr; slot.gear_valid = false; }
         if (slot.crc_tbl_buf && p_clReleaseMemObject_) { p_clReleaseMemObject_(slot.crc_tbl_buf); slot.crc_tbl_buf = nullptr; }
@@ -2537,6 +2670,7 @@ private:
                    mk(slot.k_sparc_bcj_enc, "k_sparc_bcj_enc") &&
                    mk(slot.k_sparc_bcj_dec, "k_sparc_bcj_dec") &&
                    mk(slot.k_gear_mask_scan, "k_gear_mask_scan") &&
+                   mk(slot.k_lrm_tile_hits, "k_lrm_tile_hits") &&
                    mk(slot.k_crc32_chunk, "k_crc32_chunk");
         };
 
